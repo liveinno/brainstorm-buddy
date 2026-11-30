@@ -1,0 +1,78 @@
+<UserControl x:Class="BrainstormBuddy.Controls.VaultSettingsPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             mc:Ignorable="d"
+             d:DesignHeight="420" d:DesignWidth="640">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock x:Name="VaultHintText"
+                   TextWrapping="Wrap"
+                   Foreground="{DynamicResource TextMutedBrush}"
+                   Margin="0,0,0,8"/>
+
+        <ListView x:Name="VaultListView"
+                  Grid.Row="1"
+                  MinHeight="200"
+                  MaxHeight="360"
+                  Background="{DynamicResource PanelBrush}"
+                  Foreground="{DynamicResource TextBrightBrush}"
+                  BorderBrush="{DynamicResource BorderBrush}"
+                  HorizontalContentAlignment="Stretch"
+                  SelectionMode="Single">
+            <ListView.ItemContainerStyle>
+                <Style TargetType="ListViewItem">
+                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                    <Setter Property="Padding" Value="8,6"/>
+                    <Setter Property="Foreground" Value="{DynamicResource TextBrightBrush}"/>
+                </Style>
+            </ListView.ItemContainerStyle>
+            <ListView.ItemTemplate>
+                <DataTemplate>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="150"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="130"/>
+                            <ColumnDefinition Width="90"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="{Binding Alias}"
+                                   FontWeight="SemiBold" Margin="0,0,10,0"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock Grid.Column="1" Text="{Binding Domain}" Margin="0,0,10,0"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                   Foreground="{DynamicResource TextMutedBrush}"/>
+                        <TextBlock Grid.Column="2" Text="{Binding Login}" Margin="0,0,10,0"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                   Foreground="{DynamicResource TextMutedBrush}"/>
+                        <TextBlock Grid.Column="3" Text="{Binding LabelOrKind}"
+                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                   Foreground="{DynamicResource TextMutedBrush}"/>
+                    </Grid>
+                </DataTemplate>
+            </ListView.ItemTemplate>
+        </ListView>
+
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Left" Margin="0,10,0,0">
+            <Button x:Name="VaultAddBtn"
+                    Style="{DynamicResource SettingsTextButton}"
+                    VerticalContentAlignment="Center"
+                    Margin="0,0,8,0"/>
+            <Button x:Name="VaultEditBtn"
+                    Style="{DynamicResource SettingsTextButton}"
+                    VerticalContentAlignment="Center"
+                    Margin="0,0,8,0"
+                    Click="OnVaultEdit"/>
+            <Button x:Name="VaultDeleteBtn"
+                    Style="{DynamicResource SettingsTextButton}"
+                    VerticalContentAlignment="Center"
+                    Click="OnVaultDelete"/>
+        </StackPanel>
+    </Grid>
+</UserControl>

@@ -109,7 +109,7 @@ public partial class App
                     callAsync: async (userText, maxTok, c) =>
                     {
                         var r = await ApiClient.AskAsync(userText,
-                            Config.Advanced.SystemPrompt, maxTok, new List<ChatMessage>(), c,
+                            ApplyVoiceSessionContextToPrompt(Config.Advanced.SystemPrompt), maxTok, new List<ChatMessage>(), c,
                             requestTimeout: TimeSpan.FromMinutes(4));
                         AccountUsage(r, background: true);
                         return string.IsNullOrWhiteSpace(r?.Content) ? null : r.Content;

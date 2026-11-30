@@ -20,10 +20,18 @@ public partial class ImageViewerWindow : Window
     private readonly IInputElement? _returnFocus;
 
     private bool _panning;
-    private System.Windows.Point _panStart;      // позиция мыши во вьюпорте на старте пана
-    private System.Windows.Point _panOrigin;     // translate на старте пана
+    private System.Windows.Point _panStart;
+    private System.Windows.Point _panOrigin;
     private bool _fitMode = true;  // Fit-режим по умолчанию: ресайз окна пересчитывает вписывание
     private int _loadSeq;         // гонки подгрузки оригинала: последний вызов выигрывает
+    private Rect _workArea;       // DIP-рабочая область монитора owner'а (для центровки/клэмпа)
+
+    // Окно открывается компактным: ≤800×600 DIP, вписанное в рабочую область,
+    // в пропорциях картинки — никакого «маленькое фото в огромной раме».
+    private const double MaxWindowWidth = 800;
+    private const double MaxWindowHeight = 600;
+    private const double ChromeWidth = 2;   // Border BorderThickness=1 с двух сторон
+    private const double ChromeHeight = 98; // панели 48+48 + рамка 1×2
 
     private ImageViewerWindow(Window owner, IReadOnlyList<ChatImageTileVm> tiles,
         int index, ChatImageFlow? flow)
@@ -85,40 +93,80 @@ public partial class ImageViewerWindow : Window
         }), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
-    /// <summary>Размер min(1040×760, 90% WorkArea монитора owner'а), центровка по owner;
+    /// <summary>Рабочая область монитора owner'а + центровка по owner;
     /// MaxWidth/MaxHeight зажимают окно в рабочую область при ресайзе.</summary>
     private void PositionAtOwner()
     {
         try
         {
             var hwnd = new System.Windows.Interop.WindowInteropHelper(Owner ?? this).Handle;
-            var wa = hwnd == IntPtr.Zero
+            _workArea = hwnd == IntPtr.Zero
                 ? SystemParameters.WorkArea
                 : ScreenToDip(System.Windows.Forms.Screen.FromHandle(hwnd).WorkingArea, this);
-            MaxWidth = wa.Width;
-            MaxHeight = wa.Height;
-            Width = Math.Min(1040, wa.Width * 0.9);
-            Height = Math.Min(760, wa.Height * 0.9);
-            if (Owner != null && Owner.IsVisible)
-            {
-                Left = Owner.Left + (Owner.ActualWidth - Width) / 2;
-                Top = Owner.Top + (Owner.ActualHeight - Height) / 2;
-            }
-            else
-            {
-                Left = wa.Left + (wa.Width - Width) / 2;
-                Top = wa.Top + (wa.Height - Height) / 2;
-            }
-            Left = Math.Clamp(Left, wa.Left, Math.Max(wa.Left, wa.Right - Width));
-            Top = Math.Clamp(Top, wa.Top, Math.Max(wa.Top, wa.Bottom - Height));
+            MaxWidth = Math.Min(_workArea.Width, MaxWindowWidth);
+            MaxHeight = Math.Min(_workArea.Height, MaxWindowHeight);
+            if (double.IsNaN(Width) || Width <= 0) Width = MaxWindowWidth;
+            if (double.IsNaN(Height) || Height <= 0) Height = MaxWindowHeight;
+            CenterOn(Owner, _workArea);
         }
         catch
         {
-            Width = 1040; Height = 760;
-            MaxWidth = SystemParameters.WorkArea.Width;
-            MaxHeight = SystemParameters.WorkArea.Height;
+            _workArea = SystemParameters.WorkArea;
+            Width = MaxWindowWidth; Height = MaxWindowHeight;
+            MaxWidth = Math.Min(_workArea.Width, MaxWindowWidth);
+            MaxHeight = Math.Min(_workArea.Height, MaxWindowHeight);
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
         }
+    }
+
+    /// <summary>Центровка по owner (видимому), иначе по рабочей области монитора;
+    /// результат клэмпится, чтобы окно целиком оставалось на экране.</summary>
+    private void CenterOn(Window? anchor, Rect wa)
+    {
+        if (anchor != null && anchor.IsVisible)
+        {
+            Left = anchor.Left + (anchor.ActualWidth - Width) / 2;
+            Top = anchor.Top + (anchor.ActualHeight - Height) / 2;
+        }
+        else
+        {
+            Left = wa.Left + (wa.Width - Width) / 2;
+            Top = wa.Top + (wa.Height - Height) / 2;
+        }
+        ClampToWorkArea(wa);
+    }
+
+    private void ClampToWorkArea(Rect wa)
+    {
+        Left = Math.Clamp(Left, wa.Left, Math.Max(wa.Left, wa.Right - Width));
+        Top = Math.Clamp(Top, wa.Top, Math.Max(wa.Top, wa.Bottom - Height));
+    }
+
+    /// <summary>Размер окна — по картинке: вписать её в вьюпорт ≤ MaxWindow.
+    /// Маленькие фото НЕ растягиваем до максимума (окно обнимает реальный размер,
+    /// зум-фактор стартует от 100%), большие вписываем в 800×600 DIP.
+    /// Центр окна сохраняем: ресайз не прыгает по экрану.</summary>
+    private void SizeWindowToImage()
+    {
+        if (Picture.Source is not BitmapSource src) return;
+        var iw = src.PixelWidth / src.DpiX * 96.0;
+        var ih = src.PixelHeight / src.DpiY * 96.0;
+        if (iw <= 0 || ih <= 0) return;
+        var wa = _workArea is { Width: > 0 } a ? a : SystemParameters.WorkArea;
+        var maxVw = Math.Max(MinWidth, Math.Min(MaxWindowWidth, wa.Width) - ChromeWidth);
+        var maxVh = Math.Max(MinHeight, Math.Min(MaxWindowHeight, wa.Height) - ChromeHeight);
+        var scale = Math.Min(Math.Min(maxVw / iw, maxVh / ih), 1.0);
+        double newW = Math.Max(iw * scale + ChromeWidth, MinWidth);
+        double newH = Math.Max(ih * scale + ChromeHeight, MinHeight);
+        if (Math.Abs(newW - Width) < 1 && Math.Abs(newH - Height) < 1) return;
+        var cx = Left + (double.IsNaN(Width) ? 0 : Width) / 2;
+        var cy = Top + (double.IsNaN(Height) ? 0 : Height) / 2;
+        _fitMode = true; // новый вьюпорт → вписывание, а не старый ручной зум
+        Width = newW;
+        Height = newH;
+        Left = cx - newW / 2;
+        Top = cy - newH / 2;
+        ClampToWorkArea(wa);
     }
 
     private static Rect ScreenToDip(System.Drawing.Rectangle px, Visual v)
@@ -143,6 +191,7 @@ public partial class ImageViewerWindow : Window
         Picture.Source = tile.Thumb;
         Picture.Visibility = tile.Thumb != null ? Visibility.Visible : Visibility.Collapsed;
         UnavailablePanel.Visibility = tile.Thumb == null ? Visibility.Visible : Visibility.Collapsed;
+        SizeWindowToImage();
         Fit();
         _ = LoadOriginalAsync(tile, ++_loadSeq);
     }
@@ -162,6 +211,7 @@ public partial class ImageViewerWindow : Window
                     Picture.Source = decoded.Bitmap;
                     Picture.Visibility = Visibility.Visible;
                     UnavailablePanel.Visibility = Visibility.Collapsed;
+                    SizeWindowToImage();
                     Fit();
                     return;
                 }
@@ -196,8 +246,7 @@ public partial class ImageViewerWindow : Window
         UpdateZoomText();
     }
 
-    /// <summary>Вписать в вьюпорт (учитывает Stretch=Uniform: масштаб относительно
-    /// отображаемого размера — задаём через DesiredSize-картинку в DIP).</summary>
+    /// <summary>Вписать исходный bitmap в область просмотра одним преобразованием.</summary>
     private void Fit()
     {
         _fitMode = true;

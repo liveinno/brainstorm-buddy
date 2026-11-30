@@ -25,15 +25,15 @@ public class SettingsWindowScenario
         "3) 'ОШИБКА КОНТРАСТНОСТИ:' пиши ТОЛЬКО если конкретная надпись почти не отличима по цвету от своего фона " +
         "и потому нечитаема. Укажи, какая именно надпись. Тёмная тема и приглушённые подписи — это дизайн, НЕ ошибка.\n" +
         "Запрещено: выдумывать проблемы, давать советы, упоминать ошибки которых не видишь. ";
-    private readonly string _targetTab;
+    private readonly string? _targetTab;
 
-    public SettingsWindowScenario(string targetTab = null) { _targetTab = targetTab; }
+    public SettingsWindowScenario(string? targetTab = null) { _targetTab = targetTab; }
 
-    public async Task RunAsync(AppLauncher launcher, VisionClient vision, HtmlReportBuilder report, string targetTab = null)
+    public async Task RunAsync(AppLauncher launcher, VisionClient vision, HtmlReportBuilder report, string? targetTab = null)
     {
-        var effectiveTarget = targetTab ?? _targetTab;
+        string? effectiveTarget = targetTab ?? _targetTab;
         Console.WriteLine("Waiting for Settings window...");
-        Window settingsWindow = FindSettings(launcher, attempts: 5);
+        Window? settingsWindow = FindSettings(launcher, attempts: 5);
         if (settingsWindow == null)
         {
             // Окно могли закрыть предыдущие сценарии (регресс) — открываем сами из оверлея
@@ -83,7 +83,7 @@ public class SettingsWindowScenario
             Thread.Sleep(800);
             var b64 = CaptureBase64(settingsWindow);
             var fb = await vision.AskAboutImageAsync(b64, UI_CHECK_PROMPT + $"Тёмная тема, вкладка настроек '{name}'.");
-            report.AddStep($"Dark: {name}", b64, fb);
+            report.AddStep($"Dark: {name}", b64, fb ?? "Vision не ответил");
         }
 
         // === INTERACTIVE TESTS ===
@@ -113,12 +113,12 @@ public class SettingsWindowScenario
             themeCb.Select("HackerTheme"); Thread.Sleep(800);
             var bDark = CaptureBase64(settingsWindow);
             var fDark = await vision.AskAboutImageAsync(bDark, UI_CHECK_PROMPT + "Тёмная тема, вкладка настроек 'Оверлей'.");
-            report.AddStep("H: Оверлей", bDark, fDark);
+            report.AddStep("H: Оверлей", bDark, fDark ?? "Vision не ответил");
 
             themeCb.Select("LightTheme"); Thread.Sleep(800);
             var bLight = CaptureBase64(settingsWindow);
             var fLight = await vision.AskAboutImageAsync(bLight, UI_CHECK_PROMPT + "Светлая тема, вкладка настроек 'Оверлей'.");
-            report.AddStep("L: Оверлей", bLight, fLight);
+            report.AddStep("L: Оверлей", bLight, fLight ?? "Vision не ответил");
 
             // Now test ALL tabs in LightTheme
             foreach (var name in navNames) {
@@ -127,7 +127,7 @@ public class SettingsWindowScenario
                 Thread.Sleep(800);
                 var b64 = CaptureBase64(settingsWindow);
                 var fb = await vision.AskAboutImageAsync(b64, UI_CHECK_PROMPT + $"Светлая тема, вкладка настроек '{name}'.");
-                report.AddStep($"Light: {name}", b64, fb);
+                report.AddStep($"Light: {name}", b64, fb ?? "Vision не ответил");
             }
 
             themeCb.Select("HackerTheme"); Thread.Sleep(500);
@@ -135,7 +135,7 @@ public class SettingsWindowScenario
         // Don't close - UX audit will handle it
     }
 
-    private static Window FindSettings(AppLauncher launcher, int attempts)
+    private static Window? FindSettings(AppLauncher launcher, int attempts)
     {
         for (int i = 0; i < attempts; i++)
         {
@@ -148,7 +148,7 @@ public class SettingsWindowScenario
         return null;
     }
 
-    private static bool ShouldProcessTab(string tabName, string effectiveTarget) {
+    private static bool ShouldProcessTab(string tabName, string? effectiveTarget) {
         if (string.IsNullOrEmpty(effectiveTarget)) return true;
         return tabName.Equals(effectiveTarget, StringComparison.OrdinalIgnoreCase);
     }

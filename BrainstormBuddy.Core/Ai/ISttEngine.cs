@@ -7,7 +7,7 @@ namespace BrainstormBuddy.Ai;
 /// </summary>
 public interface ISttEngine
 {
-    /// <summary>Короткий идентификатор движка ("remote", "native").</summary>
+    /// <summary>Короткий идентификатор движка ("remote", "native3", "whisper").</summary>
     string Name { get; }
 
     /// <summary>WAV (16 кГц mono) → распознанный текст, либо null (пусто/ошибка).</summary>

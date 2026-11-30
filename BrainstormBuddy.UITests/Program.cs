@@ -13,10 +13,10 @@ class Program
     {
         Console.WriteLine("Starting BrainstormBuddy UI Tests...");
 
-        string targetTab = null;
-        string installSetup = null;
-        string installKeepSetup = null;
-        string uninstallDir = null;
+        string? targetTab = null;
+        string? installSetup = null;
+        string? installKeepSetup = null;
+        string? uninstallDir = null;
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "--tab" && i + 1 < args.Length)
@@ -50,7 +50,7 @@ class Program
             if (!File.Exists(installKeepSetup)) { Console.Error.WriteLine($"Setup not found: {installKeepSetup}"); return 2; }
             var cfgK = File.Exists("config.test.json") ? TestConfig.Load("config.test.json") : new TestConfig();
             var repK = new HtmlReportBuilder();
-            VisionClient visK = null;
+            VisionClient? visK = null;
             try { if (cfgK.VisionProviders is { Count: > 0 }) { var v = new VisionClient(cfgK); visK = await v.PingAllProvidersAsync() ? null : v; } }
             catch { }
             using var autoK = new FlaUI.UIA3.UIA3Automation();
@@ -95,7 +95,7 @@ class Program
             }
             var cfg = File.Exists("config.test.json") ? TestConfig.Load("config.test.json") : new TestConfig();
             var rep = new HtmlReportBuilder();
-            VisionClient vis = null;
+            VisionClient? vis = null;
             try
             {
                 if (cfg.VisionProviders is { Count: > 0 })

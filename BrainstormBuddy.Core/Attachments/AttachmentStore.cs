@@ -570,6 +570,115 @@ public sealed partial class AttachmentStore : IDisposable, IChatImageStore, IIma
             return GetDocumentLocked(documentId);
     }
 
+    /// <summary>
+    /// Поиск живого (Deleted=false) документа для doc.read: по точному document_id,
+    /// URI attachment://&lt;id&gt;, имени вложения (display_name) или имени без расширения
+    /// (регистронезависимо, включая кириллицу и замену ё/е). Сначала проверяются
+    /// вложения preferredMeetingId, затем остальные живые документы по убыванию даты.
+    /// </summary>
+    public StoredDocument? ResolveActiveDocument(string? documentIdOrPath, string? preferredMeetingId = null)
+    {
+        if (string.IsNullOrWhiteSpace(documentIdOrPath))
+            return null;
+
+        var q = documentIdOrPath.Trim().Trim('"', '\'', '«', '»', ' ');
+        const string uriPrefix = "attachment://";
+        if (q.StartsWith(uriPrefix, StringComparison.OrdinalIgnoreCase))
+            q = q[uriPrefix.Length..].TrimEnd('/');
+        if (string.IsNullOrWhiteSpace(q))
+            return null;
+
+        lock (_gate)
+        {
+            var byId = GetDocumentLocked(q);
+            if (byId != null)
+                return byId.Deleted ? null : byId;
+
+            var leaf = Path.GetFileName(q.Replace('/', Path.DirectorySeparatorChar));
+            if (string.IsNullOrWhiteSpace(leaf))
+                leaf = q;
+
+            var leafNorm = NormalizeNameForMatch(leaf);
+            var stemNorm = NormalizeNameForMatch(Path.GetFileNameWithoutExtension(leaf));
+            if (leafNorm.Length == 0)
+                return null;
+
+            if (!string.IsNullOrWhiteSpace(preferredMeetingId))
+            {
+                var meetingDocs = ListActiveMeetingDocsLocked(preferredMeetingId);
+                var hit = MatchByDisplayName(meetingDocs, leafNorm, stemNorm);
+                if (hit != null)
+                    return hit;
+            }
+
+            var allActive = ListAllActiveDocsLocked();
+            return MatchByDisplayName(allActive, leafNorm, stemNorm);
+        }
+    }
+
+    private List<StoredDocument> ListActiveMeetingDocsLocked(string meetingId)
+    {
+        using var cmd = _db.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT {DocColumns("d")}
+            FROM meeting_documents m JOIN documents d ON d.document_id = m.document_id
+            WHERE m.meeting_id = $m AND d.deleted = 0
+            ORDER BY m.added_utc DESC, m.rowid DESC;
+            """;
+        cmd.Parameters.AddWithValue("$m", meetingId);
+        var list = new List<StoredDocument>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(ReadDocument(r));
+        return list;
+    }
+
+    private List<StoredDocument> ListAllActiveDocsLocked()
+    {
+        using var cmd = _db.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT {DocColumns("")}
+            FROM documents
+            WHERE deleted = 0
+            ORDER BY created_utc DESC, rowid DESC;
+            """;
+        var list = new List<StoredDocument>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(ReadDocument(r));
+        return list;
+    }
+
+    private static StoredDocument? MatchByDisplayName(
+        IReadOnlyList<StoredDocument> docs, string leafNorm, string stemNorm)
+    {
+        foreach (var d in docs)
+        {
+            var dispLeaf = Path.GetFileName(d.DisplayName.Replace('/', Path.DirectorySeparatorChar));
+            if (NormalizeNameForMatch(d.DisplayName) == leafNorm ||
+                NormalizeNameForMatch(dispLeaf) == leafNorm)
+                return d;
+        }
+        if (stemNorm.Length > 0)
+        {
+            foreach (var d in docs)
+            {
+                var dispLeaf = Path.GetFileName(d.DisplayName.Replace('/', Path.DirectorySeparatorChar));
+                var dispStem = Path.GetFileNameWithoutExtension(dispLeaf);
+                if (NormalizeNameForMatch(dispStem) == stemNorm)
+                    return d;
+            }
+        }
+        return null;
+    }
+
+    private static string NormalizeNameForMatch(string? s)
+    {
+        if (string.IsNullOrWhiteSpace(s))
+            return string.Empty;
+        return s.Trim().ToLowerInvariant().Replace('ё', 'е');
+    }
+
     /// <summary>Путь локальной побайтовой копии (может отсутствовать — см. ReadSourceBytes).</summary>
     public string GetSourcePath(StoredDocument doc) => SourcePathFor(doc);
 

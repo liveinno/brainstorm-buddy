@@ -129,6 +129,9 @@
             <Setter Property="Background" Value="{DynamicResource BgMediumBrush}"/>
             <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
             <Setter Property="Margin" Value="4,0,0,0"/>
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
         </Style>
 
         <!-- Pin/unpin: арт BuddyExtra.Icon.Pin — Default откреплён, Pressed — закреплён
@@ -158,10 +161,14 @@
 
 
 
-        <!-- Чип типа факта: цветная плашка 11/16, Padding 6,2 (волна 05). -->
+        <!-- Чип типа факта: цветная плашка 11/16, Padding 6,2 (волна 05). Рядом с
+             pin-тоглом в фиксированной колонке 124 чип обрезался («Открытый вопрос»):
+             горизонтальный StackPanel мерит с бесконечной шириной — MaxWidth=100
+             даёт тексту реальный предел, TextWrapping=Wrap в строке переносит. -->
         <Style x:Key="TypeChip" TargetType="Border">
             <Setter Property="CornerRadius" Value="5"/>
             <Setter Property="Padding" Value="6,2"/>
+            <Setter Property="MaxWidth" Value="100"/>
             <Setter Property="Background" Value="{Binding Item.Type, Converter={StaticResource TypeBrush}, ConverterParameter=bg}"/>
             <Setter Property="BorderBrush" Value="{Binding Item.Type, Converter={StaticResource TypeBrush}}"/>
             <Setter Property="BorderThickness" Value="1"/>
@@ -317,6 +324,27 @@
                                     <ComboBoxItem Content="{DynamicResource L_MC_Scope_Meeting}" Tag="Meeting"/>
                                 </ComboBox>
                             </StackPanel>
+                            <!-- BB-059 #18: фильтр по человеку по PersonId — ортогонален
+                                 пространству/скоупу; привязанные факты ищутся кросс-сферно. -->
+                            <StackPanel x:Name="PersonFilterCol" Margin="0,0,16,8">
+                                <TextBlock Style="{StaticResource LabelText}"
+                                           Foreground="{DynamicResource TextDimBrush}"
+                                           Text="{DynamicResource L_MC_Filter_Person}"/>
+                                <ComboBox x:Name="PersonFilter" Margin="0,6,0,0" MaxWidth="260"
+                                          AutomationProperties.AutomationId="PersonFilter"
+                                          SelectionChanged="OnPersonFilterChanged"
+                                          ToolTip="{Binding Path=SelectedItem.Content, RelativeSource={RelativeSource Self}}"/>
+                            </StackPanel>
+                            <!-- BB-083: фильтр по Пространству (Все / Общий чат / сферы / проекты). -->
+                            <StackPanel x:Name="SpaceFilterCol" Margin="0,0,16,8">
+                                <TextBlock Style="{StaticResource LabelText}"
+                                           Foreground="{DynamicResource TextDimBrush}"
+                                           Text="{DynamicResource L_MCS_SpaceLabel}"/>
+                                <ComboBox x:Name="SpaceFilter" Margin="0,6,0,0"
+                                          AutomationProperties.AutomationId="SpaceFilter"
+                                          SelectionChanged="OnSpaceFilterChanged"
+                                          ToolTip="{Binding Path=SelectedItem.Content, RelativeSource={RelativeSource Self}}"/>
+                            </StackPanel>
                             <StackPanel x:Name="TypeFilterCol" Margin="0,0,16,8">
                                 <TextBlock Style="{StaticResource LabelText}"
                                            Foreground="{DynamicResource TextDimBrush}"
@@ -385,6 +413,7 @@
                                                                   Click="OnPinToggle" VerticalAlignment="Center"/>
                                                     <Border Style="{StaticResource TypeChip}" VerticalAlignment="Center">
                                                         <TextBlock Text="{Binding TypeName}" Style="{StaticResource BadgeText}"
+                                                                   TextWrapping="Wrap"
                                                                    Foreground="{Binding Item.Type, Converter={StaticResource TypeBrush}, ConverterParameter=fg}"/>
                                                     </Border>
                                                 </StackPanel>
@@ -546,41 +575,66 @@
                 </Grid>
             </TabItem>
 
-            <!-- ===================== ВСТРЕЧИ ===================== -->
+            <!-- ===================== ВСТРЕЧИ / ТРЕДЫ ===================== -->
             <TabItem Header="{DynamicResource L_MC_Tab_Meetings}" x:Name="MeetingsTab">
-                <Border Margin="0,16,0,0" Background="{DynamicResource PanelBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10">
-                    <Grid>
-                        <ListBox x:Name="MeetingsList" BorderThickness="0" MouseDoubleClick="OnMeetingOpen">
-                            <ListBox.ItemTemplate>
-                                <DataTemplate>
-                                    <StackPanel>
-                                        <TextBlock Text="{Binding Meeting.Title}" FontSize="14" FontWeight="Medium"
-                                                   LineHeight="20" LineStackingStrategy="BlockLineHeight"
-                                                   Foreground="{DynamicResource TextBrightBrush}" TextTrimming="CharacterEllipsis"/>
-                                        <TextBlock Text="{Binding MetaText}" Style="{StaticResource DimLabel}" Margin="0,4,0,0"/>
-                                        <Expander Header="{DynamicResource L_MC_Summary}" Margin="0,8,0,0"
-                                                  Style="{StaticResource MeetingExpander}"
-                                                  Foreground="{DynamicResource TextMutedBrush}"
-                                                  AutomationProperties.Name="{DynamicResource L_MC_ExpandSummary}"
-                                                  Visibility="{Binding HasSummary, Converter={StaticResource BoolVis}}">
-                                            <TextBlock Text="{Binding Meeting.Summary}" TextWrapping="Wrap"
-                                                       Style="{StaticResource BodyText}"
-                                                       Foreground="{DynamicResource TextBrush}" MaxWidth="860"/>
-                                        </Expander>
-                                    </StackPanel>
-                                </DataTemplate>
-                            </ListBox.ItemTemplate>
-                        </ListBox>
-                        <TextBlock x:Name="MeetingsEmpty" Text="{DynamicResource L_MC_Empty}"
-                                   Style="{StaticResource BodyText}" Foreground="{DynamicResource TextDimBrush}"
-                                   HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/>
-                    </Grid>
-                </Border>
+                <Grid Margin="0,16,0,0">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <!-- BB-083: фильтр встреч/тредов по пространству. -->
+                    <StackPanel Orientation="Horizontal" Grid.Row="0" Margin="0,0,0,8">
+                        <TextBlock Style="{StaticResource LabelText}" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource TextDimBrush}"
+                                   Text="{DynamicResource L_MCS_SpaceLabel}"/>
+                        <ComboBox x:Name="MeetingSpaceFilter" Width="200" Margin="8,0,0,0"
+                                  AutomationProperties.AutomationId="MeetingSpaceFilter"
+                                  SelectionChanged="OnMeetingSpaceFilterChanged"
+                                  ToolTip="{Binding Path=SelectedItem.Content, RelativeSource={RelativeSource Self}}"/>
+                    </StackPanel>
+                    <Border Grid.Row="1" Background="{DynamicResource PanelBrush}"
+                            BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10">
+                        <Grid>
+                            <ListBox x:Name="MeetingsList" BorderThickness="0" MouseDoubleClick="OnMeetingOpen">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal">
+                                                <Border CornerRadius="5" Padding="6,1" Margin="0,0,8,0" VerticalAlignment="Center"
+                                                        Background="{DynamicResource BgLightBrush}">
+                                                    <TextBlock Text="{Binding SpaceBadge}" Style="{StaticResource BadgeText}"
+                                                               Foreground="{DynamicResource TextMutedBrush}"/>
+                                                </Border>
+                                                <TextBlock Text="{Binding Title}" FontSize="14" FontWeight="Medium"
+                                                           LineHeight="20" LineStackingStrategy="BlockLineHeight"
+                                                           VerticalAlignment="Center"
+                                                           Foreground="{DynamicResource TextBrightBrush}" TextTrimming="CharacterEllipsis"/>
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding MetaText}" Style="{StaticResource DimLabel}" Margin="0,4,0,0"/>
+                                            <Expander Header="{DynamicResource L_MC_Summary}" Margin="0,8,0,0"
+                                                      Style="{StaticResource MeetingExpander}"
+                                                      Foreground="{DynamicResource TextMutedBrush}"
+                                                      AutomationProperties.Name="{DynamicResource L_MC_ExpandSummary}"
+                                                      Visibility="{Binding HasSummary, Converter={StaticResource BoolVis}}">
+                                                <TextBlock Text="{Binding Meeting.Summary}" TextWrapping="Wrap"
+                                                           Style="{StaticResource BodyText}"
+                                                           Foreground="{DynamicResource TextBrush}" MaxWidth="860"/>
+                                            </Expander>
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                            <TextBlock x:Name="MeetingsEmpty" Text="{DynamicResource L_MC_Empty}"
+                                       Style="{StaticResource BodyText}" Foreground="{DynamicResource TextDimBrush}"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/>
+                        </Grid>
+                    </Border>
+                </Grid>
             </TabItem>
 
-            <!-- ===================== ПРОЕКТЫ ===================== -->
-            <TabItem Header="{DynamicResource L_MC_Tab_Projects}" x:Name="ProjectsTab">
+            <!-- ===================== ПРОСТРАНСТВА И СФЕРЫ (бывш. «Проекты», AutomationId сохранён) -->
+            <TabItem x:Name="ProjectsTab" Header="{DynamicResource L_MCS_TabTitle}"
+                     AutomationProperties.AutomationId="ProjectsTab">
                 <!-- Левая колонка 280/240 по ширине содержимого (порог 1000, волна 05). -->
                 <Grid x:Name="ProjectsContent" Margin="0,16,0,0">
                     <Grid.ColumnDefinitions>
@@ -593,34 +647,58 @@
                     <Border Grid.Column="0" Background="{DynamicResource PanelBrush}"
                             BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10">
                         <DockPanel>
-                            <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="8,8,8,4">
-                                <Button Style="{StaticResource MiniButton}" Margin="0" Content="{DynamicResource L_MC_New}" Click="OnProjectNew"/>
+                            <WrapPanel DockPanel.Dock="Top" Margin="8,8,8,0">
+                                <Button Style="{StaticResource MiniButton}" Margin="0,0,8,4" Content="{DynamicResource L_MC_New}" Click="OnProjectNew"/>
+                                <Button x:Name="AutoOrganizeBtn" Style="{StaticResource MiniButton}" Margin="0,0,8,4"
+                                        AutomationProperties.AutomationId="AutoOrganizeMemoryBtn"
+                                        Content="{DynamicResource L_MCS_AutoOrganize}"
+                                        ToolTip="{DynamicResource L_MCS_AutoOrganizeTt}"
+                                        Click="OnAutoOrganize"/>
+                                <Button x:Name="McImportWizardBtn" Style="{StaticResource MiniButton}" Margin="0,0,8,4"
+                                        AutomationProperties.AutomationId="McImportWizardBtn"
+                                        Content="{DynamicResource L_MCS_ImportBtn}"
+                                        ToolTip="{DynamicResource L_MCS_ImportTt}"
+                                        Click="OnOpenImportWizard"/>
                                 <CheckBox x:Name="ShowArchivedCheck" Content="{DynamicResource L_MC_ShowArchived}"
-                                          Margin="12,0,0,0" VerticalAlignment="Center" Checked="OnProjectFilter" Unchecked="OnProjectFilter"/>
-                            </StackPanel>
+                                          Margin="0,0,0,4" VerticalAlignment="Center" Checked="OnProjectFilter" Unchecked="OnProjectFilter"/>
+                            </WrapPanel>
                             <ListBox x:Name="ProjectsList" BorderThickness="0" SelectionChanged="OnProjectSelect">
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
                                         <StackPanel>
-                                            <StackPanel Orientation="Horizontal">
+                                            <WrapPanel>
                                                 <TextBlock Text="{Binding Project.Name}" FontSize="14" FontWeight="Medium"
                                                            LineHeight="20" LineStackingStrategy="BlockLineHeight"
                                                            Foreground="{DynamicResource TextBrightBrush}" TextTrimming="CharacterEllipsis"/>
-                                                <Border CornerRadius="5" Padding="6,1" Margin="6,0,0,0" VerticalAlignment="Center"
+                                                <Border CornerRadius="5" Padding="6,1" Margin="6,1,0,0" VerticalAlignment="Center"
                                                         Background="{DynamicResource AccentDimBrush}"
                                                         Visibility="{Binding IsActive, Converter={StaticResource BoolVis}}">
                                                     <TextBlock Text="{DynamicResource L_MC_ActiveBadge}" Style="{StaticResource BadgeText}"
                                                                Foreground="{DynamicResource AccentTextBrush}"/>
                                                 </Border>
-                                                <Border CornerRadius="5" Padding="6,1" Margin="6,0,0,0" VerticalAlignment="Center"
+                                                <Border CornerRadius="5" Padding="6,1" Margin="6,1,0,0" VerticalAlignment="Center"
+                                                        Background="{DynamicResource BgLightBrush}"
+                                                        Visibility="{Binding Project.IsSystemArea, Converter={StaticResource BoolVis}}">
+                                                    <TextBlock Text="{DynamicResource L_MCS_AreaBadge}" Style="{StaticResource BadgeText}"
+                                                               Foreground="{DynamicResource TextMutedBrush}"/>
+                                                </Border>
+                                                <Border CornerRadius="5" Padding="6,1" Margin="6,1,0,0" VerticalAlignment="Center"
+                                                        Background="{DynamicResource BgLightBrush}"
+                                                        Visibility="{Binding Project.IsIsolated, Converter={StaticResource BoolVis}}">
+                                                    <TextBlock Text="NDA" Style="{StaticResource BadgeText}"
+                                                               Foreground="{DynamicResource TextMutedBrush}"/>
+                                                </Border>
+                                                <Border CornerRadius="5" Padding="6,1" Margin="6,1,0,0" VerticalAlignment="Center"
                                                         Background="{DynamicResource BgLightBrush}"
                                                         Visibility="{Binding Project.Archived, Converter={StaticResource BoolVis}}">
                                                     <TextBlock Text="{DynamicResource L_MC_ArchivedBadge}" Style="{StaticResource BadgeText}"
                                                                Foreground="{DynamicResource TextMutedBrush}"/>
                                                 </Border>
-                                            </StackPanel>
+                                            </WrapPanel>
                                             <TextBlock Text="{Binding Project.Description}" Style="{StaticResource BodyText}" Foreground="{DynamicResource TextDimBrush}"
                                                        Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+                                            <TextBlock Text="{Binding RowMeta}" Style="{StaticResource DimLabel}"
+                                                       Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
                                         </StackPanel>
                                     </DataTemplate>
                                 </ListBox.ItemTemplate>
@@ -628,30 +706,148 @@
                         </DockPanel>
                     </Border>
 
-                    <!-- Правая панель: редактор ИЛИ пустое состояние (переключает
-                         code-behind UpdateProjectPanelState: «Новый» показывает редактор
-                         и при SelectedItem=null; в базу ничего не пишет до «Сохранить»). -->
+                    <!-- Правая панель: карточка Пространства (BB-083) ИЛИ пустое состояние.
+                         Редактор расширен полями пространства — ScrollViewer, чтобы
+                         на 960x640 ничего не обрезалось. -->
                     <Border Grid.Column="2" Background="{DynamicResource PanelBrush}"
                             BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
                             CornerRadius="12" Padding="16">
                         <Grid>
-                            <StackPanel x:Name="ProjectEditor" Visibility="Collapsed">
-                                <TextBlock Text="{DynamicResource L_MC_Field_Name}" Style="{StaticResource LabelText}" Foreground="{DynamicResource TextDimBrush}"/>
-                                <TextBox x:Name="ProjectNameBox" Margin="0,6,0,20" Style="{StaticResource InputText}"/>
-                                <TextBlock Text="{DynamicResource L_MC_Field_Desc}" Style="{StaticResource LabelText}" Foreground="{DynamicResource TextDimBrush}"/>
-                                <TextBox x:Name="ProjectDescBox" Margin="0,6,0,0" Style="{StaticResource MultilineInputText}"
-                                         MinHeight="112"/>
-                                <WrapPanel Margin="0,8,0,-8">
-                                    <Button Style="{StaticResource MiniButton}" Margin="0,0,8,8"
-                                            Content="{DynamicResource L_MC_Btn_Save}" Click="OnProjectSave"/>
-                                    <Button x:Name="ProjectActiveBtn" Style="{StaticResource MiniButton}" Margin="0,0,8,8"
-                                            Content="{DynamicResource L_MC_SetActive}" Click="OnProjectSetActive"/>
-                                    <Button x:Name="ProjectArchiveBtn" Style="{StaticResource MiniButton}" Margin="0,0,8,8"
-                                            Content="{DynamicResource L_MC_Archive}" Click="OnProjectArchive"/>
-                                    <Button x:Name="ProjectDeleteBtn" Style="{StaticResource MiniButton}" Margin="0,0,8,8"
-                                            Content="{DynamicResource L_MC_Btn_Delete}" Click="OnProjectDelete"/>
-                                </WrapPanel>
-                            </StackPanel>
+                            <ScrollViewer x:Name="ProjectEditor" Visibility="Collapsed"
+                                          VerticalScrollBarVisibility="Auto"
+                                          HorizontalScrollBarVisibility="Disabled">
+                                <StackPanel>
+                                    <TextBlock Text="{DynamicResource L_MC_Field_Name}" Style="{StaticResource LabelText}" Foreground="{DynamicResource TextDimBrush}"/>
+                                    <TextBox x:Name="ProjectNameBox" Margin="0,6,0,10" Style="{StaticResource InputText}"/>
+
+                                    <TextBlock Text="{DynamicResource L_MCS_KindLabel}" Style="{StaticResource LabelText}" Foreground="{DynamicResource TextDimBrush}"/>
+                                    <ComboBox x:Name="ProjectKindCombo" Margin="0,6,0,10"
+                                              AutomationProperties.AutomationId="ProjectKindCombo">
+                                        <ComboBoxItem Content="{DynamicResource L_MCS_KindProject}" Tag="project" IsSelected="True"/>
+                                        <ComboBoxItem Content="{DynamicResource L_MCS_KindLifeArea}" Tag="life_area"/>
+                                    </ComboBox>
+
+                                    <TextBlock Text="{DynamicResource L_MC_Field_Desc}" Style="{StaticResource LabelText}" Foreground="{DynamicResource TextDimBrush}"/>
+                                    <TextBox x:Name="ProjectDescBox" Margin="0,6,0,10" Style="{StaticResource MultilineInputText}"
+                                             MinHeight="64" MaxHeight="120"/>
+
+                                    <TextBlock Text="{DynamicResource L_MCS_WorkspaceLabel}" Style="{StaticResource LabelText}" Foreground="{DynamicResource TextDimBrush}"/>
+                                    <Grid Margin="0,6,0,10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="WorkspacePathBox" Style="{StaticResource InputText}"
+                                                 AutomationProperties.AutomationId="WorkspacePathBox"
+                                                 ToolTip="{DynamicResource L_MCS_WorkspaceTt}"/>
+                                        <Button Grid.Column="1" Style="{StaticResource MiniButton}" Margin="8,0,0,0"
+                                                AutomationProperties.AutomationId="WorkspaceOpenBtn"
+                                                Content="{DynamicResource L_MCS_WorkspaceOpen}" ToolTip="{DynamicResource L_MCS_WorkspaceOpenTt}"
+                                                Click="OnWorkspaceOpen"/>
+                                        <Button Grid.Column="2" Style="{StaticResource MiniButton}" Margin="4,0,0,0"
+                                                AutomationProperties.AutomationId="WorkspaceBrowseBtn"
+                                                Content="{DynamicResource L_MCS_WorkspaceBrowse}" Click="OnWorkspaceBrowse"/>
+                                        <Button Grid.Column="3" Style="{StaticResource MiniButton}" Margin="4,0,0,0"
+                                                AutomationProperties.AutomationId="WorkspaceResetBtn"
+                                                Content="{DynamicResource L_MCS_WorkspaceReset}" ToolTip="{DynamicResource L_MCS_WorkspaceResetTt}"
+                                                Click="OnWorkspaceReset"/>
+                                    </Grid>
+
+                                    <TextBlock Text="{DynamicResource L_MCS_ScenarioLabel}" Style="{StaticResource LabelText}" Foreground="{DynamicResource TextDimBrush}"/>
+                                    <ComboBox x:Name="ScenarioCombo" Margin="0,6,0,10"
+                                              AutomationProperties.AutomationId="ScenarioCombo"
+                                              ToolTip="{DynamicResource L_MCS_ScenarioTt}"/>
+
+                                    <CheckBox x:Name="IsolatedCheck" Margin="0,0,0,10"
+                                              AutomationProperties.AutomationId="IsolatedCheck"
+                                              Content="{DynamicResource L_MCS_Isolated}"/>
+
+                                    <TextBlock Text="{DynamicResource L_MCS_ToolPresetLabel}" Style="{StaticResource LabelText}" Foreground="{DynamicResource TextDimBrush}"/>
+                                    <ComboBox x:Name="ToolPresetCombo" Margin="0,6,0,10"
+                                              AutomationProperties.AutomationId="ToolPresetCombo"
+                                              SelectionChanged="OnToolPresetChanged">
+                                        <ComboBoxItem Content="{DynamicResource L_MCS_ToolInherit}" Tag="inherit" IsSelected="True"/>
+                                        <ComboBoxItem Content="{DynamicResource L_MCS_ToolInterviewSafe}" Tag="interview_safe"/>
+                                        <ComboBoxItem Content="{DynamicResource L_MCS_ToolWorkMeeting}" Tag="work_meeting"/>
+                                        <ComboBoxItem Content="{DynamicResource L_MCS_ToolPersonalCopilot}" Tag="personal_copilot"/>
+                                        <ComboBoxItem Content="{DynamicResource L_MCS_ToolCustom}" Tag="personal_copilot_custom"/>
+                                    </ComboBox>
+                                    <TextBlock Text="{DynamicResource L_MCS_AllowlistLabel}" Style="{StaticResource LabelText}" Foreground="{DynamicResource TextDimBrush}"/>
+                                    <TextBox x:Name="ToolAllowlistBox" Margin="0,6,0,10" Style="{StaticResource MonoInputText}"
+                                             AutomationProperties.AutomationId="ToolAllowlistBox"
+                                             ToolTip="{DynamicResource L_MCS_AllowlistTt}"/>
+
+                                    <TextBlock Text="{DynamicResource L_MCS_PlaybookLabel}" Style="{StaticResource LabelText}" Foreground="{DynamicResource TextDimBrush}"/>
+                                    <TextBox x:Name="PlaybookBox" Margin="0,6,0,6" Style="{StaticResource MultilineInputText}"
+                                             AutomationProperties.AutomationId="PlaybookBox"
+                                             MinHeight="96" MaxHeight="180" AcceptsTab="True"
+                                             FontFamily="{DynamicResource MonoFont}" FontSize="12"
+                                             VerticalScrollBarVisibility="Auto"
+                                             ToolTip="{DynamicResource L_MCS_PlaybookTt}"/>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                        <Button Style="{StaticResource MiniButton}" Margin="0"
+                                                AutomationProperties.AutomationId="PlaybookImportBtn"
+                                                Content="{DynamicResource L_MCS_PlaybookImport}" Click="OnPlaybookImport"/>
+                                        <Button Style="{StaticResource MiniButton}" Margin="8,0,0,0"
+                                                AutomationProperties.AutomationId="PlaybookExportBtn"
+                                                Content="{DynamicResource L_MCS_PlaybookExport}" Click="OnPlaybookExport"/>
+                                    </StackPanel>
+
+                                    <TextBlock Text="{DynamicResource L_MCS_LinkedPeople}" Style="{StaticResource LabelText}" Foreground="{DynamicResource TextDimBrush}"/>
+                                    <ItemsControl x:Name="LinkedPeopleList" Margin="0,4,0,4">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <WrapPanel/>
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border CornerRadius="5" Padding="6,2" Margin="0,0,6,6"
+                                                        Background="{DynamicResource BgLightBrush}">
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <TextBlock Text="{Binding Name}" Style="{StaticResource BadgeText}"
+                                                                   VerticalAlignment="Center"
+                                                                   Foreground="{DynamicResource TextBrush}"/>
+                                                        <Button Content="✕" FontSize="9" Padding="3,0" Margin="6,0,0,0"
+                                                                VerticalAlignment="Center" Cursor="Hand"
+                                                                Background="Transparent" BorderThickness="0"
+                                                                Foreground="{DynamicResource TextMutedBrush}"
+                                                                ToolTip="{DynamicResource L_MCS_UnlinkTt}"
+                                                                Click="OnLinkedPersonRemove"/>
+                                                    </StackPanel>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                    <TextBlock x:Name="LinkedPeopleEmpty" Text="{DynamicResource L_MCS_LinkedPeopleEmpty}"
+                                               Style="{StaticResource DimLabel}" Margin="0,0,0,4" TextWrapping="Wrap"/>
+                                    <Grid Margin="0,0,0,10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <ComboBox x:Name="LinkPersonCombo"
+                                                  AutomationProperties.AutomationId="LinkPersonCombo"
+                                                  ToolTip="{DynamicResource L_MCS_LinkedPersonTt}"/>
+                                        <Button Grid.Column="1" Style="{StaticResource MiniButton}" Margin="8,0,0,0"
+                                                AutomationProperties.AutomationId="LinkPersonBtn"
+                                                Content="{DynamicResource L_MCS_LinkBtn}" Click="OnLinkPerson"/>
+                                    </Grid>
+
+                                    <WrapPanel Margin="0,8,0,-8">
+                                        <Button Style="{StaticResource MiniButton}" Margin="0,0,8,8"
+                                                Content="{DynamicResource L_MC_Btn_Save}" Click="OnProjectSave"/>
+                                        <Button x:Name="ProjectActiveBtn" Style="{StaticResource MiniButton}" Margin="0,0,8,8"
+                                                Content="{DynamicResource L_MC_SetActive}" Click="OnProjectSetActive"/>
+                                        <Button x:Name="ProjectArchiveBtn" Style="{StaticResource MiniButton}" Margin="0,0,8,8"
+                                                Content="{DynamicResource L_MC_Archive}" Click="OnProjectArchive"/>
+                                        <Button x:Name="ProjectDeleteBtn" Style="{StaticResource MiniButton}" Margin="0,0,8,8"
+                                                Content="{DynamicResource L_MC_Btn_Delete}" Click="OnProjectDelete"/>
+                                    </WrapPanel>
+                                </StackPanel>
+                            </ScrollViewer>
                             <StackPanel x:Name="ProjectEmptyPanel" Visibility="Collapsed"
                                         VerticalAlignment="Center" HorizontalAlignment="Center">
                                 <TextBlock Text="{DynamicResource L_MC_SelectProjectTitle}"
@@ -682,8 +878,13 @@
                             BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10">
                         <DockPanel>
                             <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="8,8,8,4">
-                                <Button Style="{StaticResource MiniButton}" Margin="0" Content="{DynamicResource L_MC_New}" Click="OnPersonNew"/>
+                                <Button Style="{StaticResource MiniButton}" Margin="0,0,6,0" Content="{DynamicResource L_MC_New}" Click="OnPersonNew"/>
+                                <Button x:Name="PersonSyncBtn" Style="{StaticResource MiniButton}" Margin="0"
+                                        Content="{DynamicResource L_MCP_SyncBtn}" Click="OnPersonSync"/>
                             </StackPanel>
+                            <!-- Индикатор автозаполнения «Людей» из памяти. -->
+                            <ProgressBar x:Name="PersonSyncProgress" DockPanel.Dock="Top" Height="3" Margin="8,0,8,0"
+                                         Minimum="0" Maximum="100" IsIndeterminate="True" Visibility="Collapsed"/>
                             <ListBox x:Name="PeopleList" BorderThickness="0" SelectionChanged="OnPersonSelect">
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>

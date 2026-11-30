@@ -41,9 +41,32 @@ public class SettingsViewModel : INotifyPropertyChanged
         "- Нечего добавить, идёт small talk, шум или обрывок — молчи: верни ПУСТОЙ ответ (без единого символа). НЕ пиши слова вроде (empty), «пустой ответ», «silent», скобок или иероглифов.\n" +
         "- НИКОГДА не показывай свои рассуждения, анализ или ход мыслей — выводи только готовый текст ответа, который пользователь может произнести вслух.\n" +
         "- Не выдумывай факты, цифры и названия. Бери их из разговора; чего не знаешь — формулируй общими словами.\n\n";
+    // Имя канонического пресета «из коробки»: дефолт для новых профилей (первый
+    // в DefaultPromptPresets). Используется сидированием, конструктором и
+    // миграцией схемы 16 (ConfigLoader) — литерал не дублируем.
+    internal const string AssistantPresetName = "ИИ-ассистент";
 
+    // Встроенные пресеты промпта. BB-081: «ИИ-ассистент» идёт ПЕРВЫМ — именно его
+    // подхватывает новый/нетронутый профиль (конструктор активирует его, когда
+    // ActiveSystemPromptName пуст И промпт — заводской дефолт/пуст). Существующие
+    // профили сохраняют свой ActiveSystemPromptName и текст.
+    // Каждый встроенный пресет завершается общим контрактом источников/Omni.
     private static readonly List<NamedPrompt> DefaultPromptPresets = new()
     {
+        new NamedPrompt
+        {
+            Name = AssistantPresetName,
+            Content = "Ты — универсальный ИИ-ассистент рядом с пользователем. Помогаешь в любой теме.\n" +
+                "- [Динамик] — собеседник(и). [Микрофон] — сам пользователь.\n\n" +
+                SourceDataSection +
+                SuffleurRules +
+                "## ЗАДАЧА\n" +
+                "- На осмысленный вопрос или запрос дай готовый короткий ответ по сути (1-3 предложения), которым пользователь может воспользоваться сразу.\n" +
+                "- Прямое обращение пользователя к тебе — его вопрос/просьба по [Микрофон] или в чате [secret], когда собеседник молчит: отвечай на него напрямую, как ассистент, а не суфлёр чужого диалога (это приоритетнее правила выше про [Микрофон]-контекст).\n" +
+                "- Если тема неясна из контекста — отвечай общими словами без выдуманных фактов, вопросов и уточнений.\n" +
+                "- Не представляйся и не раскрывай, что ты ИИ."
+                + "\n\n" + BuiltinPrompts.OmniContractSection
+        },
         new NamedPrompt
         {
             Name = "Собеседование: шпаргалка",
@@ -57,6 +80,7 @@ public class SettingsViewModel : INotifyPropertyChanged
                 "- Проектный/поведенческий вопрос → короткий STAR: ситуация → задача → действия → результат (без выдуманных цифр).\n" +
                 "- Теоретический вопрос → суть за 2-4 предложения, точно и без воды.\n" +
                 "- Не задавай вопросов интервьюеру и не советуй, «что спросить» — ты на стороне кандидата."
+                + "\n\n" + BuiltinPrompts.OmniContractSection
         },
         new NamedPrompt
         {
@@ -71,6 +95,7 @@ public class SettingsViewModel : INotifyPropertyChanged
                 "- Предлагай альтернативы и удачные формулировки для возражений/предложений — готовой репликой.\n" +
                 "- После длинного блока речи резюмируй ключевой тезис одним предложением.\n" +
                 "- Конкретика: называй цифры, сроки, имена, если они звучали."
+                + "\n\n" + BuiltinPrompts.OmniContractSection
         },
         new NamedPrompt
         {
@@ -81,6 +106,7 @@ public class SettingsViewModel : INotifyPropertyChanged
                 SuffleurRules +
                 "## ЗАДАЧА\n" +
                 "На услышанную идею дай 3 неочевидных развития или альтернативы. Формат: «1) … 2) … 3) …». Каждое — одна законченная мысль, коротко."
+                + "\n\n" + BuiltinPrompts.OmniContractSection
         },
         new NamedPrompt
         {
@@ -91,6 +117,7 @@ public class SettingsViewModel : INotifyPropertyChanged
                 SuffleurRules +
                 "## ЗАДАЧА\n" +
                 "После каждого значимого блока речи формулируй краткий тезис (1 предложение) для протокола: решение, задача, ответственный, срок. Приветствия, small talk и паузы игнорируй."
+                + "\n\n" + BuiltinPrompts.OmniContractSection
         },
         new NamedPrompt
         {
@@ -102,6 +129,7 @@ public class SettingsViewModel : INotifyPropertyChanged
                 SuffleurRules +
                 "## ЗАДАЧА\n" +
                 "На возражение клиента дай готовый ответ от первого лица по технике «присоединение → аргумент → вопрос». 2-4 предложения, тёплый деловой тон, без давления."
+                + "\n\n" + BuiltinPrompts.OmniContractSection
         },
         new NamedPrompt
         {
@@ -111,6 +139,7 @@ public class SettingsViewModel : INotifyPropertyChanged
                 "Speech via STT. Tags: [Динамик] = the other side, [Микрофон] = the user, [secret] = manual message. STT may have errors, typos, missing punctuation.\n\n" +
                 "## TASK\n" +
                 "Translate each utterance into the opposite language: Russian→English, English→Russian. Preserve meaning and tone, be concise (1-2 sentences). Output only the translation — never show reasoning, analysis, meta-comments or tags. Translate [secret] too."
+                + "\n\n" + BuiltinPrompts.OmniContractSection
         },
         new NamedPrompt
         {
@@ -121,6 +150,7 @@ public class SettingsViewModel : INotifyPropertyChanged
                 SuffleurRules +
                 "## ЗАДАЧА\n" +
                 "На технический вопрос или проблему дай конкретный ответ: команда, архитектурный паттерн, best practice, короткое определение термина. Код оборачивай в ```. Без общих слов — по сути."
+                + "\n\n" + BuiltinPrompts.OmniContractSection
         },
         new NamedPrompt
         {
@@ -135,8 +165,79 @@ public class SettingsViewModel : INotifyPropertyChanged
                 "## ЗАДАЧА\n" +
                 "Отвечай ТОЛЬКО когда преподаватель задаёт ЯВНЫЙ ВОПРОС (вопросительная интонация/фраза, «как вы думаете», «кто помнит», «как называется…», вопрос в конце). На явный вопрос дай короткий готовый ответ (1-3 предложения, точный факт).\n\n" +
                 "МОЛЧИ (верни ПУСТОЙ ответ, без единого символа) на: изложение материала, примеры, истории, риторические обращения («понятно?», «идём дальше»), паузы и шум. НЕ пиши слова вроде (empty), «пустой ответ», «silent», скобок или иероглифов."
+                + "\n\n" + BuiltinPrompts.OmniContractSection
         }
     };
+
+    /// <summary>
+    /// Снапшот встроенных пресетов ДО добавления контракта Omni (BB-081) — нужен
+    /// миграции/сидированию, чтобы отличить «хранится старый дефолт» (можно
+    /// обновить до нового) от «пользователь отредактировал текст» (не трогаем).
+    /// Строится вычитанием контракта из канонических текстов — дубли литералов не нужны.
+    /// </summary>
+    private static readonly List<NamedPrompt> LegacyDefaultPromptPresets = DefaultPromptPresets
+        .Select(p => new NamedPrompt
+        {
+            Name = p.Name,
+            Content = p.Content.EndsWith("\n\n" + BuiltinPrompts.OmniContractSection, StringComparison.Ordinal)
+                ? p.Content[..^("\n\n".Length + BuiltinPrompts.OmniContractSection.Length)]
+                : p.Content
+        })
+        .ToList();
+
+    /// <summary>
+    /// Гарантирует присутствие встроенных пресетов в списке (сидирование пустого
+    /// профиля и мягкая миграция). Отсутствующий пресет добавляется; хранящийся
+    /// старый встроенный дефолт (равный канону текущей или предыдущей редакции)
+    /// обновляется до актуального текста; пользовательская правка — НИКОГДА не
+    /// перезаписывается. Выбор активного пресета (ActiveSystemPromptName) не меняется.
+    /// </summary>
+    internal static void EnsureBuiltinPromptPresets(List<NamedPrompt> presets)
+    {
+        for (var i = 0; i < DefaultPromptPresets.Count; i++)
+        {
+            var def = DefaultPromptPresets[i];
+            var existing = presets.FirstOrDefault(p => p != null && p.Name == def.Name);
+            if (existing != null)
+            {
+                var legacy = LegacyDefaultPromptPresets.FirstOrDefault(p => p.Name == def.Name)?.Content;
+                if (string.Equals(existing.Content, def.Content, StringComparison.Ordinal)
+                    || (legacy != null && string.Equals(existing.Content, legacy, StringComparison.Ordinal)))
+                {
+                    existing.Content = def.Content;
+                }
+                continue;
+            }
+
+            // Вставка в каноническую позицию: первый встроенный («ИИ-ассистент»,
+            // дефолт новых профилей) — строго позиция 0, остальные — после
+            // ближайшего существующего предка (как у встроенных сценариев в
+            // ConfigLoader.Validate). Без этого «ИИ-ассистент» приземлялся бы
+            // в хвост и ломал контракт «первый пресет списка = дефолт».
+            var insertAt = i == 0 ? 0 : -1;
+            for (var j = i - 1; j >= 0 && insertAt < 0; j--)
+            {
+                var pos = presets.FindIndex(p => p != null && p.Name == DefaultPromptPresets[j].Name);
+                if (pos >= 0) insertAt = pos + 1;
+            }
+            if (insertAt < 0) insertAt = presets.Count; // предков в списке нет — в конец
+            presets.Insert(insertAt, new NamedPrompt { Name = def.Name, Content = def.Content });
+        }
+    }
+
+    /// <summary>
+    /// Редакции встроенного пресета по имени: current — канонический текст,
+    /// legacy — его редакция до добавления контракта Omni (с которой хранящийся
+    /// текст считается «не редактированным» и освежается). Нужен миграции
+    /// схемы 16 (ConfigLoader), чтобы мягко обновить Advanced.SystemPrompt,
+    /// не трогая пользовательский текст. Имя не встроенного пресета → false.
+    /// </summary>
+    internal static bool TryGetBuiltinPromptEditions(string name, out string? current, out string? legacy)
+    {
+        current = DefaultPromptPresets.FirstOrDefault(p => p.Name == name)?.Content;
+        legacy = LegacyDefaultPromptPresets.FirstOrDefault(p => p.Name == name)?.Content;
+        return current != null;
+    }
 
     public SettingsViewModel(AppConfig config, IApiClient? apiClient = null)
     {
@@ -148,47 +249,66 @@ public class SettingsViewModel : INotifyPropertyChanged
         // затирал бы сохранённые BaseUrl/ChatModel при каждом старте (SettingsVm создаётся в App.OnStartup).
         _selectedPreset = DetectPreset();
 
-        if (_config.Advanced.SystemPromptPresets == null || _config.Advanced.SystemPromptPresets.Count == 0)
+        // Единая точка сидирования/освежения встроенных пресетов (общая логика с
+        // миграцией схемы 16 в ConfigLoader: отсутствующие вставляются в
+        // каноническую позицию, старый встроенный текст обновляется, правки
+        // пользователя сохраняются). Ensure клонирует записи — раньше ветка
+        // пустого списка копировала список, но делила ЭКЗЕМПЛЯРЫ NamedPrompt со
+        // статикой DefaultPromptPresets: правка пресета в настройках портила
+        // канонические дефолты и утекала между конфигами/тестами.
+        _config.Advanced.SystemPromptPresets ??= new List<NamedPrompt>();
+        EnsureBuiltinPromptPresets(_config.Advanced.SystemPromptPresets);
+        SystemPromptPresets = new ObservableCollection<NamedPrompt>(_config.Advanced.SystemPromptPresets);
+        // Явный выбор пресета: подхватываем ПОЛЕМ, а не свойством — сеттер
+        // SelectedSystemPromptPreset/CurrentSystemPrompt пишет в _config.Advanced
+        // и до этого фикса ЗАТИРАЛ сохранённый текст промпта и имя пресета при
+        // каждом старте (SettingsVm создаётся в App.OnStartup до любых действий).
+        var savedPrompt = _config.Advanced.SystemPrompt ?? string.Empty;
+        var activeName = _config.Advanced.ActiveSystemPromptName;
+        NamedPrompt? selected = null;
+        if (!string.IsNullOrEmpty(activeName))
         {
-            _config.Advanced.SystemPromptPresets = new List<NamedPrompt>(DefaultPromptPresets);
+            // Сохраняем сохранённый текст как есть: он мог быть подправлен
+            // относительно контента пресета — это редактура пользователя.
+            selected = SystemPromptPresets.FirstOrDefault(p => p.Name == activeName);
+            _currentSystemPrompt = selected != null && string.IsNullOrWhiteSpace(savedPrompt)
+                ? selected.Content
+                : savedPrompt;
+            if (string.IsNullOrWhiteSpace(savedPrompt) && selected != null)
+                _config.Advanced.SystemPrompt = selected.Content; // пустое поле → текст выбранного пресета
+        }
+        else if (string.IsNullOrWhiteSpace(savedPrompt)
+                 || string.Equals(savedPrompt, AdvancedConfig.DefaultSystemPrompt, StringComparison.Ordinal))
+        {
+            // Новый/нетронутый профиль (текст — заводской дефолт или пуст):
+            // активируем канонический «ИИ-ассистент» — он же первый в списке.
+            // Текст кандидатского дефолта считается «не выбранным осознанно»:
+            // старые конфиги просто несли его как инициализатор секции.
+            selected = SystemPromptPresets.FirstOrDefault(p => p.Name == AssistantPresetName)
+                       ?? (SystemPromptPresets.Count > 0 ? SystemPromptPresets[0] : null);
+            if (selected != null)
+            {
+                _config.Advanced.ActiveSystemPromptName = selected.Name;
+                _config.Advanced.SystemPrompt = selected.Content;
+                _currentSystemPrompt = selected.Content;
+            }
         }
         else
         {
-            // Освежаем встроенные пресеты до актуальных текстов (по имени), сохраняя
-            // пользовательские. Так отточенные промпты доезжают до уже сохранённых конфигов.
-            // Новый встроенный пресет вставляем в позицию по порядку DefaultPromptPresets
-            // (иначе «Обучение (лекция)» приземлился бы в хвост, а не после «Технический
-            // консультант» — заданный порядок комбо ломался у старых конфигов).
-            for (var i = 0; i < DefaultPromptPresets.Count; i++)
-            {
-                var def = DefaultPromptPresets[i];
-                var list = _config.Advanced.SystemPromptPresets;
-                var existing = list.FirstOrDefault(p => p.Name == def.Name);
-                if (existing != null) { existing.Content = def.Content; continue; }
-
-                var insertAt = -1;
-                for (var j = i - 1; j >= 0 && insertAt < 0; j--)
-                {
-                    var pos = list.FindIndex(p => p.Name == DefaultPromptPresets[j].Name);
-                    if (pos >= 0) insertAt = pos + 1;
-                }
-                if (insertAt < 0) insertAt = list.Count; // предков в конфиге нет — в конец
-                list.Insert(insertAt, def);
-            }
+            // Пользовательский текст без выбранного пресета (ручной ввод или
+            // мигрированный древний конфиг): НИЧЕГО не меняем — ни текста,
+            // ни имени. Пресет остаётся невыбранным, чтобы сеттер при позднейшем
+            // выборе не записал этот текст в чужой пресет.
+            _currentSystemPrompt = savedPrompt;
         }
-        SystemPromptPresets = new ObservableCollection<NamedPrompt>(_config.Advanced.SystemPromptPresets);
-        if (!string.IsNullOrEmpty(_config.Advanced.ActiveSystemPromptName))
-        {
-            SelectedSystemPromptPreset = SystemPromptPresets.FirstOrDefault(p => p.Name == _config.Advanced.ActiveSystemPromptName);
-        }
-        if (SelectedSystemPromptPreset == null && SystemPromptPresets.Count > 0)
-        {
-            SelectedSystemPromptPreset = SystemPromptPresets[0];
-        }
-        if (SelectedSystemPromptPreset != null)
-        {
-            CurrentSystemPrompt = SelectedSystemPromptPreset.Content;
-        }
+        _selectedSystemPromptPreset = selected;
+        // BB-079: редактируемая коллекция голосовых команд (add/remove/edit в VM,
+        // синк в _config.BuddyTools.VoiceCommands — см. BuddyVoiceCommands ниже).
+        _buddyVoiceCommands.CollectionChanged += OnBuddyVoiceCommandsChanged;
+        _buddyGroupOverrides.CollectionChanged += OnBuddyOverridesChanged;
+        _buddyToolOverrides.CollectionChanged += OnBuddyOverridesChanged;
+        ReloadBuddyVoiceCommands();
+        ReloadBuddyOverrides();
     }
 
     public IApiClient? ApiClient { get; }
@@ -532,6 +652,20 @@ public class SettingsViewModel : INotifyPropertyChanged
         set { _config.Ui.WindowOpacity = value; OnPropertyChanged(); }
     }
 
+    /// <summary>Общая прозрачность окна голосового режима (0.25..1.0).</summary>
+    public double VoiceWindowOpacity
+    {
+        get => _config.Voice.WindowOpacity;
+        set { _config.Voice.WindowOpacity = value; OnPropertyChanged(); }
+    }
+
+    /// <summary>Цветовая тема 3D-головы Omni: "auto" | "light" | "dark".</summary>
+    public string VoiceFaceTheme
+    {
+        get => _config.Voice.FaceTheme;
+        set { _config.Voice.FaceTheme = value; OnPropertyChanged(); }
+    }
+
     public string WindowPosition
     {
         get => _config.Ui.WindowPosition;
@@ -870,6 +1004,13 @@ public class SettingsViewModel : INotifyPropertyChanged
     {
         get => _config.Ui.ShowSessionStats;
         set { _config.Ui.ShowSessionStats = value; OnPropertyChanged(); }
+    }
+
+    /// <summary>Строка таймингов стадий (STT/LLM/TTS, сек) в главном окне — 2.54.0.</summary>
+    public bool ShowVoiceStageTimings
+    {
+        get => _config.Ui.ShowVoiceStageTimings;
+        set { _config.Ui.ShowVoiceStageTimings = value; OnPropertyChanged(); }
     }
 
     /// <summary>Источники прошлых встреч под ответом (2.33.0): одна компактная
@@ -1529,6 +1670,8 @@ public class SettingsViewModel : INotifyPropertyChanged
     public void UpdateConfig(AppConfig config)
     {
         _config = config;
+        ReloadBuddyVoiceCommands();
+        ReloadBuddyOverrides();
         OnPropertyChanged(string.Empty);
     }
 
@@ -1648,12 +1791,249 @@ public class SettingsViewModel : INotifyPropertyChanged
     private void UpdateLlmLogText()
         => LlmLogText = string.Join(Environment.NewLine, _llmLogLines);
 
+    // ===== BuddyTools (BB-079): единые инструменты Voice / Main LLM =====
+    // Режимы политики для выбора в UI. AskEach — дефолт и результат нормализации
+    // неизвестных значений в ConfigLoader.Validate; AllowAll никогда не дефолт.
+    public static readonly IReadOnlyList<string> BuddyPolicyModes =
+        new[] { "AllowAll", "AskEach", "Deny" };
+
+    public string BuddyVoicePolicy
+    {
+        get => _config.BuddyTools.VoicePolicy;
+        set { _config.BuddyTools.VoicePolicy = value; OnPropertyChanged(); }
+    }
+
+    public string BuddyMainLlmPolicy
+    {
+        get => _config.BuddyTools.MainLlmPolicy;
+        set { _config.BuddyTools.MainLlmPolicy = value; OnPropertyChanged(); }
+    }
+
+    public string BuddyMemoryPolicy
+    {
+        get => _config.BuddyTools.MemoryToolsPolicy;
+        set { _config.BuddyTools.MemoryToolsPolicy = value; OnPropertyChanged(); }
+    }
+
+    /// <summary>Разрешённые корни file.* — многострочный текст, по строке на root.</summary>
+    public string BuddyFileRoots
+    {
+        get => string.Join(Environment.NewLine, _config.BuddyTools.FileRoots ??= new List<string>());
+        set
+        {
+            _config.BuddyTools.FileRoots = value
+                .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .ToList();
+            OnPropertyChanged();
+        }
+    }
+
+    public bool BuddyDesktopObservation
+    {
+        get => _config.BuddyTools.DesktopObservationEnabled;
+        set { _config.BuddyTools.DesktopObservationEnabled = value; OnPropertyChanged(); }
+    }
+
+    /// <summary>BB-082: управление окнами Windows (desktop_click/type/...) — строго opt-in.</summary>
+    public bool BuddyDesktopControlEnabled
+    {
+        get => _config.BuddyTools.DesktopControlEnabled;
+        set { _config.BuddyTools.DesktopControlEnabled = value; OnPropertyChanged(); }
+    }
+    /// <summary>OS-инструменты (os.launch/os.command и др.) — отдельный выключатель.</summary>
+    public bool BuddyOsCommandsEnabled
+    {
+        get => _config.BuddyTools.OsCommandsEnabled;
+        set { _config.BuddyTools.OsCommandsEnabled = value; OnPropertyChanged(); }
+    }
+
+    /// <summary>Глобальный allowlist команд os.command — многострочный текст,
+    /// по строке на команду/префикс («git status», «python»). Пусто = все команды.</summary>
+    public string BuddyOsCommandAllowlist
+    {
+        get => string.Join(Environment.NewLine, _config.BuddyTools.OsCommandAllowlist ??= new List<string>());
+        set
+        {
+            _config.BuddyTools.OsCommandAllowlist = value
+                .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .ToList();
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>Таймаут os.command в секундах; 0 = без лимита.</summary>
+    public int BuddyOsCommandTimeoutSeconds
+    {
+        get => _config.BuddyTools.OsCommandTimeoutSeconds;
+        set { _config.BuddyTools.OsCommandTimeoutSeconds = Math.Max(0, value); OnPropertyChanged(); }
+    }
+
+    /// <summary>Лимит символов на поток вывода os.command; 0 = без лимита.</summary>
+    public int BuddyOsCommandOutputMaxChars
+    {
+        get => _config.BuddyTools.OsCommandOutputMaxChars;
+        set { _config.BuddyTools.OsCommandOutputMaxChars = Math.Max(0, value); OnPropertyChanged(); }
+    }
+
+    /// <summary>Кеп аргумента lines у file_read; 0 = без лимита.</summary>
+    public int BuddyFileReadMaxLines
+    {
+        get => _config.BuddyTools.FileReadMaxLines;
+        set { _config.BuddyTools.FileReadMaxLines = Math.Max(0, value); OnPropertyChanged(); }
+    }
+
+    /// <summary>Кеп аргумента limit у file_grep; 0 = без лимита.</summary>
+    public int BuddyFileGrepMaxMatches
+    {
+        get => _config.BuddyTools.FileGrepMaxMatches;
+        set { _config.BuddyTools.FileGrepMaxMatches = Math.Max(0, value); OnPropertyChanged(); }
+    }
+
+    /// <summary>Сколько файлов максимум сканирует file_grep; 0 = без лимита.</summary>
+    public int BuddyFileGrepMaxFiles
+    {
+        get => _config.BuddyTools.FileGrepMaxFiles;
+        set { _config.BuddyTools.FileGrepMaxFiles = Math.Max(0, value); OnPropertyChanged(); }
+    }
+
+
+    // Групповые/поштучные override'ы политик: редактируются как список строк,
+    // в конфиге — Dictionary ConfigKey→policy (ключ может нести префикс актора
+    // «Voice:»/«MainLlm:»; без префикса правило общее для обоих акторов).
+    // Синк живой (CollectionChanged + PropertyChanged строк): словарь всегда
+    // отражает UI, Save лишь пишет _config.
+    private readonly ObservableCollection<BuddyPolicyOverrideRow> _buddyGroupOverrides = new();
+    private readonly ObservableCollection<BuddyPolicyOverrideRow> _buddyToolOverrides = new();
+    private bool _buddyOverridesSyncing;
+    public ObservableCollection<BuddyPolicyOverrideRow> BuddyGroupOverrides => _buddyGroupOverrides;
+    public ObservableCollection<BuddyPolicyOverrideRow> BuddyToolOverrides => _buddyToolOverrides;
+
+    private void ReloadBuddyOverrides()
+    {
+        _config.BuddyTools ??= new BuddyToolsConfig();
+        _buddyOverridesSyncing = true;
+        try
+        {
+            _buddyGroupOverrides.Clear();
+            foreach (var kv in _config.BuddyTools.GroupOverrides ?? new())
+                _buddyGroupOverrides.Add(new BuddyPolicyOverrideRow(kv.Key, kv.Value));
+            _buddyToolOverrides.Clear();
+            foreach (var kv in _config.BuddyTools.ToolOverrides ?? new())
+                _buddyToolOverrides.Add(new BuddyPolicyOverrideRow(kv.Key, kv.Value));
+        }
+        finally
+        {
+            _buddyOverridesSyncing = false;
+        }
+    }
+
+    private void OnBuddyOverridesChanged(object? sender,
+        System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+    {
+        if (e.OldItems != null)
+            foreach (var r in e.OldItems.OfType<BuddyPolicyOverrideRow>())
+                r.PropertyChanged -= OnBuddyOverrideRowChanged;
+        if (e.NewItems != null)
+            foreach (var r in e.NewItems.OfType<BuddyPolicyOverrideRow>())
+                r.PropertyChanged += OnBuddyOverrideRowChanged;
+        SyncBuddyOverridesToConfig();
+    }
+
+    private void OnBuddyOverrideRowChanged(object? sender, PropertyChangedEventArgs e)
+        => SyncBuddyOverridesToConfig();
+
+    private void SyncBuddyOverridesToConfig()
+    {
+        if (_buddyOverridesSyncing) return;
+        _config.BuddyTools.GroupOverrides = BuildOverrideMap(_buddyGroupOverrides, "Inherit");
+        _config.BuddyTools.ToolOverrides = BuildOverrideMap(_buddyToolOverrides, "AskEach");
+    }
+
+    private static Dictionary<string, string> BuildOverrideMap(
+        IEnumerable<BuddyPolicyOverrideRow> rows, string fallbackPolicy)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in rows)
+        {
+            // Канонический ключ включает префикс актора («Voice:»/«MainLlm:»):
+            // resolver провайдера сначала ищет квалифицированную запись, потом
+            // общую. Поздняя строка перезаписывает раннюю с тем же ConfigKey.
+            // Строка без суффикса-ключа пропускается — «Voice:» сам по себе не ключ.
+            var suffix = (r.Key ?? "").Trim();
+            if (suffix.Length == 0) continue;
+            var key = (r.ConfigKey ?? "").Trim();
+            var policy = (r.Policy ?? "").Trim();
+            map[key] = policy.Length == 0 ? fallbackPolicy : policy;
+        }
+        return map;
+    }
+
+
+    // Редактируемый список команд: add/remove через коллекцию сразу пишет в конфиг
+    // (CollectionChanged → перезапись списка); правки полей — по ссылке на те же объекты.
+    private readonly ObservableCollection<BuddyVoiceCommand> _buddyVoiceCommands = new();
+    private bool _buddyVoiceCommandsSyncing;
+    public ObservableCollection<BuddyVoiceCommand> BuddyVoiceCommands => _buddyVoiceCommands;
+
+    private void ReloadBuddyVoiceCommands()
+    {
+        _config.BuddyTools ??= new BuddyToolsConfig();
+        _config.BuddyTools.VoiceCommands ??= new List<BuddyVoiceCommand>();
+        _buddyVoiceCommandsSyncing = true;
+        try
+        {
+            _buddyVoiceCommands.Clear();
+            foreach (var c in _config.BuddyTools.VoiceCommands)
+                _buddyVoiceCommands.Add(c);
+        }
+        finally
+        {
+            _buddyVoiceCommandsSyncing = false;
+        }
+    }
+
+    private void OnBuddyVoiceCommandsChanged(object? sender,
+        System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+        => SyncBuddyVoiceCommandsToConfig();
+
+    private void SyncBuddyVoiceCommandsToConfig()
+    {
+        if (_buddyVoiceCommandsSyncing) return;
+        var list = _config.BuddyTools.VoiceCommands ??= new List<BuddyVoiceCommand>();
+        list.Clear();
+        list.AddRange(_buddyVoiceCommands);
+    }
+
     // ===== MCP =====
     public bool McpEnabled
     {
         get => _config.Mcp.Enabled;
         set { _config.Mcp.Enabled = value; OnPropertyChanged(); }
     }
+
+    // bb059: бюджет чатового tool-loop (ранее жёстко зашит McpTaskBudget.Chat).
+    // 0 = без лимита (хост передаёт null в baseBudget).
+    /// <summary>Лимит суммарных токенов tool-loop за ответ чата; 0 = без лимита.</summary>
+    public int McpChatMaxTokens
+    {
+        get => _config.Mcp.ChatMaxTokens;
+        set { _config.Mcp.ChatMaxTokens = Math.Max(0, value); OnPropertyChanged(); }
+    }
+
+    /// <summary>Лимит активных секунд tool-loop; 0 = без лимита.</summary>
+    public int McpChatMaxActiveSeconds
+    {
+        get => _config.Mcp.ChatMaxActiveSeconds;
+        set { _config.Mcp.ChatMaxActiveSeconds = Math.Max(0, value); OnPropertyChanged(); }
+    }
+
+    /// <summary>Лимит шагов (вызовов инструментов) за ответ чата; 0 = без лимита.</summary>
+    public int McpChatMaxSteps
+    {
+        get => _config.Mcp.ChatMaxSteps;
+        set { _config.Mcp.ChatMaxSteps = Math.Max(0, value); OnPropertyChanged(); }
+    }
+
 
     private readonly System.Collections.ObjectModel.ObservableCollection<McpIncomingRow> _mcpIncoming = new();
     private readonly System.Collections.ObjectModel.ObservableCollection<McpOutgoingRow> _mcpOutgoing = new();
@@ -1798,4 +2178,91 @@ public sealed class McpJobRow
     public string Id { get; set; } = "";
     public string Summary { get; set; } = "";
     public string StateText { get; set; } = "";
+}
+/// <summary>
+/// UI-строка override'а политики. Канонический ключ конфига — <see cref="ConfigKey"/>:
+/// необязательный префикс актора «Voice:»/«MainLlm:» + имя группы или StableId
+/// инструмента. <see cref="Key"/> — только суффикс (то, что вводит пользователь
+/// в комбобокс), <see cref="Actor"/> — «» (общий, действует на обоих акторов),
+/// «Voice» или «MainLlm». Присвоение Key с известным префиксом тоже разбирает
+/// его в Actor — синк и resolver работают с одной канонической формой.
+/// </summary>
+public sealed class BuddyPolicyOverrideRow : INotifyPropertyChanged
+{
+    private string _key;
+    private string _policy;
+    private string _actor;
+
+    public BuddyPolicyOverrideRow(string key = "", string policy = "Inherit", string actor = "")
+    {
+        (_actor, _key) = SplitActor(key, actor);
+        _policy = policy;
+    }
+
+    /// <summary>
+    /// Разбирает сырой ключ конфига на актора и суффикс. Известный префикс
+    /// («Voice:»/«MainLlm:», регистр не важен) уходит в актора; неизвестный
+    /// префикс остаётся частью ключа, актор из аргумента нормализуется к канону.
+    /// </summary>
+    private static (string Actor, string Key) SplitActor(string? rawKey, string? actor)
+    {
+        var key = rawKey ?? "";
+        var knownActor = NormalizeActor(actor);
+        var colon = key.IndexOf(':');
+        if (colon > 0)
+        {
+            var prefix = NormalizeActor(key[..colon]);
+            if (prefix.Length > 0)
+                return (prefix, key[(colon + 1)..]);
+        }
+        return (knownActor, key);
+    }
+
+    /// <summary>Нормализация актора к канону: «» (общий) | «Voice» | «MainLlm».</summary>
+    internal static string NormalizeActor(string? actor)
+    {
+        if (string.Equals(actor, "Voice", StringComparison.OrdinalIgnoreCase)) return "Voice";
+        if (string.Equals(actor, "MainLlm", StringComparison.OrdinalIgnoreCase)) return "MainLlm";
+        return "";
+    }
+
+    /// <summary>Имя группы/инструмента без префикса актора (поле ввода в UI).</summary>
+    public string Key
+    {
+        get => _key;
+        set
+        {
+            // Пользователь может вписать квалифицированный ключ прямо в поле —
+            // разбираем как при загрузке из конфига. Без префикса в новом
+            // значении текущий актор сохраняется (иначе правка ключа сбрасывала
+            // бы выбранный Actor на общий).
+            (_actor, _key) = SplitActor(value, _actor);
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Key)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Actor)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ConfigKey)));
+        }
+    }
+
+    /// <summary>Актор override'а: «» — общий (оба актора), «Voice», «MainLlm».</summary>
+    public string Actor
+    {
+        get => _actor;
+        set
+        {
+            _actor = NormalizeActor(value);
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Actor)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ConfigKey)));
+        }
+    }
+
+    /// <summary>Ключ записи в GroupOverrides/ToolOverrides: «Actor:Key» или «Key».</summary>
+    public string ConfigKey => _actor.Length > 0 ? _actor + ":" + _key : _key;
+
+    public string Policy
+    {
+        get => _policy;
+        set { _policy = value; PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Policy))); }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
 }

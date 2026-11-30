@@ -52,20 +52,21 @@ if (args.Contains("--agent-replay"))
 }
 
 // Проверка фичи «Транскрибация файла»: извлечение аудио (mp4/webm/…) + посегментные тайм-коды.
-// --transcribe-file <media> [onnx] [labels]
+// --transcribe-file <media> [onnx] [vocab]   (GigaAM v3: onnx = v3_e2e_ctc.int8.onnx, vocab = vocab.txt)
 if (args.Contains("--transcribe-file"))
 {
     var rest = args.SkipWhile(a => a != "--transcribe-file").Skip(1).ToArray();
-    string media = rest.ElementAtOrDefault(0) ?? "";
-    string onnx = rest.ElementAtOrDefault(1) ?? "artifacts/gigaam/v2_ctc.onnx";
-    string labels = rest.ElementAtOrDefault(2) ?? "tools/gigaam_export/labels.json";
+    var pos = rest.Where(a => a != "--v3").ToArray(); // --v3 принимаем для совместимости со старыми командами
+    string media = pos.ElementAtOrDefault(0) ?? "";
+    string onnx = pos.ElementAtOrDefault(1) ?? $"artifacts/gigaam-v3/{GigaamV3CtcDecoder.ModelFileName}";
+    string vocab = pos.ElementAtOrDefault(2) ?? $"artifacts/gigaam-v3/{GigaamV3CtcDecoder.VocabFileName}";
     Console.WriteLine($"[transcribe-file] media={media}");
-    Console.WriteLine($"[transcribe-file] onnx={onnx}  labels={labels}");
+    Console.WriteLine($"[transcribe-file] v3 onnx={onnx}  vocab={vocab}");
     var sw = Stopwatch.StartNew();
     var extractor = new BrainstormBuddy.Media.MediaAudioExtractor();
     var audio = extractor.Extract(media);
     Console.WriteLine($"[transcribe-file] extracted {audio.Samples.Length} samples ({audio.Duration:mm\\:ss}) via {audio.Method} in {sw.ElapsedMilliseconds}ms");
-    using var fileEngine = new NativeGigaamSttService(onnx, labels, SttAccel.Cpu);
+    using IGigaamSttEngine fileEngine = new NativeGigaamV3SttService(onnx, vocab, SttAccel.Cpu);
     var svc = new BrainstormBuddy.Stt.FileTranscriptionService(fileEngine);
     var res = svc.Transcribe(audio.Samples, audio.Duration, audio.Method,
         (frac, status) => Console.Write($"\r[transcribe-file] {frac * 100:F0}%  {status}        "),
@@ -104,21 +105,21 @@ if (args.Contains("--whisper-file"))
 }
 
 // Транскрибация + сравнение с эталонным .txt: WER / соответствие / кириллица-only.
-// --transcribe-compare <media> <ref.txt> [onnx] [labels] [out.txt]
+// --transcribe-compare <media> <ref.txt> [onnx] [vocab] [out.txt]
 if (args.Contains("--transcribe-compare"))
 {
     var rest = args.SkipWhile(a => a != "--transcribe-compare").Skip(1).ToArray();
     string media = rest.ElementAtOrDefault(0) ?? "";
     string refTxt = rest.ElementAtOrDefault(1) ?? "";
-    string onnx = rest.ElementAtOrDefault(2) ?? "artifacts/gigaam/v2_ctc.onnx";
-    string labels = rest.ElementAtOrDefault(3) ?? "tools/gigaam_export/labels.json";
+    string onnx = rest.ElementAtOrDefault(2) ?? $"artifacts/gigaam-v3/{GigaamV3CtcDecoder.ModelFileName}";
+    string vocab = rest.ElementAtOrDefault(3) ?? $"artifacts/gigaam-v3/{GigaamV3CtcDecoder.VocabFileName}";
     string outPath = rest.ElementAtOrDefault(4) ?? media + "_mine.txt";
     Console.WriteLine($"[compare] media={media}");
     Console.WriteLine($"[compare] ref  ={refTxt}");
     var sw = Stopwatch.StartNew();
     var audio = new BrainstormBuddy.Media.MediaAudioExtractor().Extract(media);
     Console.WriteLine($"[compare] audio {audio.Duration:hh\\:mm\\:ss} via {audio.Method} ({sw.ElapsedMilliseconds}ms), распознаю…");
-    using var eng = new NativeGigaamSttService(onnx, labels, SttAccel.Cpu);
+    using var eng = new NativeGigaamV3SttService(onnx, vocab, SttAccel.Cpu);
     var res = new BrainstormBuddy.Stt.FileTranscriptionService(eng).Transcribe(audio.Samples, audio.Duration, audio.Method,
         (frac, st) => Console.Write($"\r[compare] {frac * 100:F0}% {st}          "), default);
     Console.WriteLine();
@@ -161,98 +162,13 @@ if (args.Contains("--install-ffmpeg"))
     return 0;
 }
 
-if (args.Contains("--validate-mel"))
-{
-    var dir = args.SkipWhile(a => a != "--validate-mel").Skip(1).FirstOrDefault()
-              ?? "tools/gigaam_export";
-    var wavPath = Path.Combine(dir, "test.wav");
-    var refPath = Path.Combine(dir, "ref_features.npy");
-    Console.WriteLine($"[validate-mel] wav={wavPath}");
-    Console.WriteLine($"[validate-mel] ref={refPath}");
-
-    // читаем WAV как mono float [-1..1]
-    var samples = new List<float>();
-    using (var rdr = new AudioFileReader(wavPath))
-    {
-        var buf = new float[16000];
-        int read;
-        int ch = rdr.WaveFormat.Channels;
-        while ((read = rdr.Read(buf, 0, buf.Length)) > 0)
-            for (int i = 0; i < read; i += ch) samples.Add(buf[i]);
-        Console.WriteLine($"[validate-mel] samples={samples.Count} sr={rdr.WaveFormat.SampleRate} ch={ch}");
-    }
-
-    var fe = new MelFrontend();
-    var cs = fe.Compute(samples.ToArray()); // [64][frames]
-    int mels = cs.Length, frames = cs[0].Length;
-
-    var (refData, shape) = NpyIO.LoadFloat32(refPath); // [1,64,T]
-    int refMels = shape[^2], refFrames = shape[^1];
-    Console.WriteLine($"[validate-mel] C#: [{mels}x{frames}]  ref: [{refMels}x{refFrames}]");
-
-    int cmpFrames = Math.Min(frames, refFrames);
-    double maxAbs = 0, sumAbs = 0; long cnt = 0;
-    for (int m = 0; m < Math.Min(mels, refMels); m++)
-        for (int t = 0; t < cmpFrames; t++)
-        {
-            double a = cs[m][t];
-            double b = refData[m * refFrames + t];
-            double d = Math.Abs(a - b);
-            if (d > maxAbs) maxAbs = d;
-            sumAbs += d; cnt++;
-        }
-    Console.WriteLine($"[validate-mel] max_abs_diff={maxAbs:F5}  mean_abs_diff={(sumAbs/cnt):F6}");
-    Console.WriteLine(maxAbs < 0.05 ? "[validate-mel] ✅ PASS (совпадает с эталоном)"
-                                    : "[validate-mel] ❌ FAIL (фронтенд не совпал)");
-    return 0;
-}
-
-if (args.Contains("--validate-onnx"))
-{
-    var rest = args.SkipWhile(a => a != "--validate-onnx").Skip(1).ToArray();
-    var dir = rest.ElementAtOrDefault(0) ?? "tools/gigaam_export";
-    var onnxPath = rest.ElementAtOrDefault(1) ?? "artifacts/gigaam/v2_ctc.onnx";
-    Console.WriteLine($"[validate-onnx] dir={dir}\n[validate-onnx] onnx={onnxPath}");
-
-    var samples = new List<float>();
-    using (var rdr = new AudioFileReader(Path.Combine(dir, "test.wav")))
-    {
-        var buf = new float[16000]; int read; int ch = rdr.WaveFormat.Channels;
-        while ((read = rdr.Read(buf, 0, buf.Length)) > 0)
-            for (int i = 0; i < read; i += ch) samples.Add(buf[i]);
-    }
-
-    var feats = new MelFrontend().Compute(samples.ToArray());
-    var sw = System.Diagnostics.Stopwatch.StartNew();
-    using var sess = new GigaamOnnxSession(onnxPath, SttAccel.Cpu);
-    var logp = sess.Run(feats); // [T'][34]
-    sw.Stop();
-    Console.WriteLine($"[validate-onnx] provider={sess.ActiveProvider}  frames_out={logp.Length}x{logp[0].Length}  onnx_ms={sw.ElapsedMilliseconds}");
-
-    // сверка логитов с эталоном
-    var (refData, shape) = NpyIO.LoadFloat32(Path.Combine(dir, "ref_logprobs.npy")); // [1,T',34]
-    int rt = shape[^2], rv = shape[^1];
-    int cmp = Math.Min(logp.Length, rt);
-    double maxAbs = 0, sumAbs = 0; long cnt = 0;
-    for (int t = 0; t < cmp; t++)
-        for (int v = 0; v < rv; v++)
-        { double d = Math.Abs(logp[t][v] - refData[t * rv + v]); if (d > maxAbs) maxAbs = d; sumAbs += d; cnt++; }
-    Console.WriteLine($"[validate-onnx] logits max_abs_diff={maxAbs:F5} mean={(sumAbs/cnt):F6}");
-
-    var decoder = GigaamCtcDecoder.FromLabelsFile(Path.Combine(dir, "labels.json"));
-    Console.WriteLine($"[validate-onnx] decoded C#: '{decoder.Decode(logp)}'");
-    var refText = File.Exists(Path.Combine(dir, "ref_text.txt")) ? File.ReadAllText(Path.Combine(dir, "ref_text.txt")) : "?";
-    Console.WriteLine($"[validate-onnx] decoded ref: '{refText}'");
-    Console.WriteLine(maxAbs < 0.5 ? "[validate-onnx] ✅ PASS" : "[validate-onnx] ❌ FAIL");
-    return 0;
-}
 
 if (args.Contains("--bench"))
 {
     var rest = args.SkipWhile(a => a != "--bench").Skip(1).ToArray();
-    var wavPath = rest.ElementAtOrDefault(0) ?? "artifacts/gigaam/bench20.wav";
-    var onnxPath = rest.ElementAtOrDefault(1) ?? "artifacts/gigaam/v2_ctc.onnx";
-    var labelsPath = rest.ElementAtOrDefault(2) ?? "tools/gigaam_export/labels.json";
+    var wavPath = rest.ElementAtOrDefault(0) ?? "artifacts/gigaam-v3/bench20.wav";
+    var onnxPath = rest.ElementAtOrDefault(1) ?? $"artifacts/gigaam-v3/{GigaamV3CtcDecoder.ModelFileName}";
+    var vocabPath = rest.ElementAtOrDefault(2) ?? $"artifacts/gigaam-v3/{GigaamV3CtcDecoder.VocabFileName}";
     var dockerUrl = rest.ElementAtOrDefault(3) ?? "http://localhost:8765/v1";
 
     double durSec;
@@ -289,7 +205,7 @@ if (args.Contains("--bench"))
     {
         try
         {
-            using var svc = new NativeGigaamSttService(onnxPath, labelsPath, accel, gpu);
+            using var svc = new NativeGigaamV3SttService(onnxPath, vocabPath, accel, gpu);
             var wb = File.ReadAllBytes(wavPath);
             await svc.TranscribeAsync(wb); // прогрев
             var times = new List<double>(); int chars = 0;
@@ -333,14 +249,16 @@ if (args.Contains("--bench"))
 if (args.Contains("--transcribe-native"))
 {
     var rest = args.SkipWhile(a => a != "--transcribe-native").Skip(1).ToArray();
-    var wavPath = rest.ElementAtOrDefault(0) ?? "real.wav";
-    var onnxPath = rest.ElementAtOrDefault(1) ?? "artifacts/gigaam/v2_ctc.onnx";
-    var labelsPath = rest.ElementAtOrDefault(2) ?? "tools/gigaam_export/labels.json";
+    // --v3 принимаем для совместимости со старыми командами (v3 — единственная версия).
+    var pos = rest.Where(a => a != "--v3").ToArray();
+    var wavPath = pos.ElementAtOrDefault(0) ?? "real.wav";
+    var onnxPath = pos.ElementAtOrDefault(1) ?? $"artifacts/gigaam-v3/{GigaamV3CtcDecoder.ModelFileName}";
+    var vocabPath = pos.ElementAtOrDefault(2) ?? $"artifacts/gigaam-v3/{GigaamV3CtcDecoder.VocabFileName}";
     var accel = args.Contains("--dml") ? BrainstormBuddy.Stt.SttAccel.DirectML : BrainstormBuddy.Stt.SttAccel.Cpu;
 
     var wavBytes = File.ReadAllBytes(wavPath);
-    using var svc = new NativeGigaamSttService(onnxPath, labelsPath, accel);
-    Console.WriteLine($"[native] provider={svc.ActiveProvider} wav={wavPath} bytes={wavBytes.Length}");
+    using IGigaamSttEngine svc = new NativeGigaamV3SttService(onnxPath, vocabPath, accel);
+    Console.WriteLine($"[native] version=v3 provider={svc.ActiveProvider} wav={wavPath} bytes={wavBytes.Length}");
     var sw = System.Diagnostics.Stopwatch.StartNew();
     var text = await svc.TranscribeAsync(wavBytes);
     sw.Stop();
@@ -421,17 +339,22 @@ if (args.Contains("--check-llm"))
 
 var sttConfig = new ApiConfig
 {
-    BaseUrl = config.Api.SttBaseUrl ?? config.Api.BaseUrl,
-    ApiKey = string.Empty,
+    // Адрес и авторизация пробрасываются из конфига как есть: фолбэк
+    // SttBaseUrl → BaseUrl делает сам OpenAiClient (как в GUI), ключ —
+    // отдельный SttApiKey (request-local в ApplySttAuth), а не LLM ApiKey.
+    // CustomProviders нужен SttAuthKind: стиль x-api-key берётся оттуда.
+    BaseUrl = config.Api.BaseUrl,
+    SttApiKey = config.Api.SttApiKey,
     ChatModel = config.Api.ChatModel,
-    SttBaseUrl = string.Empty,
+    SttBaseUrl = config.Api.SttBaseUrl ?? string.Empty,
     SttModel = config.Api.SttModel,
     SttLanguage = config.Api.SttLanguage,
     RequestTimeoutSeconds = config.Api.RequestTimeoutSeconds,
-    MaxRetries = config.Api.MaxRetries
+    MaxRetries = config.Api.MaxRetries,
+    CustomProviders = config.Api.CustomProviders
 };
 var sttApi = new OpenAiClient(sttConfig, logger);
-logger.Info("Two clients created: LLM uses Bearer key, STT is anonymous", "Ai");
+logger.Info($"Two clients created: LLM uses Bearer key, STT key {(string.IsNullOrEmpty(config.Api.SttApiKey) ? "empty (anonymous)" : "***set")}", "Ai");
 
 var buffer = new AudioBuffer(
     config.Audio.SampleRate,
@@ -502,6 +425,8 @@ try
             var askSw = Stopwatch.StartNew();
             var result = await api.AskAsync(text, config.Advanced.SystemPrompt, config.Advanced.MaxResponseTokens, history, cts.Token);
             askSw.Stop();
+            // Отмена — не «пустой ответ»: выходим из цикла без warn-лога.
+            if (result.Canceled) break;
             lastLlmCall = DateTime.Now;
             var answer = result.Content;
 

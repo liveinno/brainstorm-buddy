@@ -147,9 +147,17 @@ public partial class SettingsWindow
                     ? string.Format(Bak("L_Bak_ConfirmWarningsFmt"),
                         string.Join("; ", inventory.Warnings))
                     : string.Empty;
+                // BB-086: предупреждение, что секреты сейфа паролей уйдут в
+                // шифрованный архив — владелец должен осознанно подтвердить.
+                var vaultWarn = File.Exists(Path.Combine(
+                        App.Current.AppDataDir, "vault", "secrets.json"))
+                    ? UiText.Tr(
+                        "\nВНИМАНИЕ: секреты сейфа паролей будут включены в зашифрованный архив.",
+                        "\nWARNING: password vault secrets will be embedded in the encrypted archive.")
+                    : string.Empty;
                 var confirm = string.Format(Bak("L_Bak_ConfirmCreateFmt"),
                     inventory.Entries.Count, FormatSize(inventory.TotalBytes),
-                    inventory.ProfileDirectory, archivePath, warnings);
+                    inventory.ProfileDirectory, archivePath, warnings) + vaultWarn;
                 if (AppMessageBox.Show(this, confirm, Bak("L_Bak_CreateTitle"),
                         MessageBoxButton.OKCancel, MessageBoxImage.Question)
                     != MessageBoxResult.OK)

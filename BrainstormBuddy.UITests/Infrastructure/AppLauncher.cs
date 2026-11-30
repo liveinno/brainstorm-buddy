@@ -36,7 +36,7 @@ public class AppLauncher : IDisposable
         }
     }
 
-    public Window GetMainWindow()
+    public Window? GetMainWindow()
     {
         return _app.GetMainWindow(Automation, TimeSpan.FromSeconds(5));
     }

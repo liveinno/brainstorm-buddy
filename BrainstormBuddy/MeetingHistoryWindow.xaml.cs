@@ -6,11 +6,13 @@ using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 using BrainstormBuddy.Core.Attachments;
 using BrainstormBuddy.Core.Images;
 using BrainstormBuddy.Controls;
 using BrainstormBuddy.Transcription;
+using BrainstormBuddy.Memory;
 
 namespace BrainstormBuddy;
 
@@ -26,6 +28,40 @@ public partial class MeetingHistoryWindow : Window
     private CancellationTokenSource? _cts;           // саммари (8 мин)
     private CancellationTokenSource? _transcriptCts; // загрузка транскрипта (отмена на смене выбора/закрытии)
     private MeetingInfo? _current;
+    // ---- BB-083: Пространства и возвращаемые треды ----
+    /// <summary>Запрос «Продолжить тред» — вернуться в этот тред в главном окне
+    /// с восстановлением контекста. Аргументы: id треда в memory.db (null — запись
+    /// истории ещё не связана с тредом в IMemoryStore) и путь к её журналу.</summary>
+    public event Action<long?, string?>? ContinueThreadRequested;
+    /// <summary>Стор пространств/тредов памяти: задаётся через
+    /// <see cref="SetMemoryStore"/> или берётся из App.Current.MemoryStore в
+    /// конструкторе. null — фильтр по пространству отключён, все встречи видны.</summary>
+    private IMemoryStore? _memoryStore;
+    /// <summary>Полный список встреч до фильтра по пространству (VM-обёртки с бейджами).</summary>
+    private List<MeetingHistoryItemVm> _allMeetings = new();
+    /// <summary>Пространства по id — для бейджа и элементов фильтра.</summary>
+    private Dictionary<long, MemoryProject> _projectsById = new();
+    /// <summary>Треды памяти по стему журнального файла (filename без .jsonl
+    /// совпадает с MeetingInfo.Id).</summary>
+    private Dictionary<string, MemoryMeeting> _threadsByJournalStem = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Поколение загрузки пространств: поздний ответ старого стора
+    /// не должен затирать карты нового (SetMemoryStore повторно).</summary>
+    private int _spacesGeneration;
+    /// <summary>Пересборка комбобокса из кода: промежуточный SelectedItem=null
+    /// не должен запускать фильтрацию.</summary>
+    private bool _spaceFilterApplying;
+    /// <summary>Tag фильтра «Все пространства».</summary>
+    private const long SpaceFilterAll = -1;
+    /// <summary>Tag фильтра «Общий чат»: треды без привязки к пространству
+    /// и записи истории без треда.</summary>
+    private const long SpaceFilterGeneral = 0;
+    /// <summary>Внутренний ключ «нет треда/недоступный журнал»: в подписи
+    /// фильтров не попадает — строка есть, треда для неё нет (2.61.0).</summary>
+    private const long SpaceFilterNoThread = long.MinValue;
+    /// <summary>Базовые подписи элементов фильтра пространств по тегу
+    /// (без суффикса «(N)»): UpdateSpaceFilterCounts дописывает счётчик
+    /// встреч, PopulateSpaceFilter заполняет при пересборке списка.</summary>
+    private readonly Dictionary<long, string> _spaceFilterBaseLabels = new();
     /// <summary>Полный текст транскрипта выбранной встречи. Отдельно от
     /// TranscriptBox.Text, т.к. бокс заполняется инкрементально (P0/§3).</summary>
     private string _transcriptFull = "";
@@ -100,6 +136,10 @@ public partial class MeetingHistoryWindow : Window
     private bool _closed;
     private readonly HashSet<string> _factEnqueueInFlight = new(StringComparer.Ordinal);
     private readonly List<int> _transcriptSearchMatches = new();
+    /// <summary>Золотая подсветка ВСЕХ вхождений запроса в транскрипте
+    /// (Image #2): TextBox умеет лишь одно выделение, поэтому остальные
+    /// совпадения рисует адорнер полупрозрачным SearchHighlightBrush.</summary>
+    private TranscriptMatchAdorner? _searchHighlightAdorner;
     private string _transcriptSearchQuery = "";
     private int _transcriptSearchIndex = -1;
     private int _transcriptSearchVersion;
@@ -129,6 +169,10 @@ public partial class MeetingHistoryWindow : Window
     public MeetingHistoryWindow()
     {
         InitializeComponent();
+        // «Продолжить тред»: подпись задаётся из кода — строкового ресурса
+        // L_Meet_ContinueThread в Strings.*.xaml нет, а пустая кнопка сжималась
+        // до одного символа «↩» (скриншот BB-083).
+        ContinueThreadLabel.Text = UiText.Tr("Продолжить тред", "Continue thread");
         // Живой стор приложения, если он уже создан (тот же экземпляр, что пишет
         // реплики и ContextState): иначе SaveInfo не видит живых счётчиков, а
         // Delete не сбрасывает текущую встречу. Свой экземпляр — только фолбэк.
@@ -204,19 +248,274 @@ public partial class MeetingHistoryWindow : Window
         // Более старый проход (стартовал раньше, доехал позже нового) не должен
         // затирать ни список, ни восстановленное выделение.
         if (_closed || generation != _meetingsGeneration) return;
-        MeetingList.ItemsSource = meetings;
+        _allMeetings = meetings.Select(m => new MeetingHistoryItemVm(m)).ToList();
+        // Фильтр по Пространству (BB-083) применяется поверх полного списка и
+        // сам восстанавливает выделение (см. ApplySpaceFilter).
+        RebuildBadgesAndFilter();
+    }
+
+    // ---- BB-083: Пространства и треды ----
+
+    /// <summary>Подключить стор памяти (пространства/треды). Безопасен при
+    /// null — фильтр по пространству выключается, все встречи остаются видимыми.
+    /// Не ломает существующий конструктор: окно работает и без стора.</summary>
+    public void SetMemoryStore(IMemoryStore? store)
+    {
+        _memoryStore = store;
+        _spacesGeneration++;
+        _ = RefreshSpacesAsync();
+    }
+
+    /// <summary>Активный фильтр пространства из комбобокса: SpaceFilterAll —
+    /// все, SpaceFilterGeneral — треды без пространства, иначе id проекта.</summary>
+    private long CurrentSpaceFilter =>
+        (HistorySpaceFilterCombo.SelectedItem as ComboBoxItem)?.Tag is long t ? t : SpaceFilterAll;
+
+    /// <summary>Перечитать пространства и треды из IMemoryStore на пуле
+    /// (sync-чтения SQLite не держат UI) и перестроить комбобокс/бейджи.</summary>
+    private async Task RefreshSpacesAsync()
+    {
+        var store = _memoryStore;
+        var generation = _spacesGeneration;
+        if (store == null || _closed)
+        {
+            _projectsById = new();
+            _threadsByJournalStem = new(StringComparer.OrdinalIgnoreCase);
+            PopulateSpaceFilter(null);
+            RebuildBadgesAndFilter();
+            UpdateThreadChrome();
+            return;
+        }
+        List<MemoryProject>? projects = null;
+        IReadOnlyList<MemoryMeeting> threads;
+        try
+        {
+            (projects, threads) = await Task.Run(async () =>
+            {
+                var ps = store.ListProjects(includeArchived: false);
+                var ts = await store.ListThreadsAsync(
+                    projectId: null, threadKind: null, limit: int.MaxValue)
+                    .ConfigureAwait(false);
+                return (ps, ts);
+            }).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            App.Current.Logger?.Warn($"MeetingHistory: spaces load failed: {ex.Message}", "UI");
+            threads = Array.Empty<MemoryMeeting>();
+        }
+        // Поздний ответ уже заменённого стора (SetMemoryStore повторно) не затирает карты.
+        if (_closed || generation != _spacesGeneration || !ReferenceEquals(store, _memoryStore))
+            return;
+        _projectsById = (projects ?? new List<MemoryProject>()).ToDictionary(p => p.Id);
+        var stems = new Dictionary<string, MemoryMeeting>(StringComparer.OrdinalIgnoreCase);
+        foreach (var t in threads)
+        {
+            // Привязка к записи истории — по имени журнального файла: stem
+            // «<id>» совпадает с MeetingInfo.Id (Store.SaveInfo кладёт полный путь,
+            // App — CurrentPath; старые записи могут хранить относительный).
+            if (string.IsNullOrEmpty(t.JournalPath)) continue;
+            var stem = Path.GetFileNameWithoutExtension(t.JournalPath);
+            if (!string.IsNullOrEmpty(stem)) stems.TryAdd(stem, t);
+        }
+        _threadsByJournalStem = stems;
+        PopulateSpaceFilter(projects);
+        RebuildBadgesAndFilter();
+        UpdateThreadChrome(); // превью цели треда по готовой карте (треды грузятся async)
+    }
+
+    /// <summary>Пересобрать элементы фильтра: «Все пространства», «Общий чат»,
+    /// затем системные Сферы (пометка ◦), затем проекты (🔒 для NDA-изолированных).
+    /// projects == null — стор недоступен: остаётся «Все пространства», комбобокс off.</summary>
+    private void PopulateSpaceFilter(List<MemoryProject>? projects)
+    {
+        var prevTag = (HistorySpaceFilterCombo.SelectedItem as ComboBoxItem)?.Tag;
+        _spaceFilterApplying = true;
+        try
+        {
+            HistorySpaceFilterCombo.Items.Clear();
+            _spaceFilterBaseLabels.Clear();
+            AddSpaceFilterItem(UiText.Tr("Все пространства", "All spaces"), SpaceFilterAll);
+            if (projects != null)
+            {
+                AddSpaceFilterItem(UiText.Tr("Общий чат", "General chat"), SpaceFilterGeneral);
+                // Сначала системные сферы, затем рабочие проекты — внутри группы по имени.
+                foreach (var p in projects
+                    .Where(p => p.IsLifeArea)
+                    .OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase))
+                {
+                    AddSpaceFilterItem($"◦ {p.Name}", p.Id);
+                }
+                foreach (var p in projects
+                    .Where(p => !p.IsLifeArea)
+                    .OrderBy(p => p.IsIsolated)
+                    .ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase))
+                {
+                    AddSpaceFilterItem((p.IsIsolated ? "🔒 " : "") + p.Name, p.Id);
+                }
+            }
+            UpdateSpaceFilterCounts();
+            var restore = 0;
+            for (var i = 0; i < HistorySpaceFilterCombo.Items.Count; i++)
+                if (prevTag != null && Equals((HistorySpaceFilterCombo.Items[i] as ComboBoxItem)?.Tag, prevTag))
+                { restore = i; break; }
+            HistorySpaceFilterCombo.SelectedIndex = restore;
+            HistorySpaceFilterCombo.IsEnabled = projects != null;
+        }
+        finally { _spaceFilterApplying = false; }
+    }
+
+    /// <summary>Добавить элемент фильтра и запомнить его базовую подпись —
+    /// суффикс «(N)» переписывается счётчиком при каждом обновлении.</summary>
+    private void AddSpaceFilterItem(string label, long tag)
+    {
+        _spaceFilterBaseLabels[tag] = label;
+        HistorySpaceFilterCombo.Items.Add(new ComboBoxItem { Content = label, Tag = tag });
+    }
+
+    /// <summary>Число встреч в скобках у каждого пространства фильтра
+    /// («Финансы (3)», Image #2): пересчёт по _allMeetings + привязкам тредов.
+    /// Зовётся из PopulateSpaceFilter (смена списка) и RebuildBadgesAndFilter
+    /// (загрузка/перезагрузка/удаление встреч, приезд привязок тредов).</summary>
+    private void UpdateSpaceFilterCounts()
+    {
+        var counts = new Dictionary<long, int>();
+        var visible = 0;
+        foreach (var vm in _allMeetings)
+        {
+            var key = EffectiveSpaceKey(vm.Info);
+            if (key == SpaceFilterNoThread) continue; // треда нет/журнал недоступен
+            counts[key] = counts.TryGetValue(key, out var c) ? c + 1 : 1;
+            visible++;
+        }
+        counts[SpaceFilterAll] = visible;
+        foreach (var item in HistorySpaceFilterCombo.Items)
+        {
+            if (item is ComboBoxItem ci && ci.Tag is long tag
+                && _spaceFilterBaseLabels.TryGetValue(tag, out var label))
+            {
+                var n = counts.TryGetValue(tag, out var v) ? v : 0;
+                ci.Content = $"{label} ({n})";
+            }
+        }
+    }
+
+    /// <summary>Смена фильтра пространства (SelectionChanged при программной
+    /// пересборке комбобокса глушится флагом _spaceFilterApplying).</summary>
+    private void OnSpaceFilterChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_spaceFilterApplying || _closed) return;
+        ApplySpaceFilter();
+    }
+
+    /// <summary>Пересчитать бейджи «Пространство · тип» всех строк и применить
+    /// активный фильтр к списку встреч.</summary>
+    private void RebuildBadgesAndFilter()
+    {
+        foreach (var vm in _allMeetings)
+            vm.SpaceBadge = BuildSpaceBadge(FindThread(vm.Info));
+        UpdateSpaceFilterCounts();
+        ApplySpaceFilter();
+    }
+
+    /// <summary>Применить фильтр пространства к списку. Без стора/при «Все
+    /// пространства» — безопасный показ всех встреч (фильтр ничего не режет).
+    /// Восстанавливает выделение по id встречи (бывшая логика LoadMeetings).</summary>
+    private void ApplySpaceFilter()
+    {
+        var filter = CurrentSpaceFilter;
+        var view = (_memoryStore == null || filter == SpaceFilterAll)
+            ? (IEnumerable<MeetingHistoryItemVm>)_allMeetings
+            : _allMeetings.Where(vm => EffectiveSpaceKey(vm.Info) == filter);
+        var filtered = view.ToList();
+        MeetingList.ItemsSource = filtered;
         // Замена ItemsSource сбрасывает выделение и скролл списка (P0/§3:
         // «скачки интерфейса» после удаления другой встречи). Восстанавливаем
         // выбранную встречу по id — OnMeetingSelect распознает уже
         // отрендеренный транскрипт и не будет перечитывать журнал.
         var currentId = _current?.Id;
         if (currentId == null) return;
-        var same = meetings.FirstOrDefault(m => m.Id == currentId);
+        var same = filtered.FirstOrDefault(vm => vm.Info.Id == currentId);
         if (same != null)
         {
             MeetingList.SelectedItem = same;
             MeetingList.ScrollIntoView(same);
         }
+    }
+
+    /// <summary>Ключ пространства записи для фильтра: project_id треда.
+    /// SpaceFilterNoThread — треда нет в карте ИЛИ его журнал недоступен:
+    /// такие строки в счётчики пространств не входят (единое определение
+    /// с меню чипа, 2.61.0). Тред без project_id — SpaceFilterGeneral.</summary>
+    private long EffectiveSpaceKey(MeetingInfo info)
+    {
+        var thread = FindThread(info);
+        if (thread == null) return SpaceFilterGeneral;
+        return JournalReachable(thread) ? (thread.ProjectId ?? SpaceFilterGeneral)
+                                        : SpaceFilterNoThread;
+    }
+
+    /// <summary>Тред загружаем: journal_path записан и файл на диске —
+    /// ровно то, что считает CountThreadsBySpaceAsync и показывает меню.</summary>
+    private static bool JournalReachable(MemoryMeeting t)
+        => !string.IsNullOrWhiteSpace(t.JournalPath) && File.Exists(t.JournalPath);
+
+    /// <summary>Тред памяти по записи истории: stem её журнального файла.
+    /// null — записи ещё нет в mem_meeting (память выкл/поздняя регистрация).</summary>
+    private MemoryMeeting? FindThread(MeetingInfo info)
+    {
+        if (_threadsByJournalStem.TryGetValue(info.Id, out var t)) return t;
+        var stem = Path.GetFileNameWithoutExtension(info.JournalPath ?? "");
+        return !string.IsNullOrEmpty(stem)
+            && _threadsByJournalStem.TryGetValue(stem, out var t2) ? t2 : null;
+    }
+
+    /// <summary>Текст бейджа строки: «Имя · Чат» / «Финансы · Звонок» /
+    /// «🔒 NDA · Чат». Пусто — бейдж скрыт (нет привязки к треду).</summary>
+    private string BuildSpaceBadge(MemoryMeeting? thread)
+    {
+        if (thread == null) return "";
+        string space;
+        if (thread.ProjectId is { } pid && _projectsById.TryGetValue(pid, out var p))
+            space = (p.IsIsolated ? "🔒 " : "") + p.Name;
+        else
+            space = UiText.Tr("Общий чат", "General chat");
+        var kind = string.Equals(thread.ThreadKind, "chat", StringComparison.OrdinalIgnoreCase)
+            ? UiText.Tr("Чат", "Chat")
+            : UiText.Tr("Звонок", "Call");
+        return $"{space} · {kind}";
+    }
+
+    /// <summary>Кнопка «Продолжить тред» + превью закреплённой цели в шапке:
+    /// обновляются вместе при смене выбранной встречи/_busy/удаления.</summary>
+    private void UpdateThreadChrome()
+    {
+        ContinueThreadButton.IsEnabled = !_busy && _current != null;
+        var goal = _current != null ? FindThread(_current)?.PinnedGoalMarkdown : null;
+        var preview = "";
+        if (!string.IsNullOrWhiteSpace(goal))
+        {
+            // 1-я непустая строка markdown-цели — одна строка-превью в шапке.
+            foreach (var ln in goal.Split('\n'))
+            {
+                var s = ln.Trim();
+                if (s.Length > 0) { preview = s; break; }
+            }
+        }
+        ThreadGoalText.Text = preview.Length > 0
+            ? "🎯 " + preview : "";
+        ThreadGoalText.Visibility = preview.Length > 0
+            ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>«Продолжить тред» — вернуться в этот тред в главном окне с
+    /// восстановлением контекста: событие наружу (id треда в memory.db, может
+    /// быть null для записи без треда + путь к журналу выбранной встречи).</summary>
+    private void OnContinueThread(object sender, RoutedEventArgs e)
+    {
+        if (_current == null) return;
+        var thread = FindThread(_current);
+        ContinueThreadRequested?.Invoke(thread?.Id, _current.JournalPath);
     }
 
     // ---- Выбор встречи ----
@@ -231,7 +530,8 @@ public partial class MeetingHistoryWindow : Window
         // _busy (генерация саммари) не блокирует выбор: §7-навигация программно
         // выставляет SelectedItem и должна открыть встречу. Транскрипт грузится
         // своим токеном (_transcriptCts), кнопки внизу страхуются флагом _busy.
-        if (MeetingList.SelectedItem is not MeetingInfo info) return;
+        if (MeetingList.SelectedItem is not MeetingHistoryItemVm item) return;
+        var info = item.Info;
         // Повторный выбор той же встречи с уже отрендеренным транскриптом
         // (восстановление выделения после перезагрузки списка, клик по выбранной
         // строке) не перечитывает и не перерендеривает журнал — иначе сбросились
@@ -258,6 +558,8 @@ public partial class MeetingHistoryWindow : Window
         EmptyPanel.Visibility = Visibility.Collapsed;
         SetSummary(info.Summary ?? (alreadyLoaded ? _summaryRaw : ""));
         DeleteBtn.IsEnabled = !_busy;
+        // Кнопка «Продолжить тред» и превью цели треда — по выбранной записи.
+        UpdateThreadChrome();
         if (alreadyLoaded) return;
         await LoadTranscriptForAsync(info).ConfigureAwait(true);
         // Пока транскрипт грузился, мог быть выбран другой элемент — его
@@ -583,12 +885,19 @@ public partial class MeetingHistoryWindow : Window
     public async Task NavigateToHitAsync(MeetingSearchHit hit)
     {
         // Список встреч грузится async в LoadMeetings — дождёмся появления id.
-        MeetingInfo? target = null;
+        MeetingHistoryItemVm? target = null;
         for (var i = 0; i < 80 && target == null && !_closed; i++)
         {
-            target = (MeetingList.ItemsSource as IEnumerable<MeetingInfo>)
-                ?.FirstOrDefault(m => m.Id == hit.MeetingId);
-            if (target == null) await Task.Delay(100).ConfigureAwait(true);
+            target = (MeetingList.ItemsSource as IEnumerable<MeetingHistoryItemVm>)
+                ?.FirstOrDefault(vm => vm.Info.Id == hit.MeetingId);
+            if (target == null)
+            {
+                // Фильтр по Пространству мог скрыть искомую встречу — один раз
+                // сбрасываем его на «Все пространства», навигация важнее фильтра.
+                if (i == 8 && _memoryStore != null && CurrentSpaceFilter != SpaceFilterAll)
+                    HistorySpaceFilterCombo.SelectedIndex = 0;
+                await Task.Delay(100).ConfigureAwait(true);
+            }
         }
         if (target == null || _closed) return; // встреча удалена/журнал недоступен
 
@@ -851,7 +1160,7 @@ public partial class MeetingHistoryWindow : Window
         {
             if (!string.Equals(l.Role, "answer", StringComparison.OrdinalIgnoreCase)) continue;
             if (string.IsNullOrWhiteSpace(l.Text)) continue;
-            AiAnswers.Add(new AiAnswerVm(l.Ts, l.Text));
+            AiAnswers.Add(new AiAnswerVm(l.Ts, l.Text, l.Source));
         }
         UpdateAiAnswersHeader();
     }
@@ -869,7 +1178,8 @@ public partial class MeetingHistoryWindow : Window
     {
         AiAnswersHeaderText.Text = string.Format(
             UiText.Tr("Ответы ИИ ({0})", "AI answers ({0})"), AiAnswers.Count);
-        AiAnswersSection.Visibility = AiAnswers.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        AiAnswersToggleBtn.Visibility = AiAnswers.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateFilesAiSectionVisibility();
     }
 
     /// <summary>Развернуть/свернуть список сохранённых ответов ИИ.</summary>
@@ -979,12 +1289,35 @@ public partial class MeetingHistoryWindow : Window
             }
         }
         UpdateTranscriptSearchCount();
+        RefreshMatchHighlights();
         if (navigate && _transcriptSearchMatches.Count > 0)
         {
             _transcriptSearchIndex = 0;
             UpdateTranscriptSearchCount();
             SelectTranscriptMatch();
         }
+    }
+
+    /// <summary>Пересобрать золотые подсветки всех совпадений в TranscriptBox.
+    /// Адорнер создаётся лениво (AdornerLayer появляется после загрузки шаблона)
+    /// и подписывается на скролл/перерисовку бокса — его прямоугольники
+    /// viewport-relative.</summary>
+    private void RefreshMatchHighlights()
+    {
+        if (_searchHighlightAdorner == null)
+        {
+            var layer = System.Windows.Documents.AdornerLayer.GetAdornerLayer(TranscriptBox);
+            if (layer == null) return; // шаблон ещё не применён — придём снова
+            var adorner = new TranscriptMatchAdorner(TranscriptBox);
+            _searchHighlightAdorner = adorner;
+            layer.Add(adorner);
+            TranscriptBox.AddHandler(ScrollViewer.ScrollChangedEvent,
+                new ScrollChangedEventHandler((_, _) => adorner.InvalidateVisual()));
+            TranscriptBox.TextChanged += (_, _) => adorner.InvalidateVisual();
+            TranscriptBox.SizeChanged += (_, _) => adorner.InvalidateVisual();
+        }
+        _searchHighlightAdorner.SetMatches(
+            _transcriptSearchMatches, _transcriptSearchQuery.Length, _transcriptSearchIndex);
     }
 
     /// <summary>Переход на соседнее совпадение с зацикливанием. Если пользователь
@@ -1009,6 +1342,7 @@ public partial class MeetingHistoryWindow : Window
         }
         _transcriptSearchIndex = ((i % n) + n) % n;
         UpdateTranscriptSearchCount();
+        RefreshMatchHighlights();
         SelectTranscriptMatch();
     }
 
@@ -1069,7 +1403,8 @@ public partial class MeetingHistoryWindow : Window
         if (_busy) return;
         // Кнопка действует на выбранную встречу; из контекстного меню — на ту,
         // по которой кликнули правой (WPF выделяет её при открытии меню).
-        if (MeetingList.SelectedItem is not MeetingInfo info) return;
+        if (MeetingList.SelectedItem is not MeetingHistoryItemVm item) return;
+        var info = item.Info;
         // Двойной клик/повторный пункт меню не должен запускать второй проход
         // удаления (File.Delete идемпотентен, но лишний проход — лишняя
         // перезагрузка списка и сброс скролла).
@@ -1098,6 +1433,7 @@ public partial class MeetingHistoryWindow : Window
                 SummaryBtn.IsEnabled = false;
                 ExtractBtn.IsEnabled = false;
                 DeleteBtn.IsEnabled = false;
+                UpdateThreadChrome(); // цель/кнопка «Продолжить тред» — после сброса выбора
                 EmptyPanel.Visibility = Visibility.Visible;
             }
             LoadMeetings();
@@ -1152,7 +1488,18 @@ public partial class MeetingHistoryWindow : Window
             App.Current.Notifier?.ShowInfo(L("L_FileTr_ExtractToastTitle"), L("L_FileTr_TranscribeFirstShort"));
             return;
         }
-        new TranscriptExtractDialog(transcript) { Owner = this }.ShowDialog();
+        var meeting = _current;
+        var sourceMeeting = FindThread(meeting) ?? new MemoryMeeting
+        {
+            Title = meeting.Title,
+            StartedAtUtc = meeting.StartedAt.ToUniversalTime(),
+            JournalPath = meeting.JournalPath,
+            UseMemory = true,
+            WriteMemory = true,
+        };
+        TranscriptExtractDialog.ShowFor(transcript, this, sourceMeeting,
+            new MemorySourceContext("История встречи", Path.GetFileName(meeting.JournalPath),
+                meeting.JournalPath, MessageDate: meeting.StartedAt));
     }
 
     // ---- AI-саммари (тот же протокол встречи, что у файловой транскрибации) ----
@@ -1165,6 +1512,14 @@ public partial class MeetingHistoryWindow : Window
         var meeting = _current;
         string transcript = _transcriptFull;
         if (string.IsNullOrWhiteSpace(transcript)) { ShowError(L("L_Meet_NoTranscript")); return; }
+        // «LLM выкл» (чистый транскрибатор): протокол — тоже запрос в основной LLM,
+        // глушим до запуска с той же подсказкой, что у отправки/расширения.
+        if (App.Current.Config.Ui.LlmDisabled)
+        {
+            StatusText.Text = L("L_Toast_LlmOffSummary");
+            App.Current.Notifier?.ShowInfo(L("L_Toast_LlmOff"), L("L_Toast_LlmOffSummary"));
+            return;
+        }
 
         SetBusy(true);
         Progress.IsIndeterminate = true;
@@ -1280,6 +1635,7 @@ public partial class MeetingHistoryWindow : Window
         SummaryBtn.IsEnabled = !busy && _current != null && !string.IsNullOrWhiteSpace(_transcriptFull);
         ExtractBtn.IsEnabled = !busy && _current != null && !string.IsNullOrWhiteSpace(_transcriptFull);
         DeleteBtn.IsEnabled = !busy && _current != null;
+        ContinueThreadButton.IsEnabled = !busy && _current != null;
     }
 
     private void ShowError(string msg)
@@ -1342,7 +1698,8 @@ public partial class MeetingHistoryWindow : Window
             // встречи бессмысленно (иначе при следующем выборе встречи
             // доигровка прочла бы строки и выставила лишний полный снимок).
             _rowRefreshPending.Clear();
-            FilesSection.Visibility = Visibility.Collapsed;
+            FilesToggleBtn.Visibility = Visibility.Collapsed;
+            UpdateFilesAiSectionVisibility();
             return;
         }
         _attachSnapshotInFlight = true;
@@ -1406,7 +1763,10 @@ public partial class MeetingHistoryWindow : Window
         {
             App.Current.Logger?.Warn($"AttachFiles refresh failed: {ex.Message}", "Attach");
             if (generation == _attachGeneration && !_closed)
-                FilesSection.Visibility = Visibility.Collapsed;
+            {
+                FilesToggleBtn.Visibility = Visibility.Collapsed;
+                UpdateFilesAiSectionVisibility();
+            }
         }
         finally
         {
@@ -1476,7 +1836,8 @@ public partial class MeetingHistoryWindow : Window
         }
         _attachRowsMeetingId = meetingId; // строки на экране теперь принадлежат этой встрече
         FilesHeaderText.Text = string.Format(L("L_Att_FilesHeaderFmt"), snapshot.Count);
-        FilesSection.Visibility = snapshot.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        FilesToggleBtn.Visibility = snapshot.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateFilesAiSectionVisibility();
     }
 
     /// <summary>Точечное обновление одной строки (смена статуса факт-джобы,
@@ -1650,6 +2011,14 @@ public partial class MeetingHistoryWindow : Window
                 job.RequestsDone + 1, job.RequestsPlanned, job.FactsSaved, job.Error ?? ""),
         _ => string.Format(L("L_Att_FactsErrorFmt"), job.Error ?? ""),
     };
+
+    /// <summary>Общий бордер «Файлы/Ответы ИИ» виден, пока есть хотя бы одна
+    /// из секций (кнопки-раскрывашки в одной строке, Image #2).</summary>
+    private void UpdateFilesAiSectionVisibility()
+        => FilesAiSection.Visibility =
+            (FilesToggleBtn.Visibility == Visibility.Visible
+             || AiAnswersToggleBtn.Visibility == Visibility.Visible)
+                ? Visibility.Visible : Visibility.Collapsed;
 
     /// <summary>Сворачивание/разворачивание списка файлов (шапка-кнопка «Файлы (N)»).</summary>
     private void OnFilesToggle(object sender, RoutedEventArgs e)
@@ -1867,21 +2236,136 @@ public sealed class AttachFileVm : INotifyPropertyChanged
     private static readonly PropertyChangedEventArgs SubtitleChangedArgs = new(nameof(Subtitle));
 }
 
+/// <summary>Строка списка истории (BB-083): обёртка над MeetingInfo с бейджем
+/// Пространства и типа треда. MeetingInfo живёт в Core и не изменяется — бейдж
+/// (данные из IMemoryStore) хранит эта VM; остальные свойства — прямые
+/// прокси, поэтому шаблон строки прежний.</summary>
+public sealed class MeetingHistoryItemVm : INotifyPropertyChanged
+{
+    public MeetingHistoryItemVm(MeetingInfo info) => Info = info;
+    public MeetingInfo Info { get; }
+
+    private string _spaceBadge = "";
+    /// <summary>«Пространство · тип треда» («Работа · Чат»); пусто — бейдж скрыт.</summary>
+    public string SpaceBadge
+    {
+        get => _spaceBadge;
+        set
+        {
+            if (_spaceBadge == value) return;
+            _spaceBadge = value;
+            PropertyChanged?.Invoke(this, SpaceBadgeChangedArgs);
+            PropertyChanged?.Invoke(this, HasSpaceBadgeChangedArgs);
+        }
+    }
+    public bool HasSpaceBadge => SpaceBadge.Length > 0;
+
+    // Прокси шаблона строки (та же трёхуровневая карточка, что была на MeetingInfo).
+    public string DisplayTitle => Info.DisplayTitle;
+    public string MetaLine => Info.MetaLine;
+    public string PreviewLine => Info.PreviewLine;
+    public bool HasPreview => Info.HasPreview;
+    public int AttachmentCount => Info.AttachmentCount;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private static readonly PropertyChangedEventArgs SpaceBadgeChangedArgs = new(nameof(SpaceBadge));
+    private static readonly PropertyChangedEventArgs HasSpaceBadgeChangedArgs = new(nameof(HasSpaceBadge));
+}
+
 /// <summary>Сохранённый ответ ИИ из журнала встречи (роль «answer»): исходный
 /// текст с разметкой — форматирование применяется при отрисовке.</summary>
 public sealed class AiAnswerVm
 {
-    public AiAnswerVm(string time, string text)
+    public AiAnswerVm(string time, string text, string? source = null)
     {
         Time = time;
         Text = text;
+        Source = source;
     }
 
     /// <summary>Метка времени реплики "HH:mm:ss".</summary>
     public string Time { get; }
     /// <summary>Текст ответа модели (с разметкой, как пришёл от LLM).</summary>
     public string Text { get; }
-    /// <summary>Подпись карточки ответа: время и автор.</summary>
-    public string Header => $"{Time} · {UiText.Tr("ИИ", "AI")}";
+    /// <summary>Источник ответа («omni»/«main»/null — старые журналы).</summary>
+    public string? Source { get; }
+    /// <summary>Подпись карточки ответа: время и автор (Omni/Основной LLM/ИИ).</summary>
+    public string Header => $"{Time} · {MeetingTranscriptStore.RoleLabel("answer", Source)}";
 }
 
+
+
+    /// <summary>Адорнер «все совпадения поиска»: рисует полупрозрачные золотые
+    /// прямоугольники (SearchHighlightBrush темы с Opacity 0.45) поверх текста
+    /// под каждым вхождением запроса. GetRectFromCharacterIndex отдаёт
+    /// viewport-relative координаты, поэтому на ScrollChanged/TextChanged
+    /// адорнер просто перерисовывается (подписка в RefreshMatchHighlights).</summary>
+    internal sealed class TranscriptMatchAdorner : System.Windows.Documents.Adorner
+    {
+        private readonly System.Windows.Controls.TextBox _box;
+        private List<int> _starts = new();
+        private int _length;
+        private int _activeIndex = -1;
+
+        public TranscriptMatchAdorner(System.Windows.Controls.TextBox box) : base(box) => _box = box;
+
+        public void SetMatches(List<int> starts, int length, int activeIndex)
+        {
+            _starts = new List<int>(starts);
+            _length = length;
+            _activeIndex = activeIndex;
+            InvalidateVisual();
+        }
+
+        protected override void OnRender(DrawingContext dc)
+        {
+            if (_length <= 0 || _starts.Count == 0) return;
+            if (!(_box.TryFindResource("SearchHighlightBrush") is Brush theme)) return;
+            var fill = new SolidColorBrush(((SolidColorBrush)theme).Color) { Opacity = 0.45 };
+            var fillActive = new SolidColorBrush(((SolidColorBrush)theme).Color) { Opacity = 0.30 };
+            var clip = new Rect(new System.Windows.Size(AdornedElement.RenderSize.Width, AdornedElement.RenderSize.Height));
+            dc.PushClip(new RectangleGeometry(clip));
+            for (var i = 0; i < _starts.Count; i++)
+            {
+                var start = _starts[i];
+                if (start < 0 || start + _length > _box.Text.Length) continue;
+                var r = MatchRect(start, _length);
+                if (r.IsEmpty) continue;
+                dc.DrawRectangle(i == _activeIndex ? fillActive : fill, null, r);
+            }
+            dc.Pop();
+        }
+
+        /// <summary>Прямоугольники совпадения по визуальным строкам: каждый
+        /// символный отрезок объединяется в rect своей строки (переносы wrap
+        /// не заливают всю ширину между строками).</summary>
+        private Rect MatchRect(int start, int length)
+        {
+            Rect acc = Rect.Empty;
+            double rowTop = double.NaN, rowBottom = double.NaN;
+            Rect row = Rect.Empty;
+            for (var k = 0; k < length; k++)
+            {
+                var rLead = _box.GetRectFromCharacterIndex(start + k, trailingEdge: false);
+                var rTrail = _box.GetRectFromCharacterIndex(start + k, trailingEdge: true);
+                var r = rLead;
+                if (!rTrail.IsEmpty)
+                    r = r.IsEmpty ? rTrail : Rect.Union(r, rTrail);
+                if (r.IsEmpty) continue;
+                if (double.IsNaN(rowTop) || r.Top > rowBottom + 0.5)
+                {
+                    // новая визуальная строка — предыдущую сливаем в итог
+                    acc.Union(row);
+                    row = r;
+                    rowTop = r.Top; rowBottom = r.Bottom;
+                }
+                else
+                {
+                    row.Union(r);
+                    rowBottom = Math.Max(rowBottom, r.Bottom);
+                }
+            }
+            acc.Union(row);
+            return acc;
+        }
+    }

@@ -232,6 +232,100 @@
             <Setter Property="Padding" Value="2"/>
         </Style>
 
+        <!-- BB-083: кнопка-пилюля для полосы SpaceBar (глобальный неявный
+             стиль Button тащит MinHeight=36 — снимаем своим шаблоном).
+             ВАЖНО: Border обязан биндить Padding — без TemplateBinding padding
+             кнопки слипаются и текст касается рамки (дефект «+ НовыйЦель Сжать»).
+             FocusVisualStyle=x:Null убирает системный пунктир фокуса. -->
+        <Style x:Key="SpaceBarButton" TargetType="Button">
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="0"/>
+            <Setter Property="Height" Value="26"/>
+            <Setter Property="Padding" Value="10,0"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource PanelBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="ToolTipService.InitialShowDelay" Value="300"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                Padding="{TemplateBinding Padding}"
+                                CornerRadius="13" RenderTransformOrigin="0.5,0.5">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource HoverBrush}"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrightBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="RenderTransform">
+                                    <Setter.Value><ScaleTransform ScaleX="0.9" ScaleY="0.9"/></Setter.Value>
+                                </Setter>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <!-- BB-083: чип активного Пространства — пилюля r13 по мотивам ToolGroup. -->
+        <Style x:Key="SpaceChipStyle" TargetType="Button">
+            <Setter Property="MinWidth" Value="0"/>
+            <Setter Property="MinHeight" Value="0"/>
+            <Setter Property="Height" Value="26"/>
+            <Setter Property="Padding" Value="10,0"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource PanelBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <!-- BB-059 #16: подпись чипа по центру (была Stretch — текст лип к левому краю). -->
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="ToolTipService.InitialShowDelay" Value="300"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="13" Padding="{TemplateBinding Padding}"
+                                RenderTransformOrigin="0.5,0.5">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource HoverBrush}"/>
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="RenderTransform">
+                                    <Setter.Value><ScaleTransform ScaleX="0.9" ScaleY="0.9"/></Setter.Value>
+                                </Setter>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <!-- Пара Q/A — чат-схема из Overlay Final 6a:
              вопрос — бабл справа (78%, r 16/16/4/16), ответ — карточка слева (88%, r 4/16/16/16) -->
         <DataTemplate x:Key="QaPairTemplate">
@@ -291,7 +385,7 @@
                                         </ItemsControl.ItemsPanel>
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate>
-                                                <Border x:Name="ImgCell" AutomationProperties.AutomationId="SentImageCell" Background="Transparent"
+                                                <Border x:Name="ImgCell" Background="Transparent"
                                                         Cursor="Hand" Margin="0,0,8,8"
                                                         MouseLeftButtonUp="OnImageTileClick" Tag="{Binding}">
                                                     <Border.ContextMenu>
@@ -316,7 +410,7 @@
                                                             </Style.Triggers>
                                                         </Style>
                                                     </Border.Style>
-                                                    <Image Source="{Binding Thumb}" Stretch="Uniform"
+                                                    <Image Source="{Binding Thumb}" Stretch="Uniform" AutomationProperties.AutomationId="SentImageCell"
                                                            MaxWidth="{Binding Width}" MaxHeight="{Binding Height}"/>
                                                 </Border>
                                             </DataTemplate>
@@ -360,7 +454,7 @@
                                                     Margin="0,7,0,0"
                                                     Visibility="{DynamicResource QuestionTimingLineVisibility}">
                                             <Ellipse Width="6" Height="6" Fill="{Binding StatusBrush}" VerticalAlignment="Center"/>
-                                            <TextBlock Text="{Binding SttReceivedText}" Foreground="{DynamicResource TextMutedBrush}"
+                                            <TextBlock Text="{Binding QuestionTimeText}" Foreground="{DynamicResource TextMutedBrush}"
                                                        FontSize="12" Margin="7,0,0,0" FontFamily="{DynamicResource MonoFont}" VerticalAlignment="Center"/>
                                             <TextBlock Text="{Binding SttLatencyText}" Foreground="{DynamicResource TextMutedBrush}"
                                                        FontSize="12" Margin="6,0,0,0" FontFamily="{DynamicResource MonoFont}" VerticalAlignment="Center"/>
@@ -383,21 +477,13 @@
                                 <ColumnDefinition Width="12*"/>
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" HorizontalAlignment="Stretch">
-                                <!-- Шапка «ОТВЕТ Σ…» слева, тех-метка rec/STT/LLM — СПРАВА на той же строке (скрываемая) -->
-                                <DockPanel Margin="0,0,0,4" LastChildFill="False">
-                                    <!-- Одна TextBlock-строка с Runs: в горизонтальном StackPanel дети
-                                         меряются с бесконечной шириной и TextTrimming не срабатывает —
-                                         при переполнении ClipToBounds резал строку посреди глифа
-                                         (артефакт вида «2,?rec» у края). TextBlock + CharacterEllipsis
-                                         обрезает хвост многоточием вместо среза глифов. -->
-                                    <TextBlock DockPanel.Dock="Right" VerticalAlignment="Center"
-                                               Foreground="{DynamicResource TextMutedBrush}" FontSize="12"
-                                               FontFamily="{DynamicResource MonoFont}"
-                                               TextTrimming="CharacterEllipsis"
-                                               Visibility="{DynamicResource TimingLineVisibility}">
-                                        <Run Text="{Binding ChunkReadyText, Mode=OneWay}"/><Run Text="  "/><Run Text="{Binding SttSentText, Mode=OneWay}"/><Run Text="  "/><Run Text="{Binding LlmSentText, Mode=OneWay}"/>
-                                    </TextBlock>
-                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" ClipToBounds="True">
+                                <!-- Шапка «ОТВЕТ …»: метки rec/STT/LLM идут СРАЗУ после кнопок
+                                     (док-вправо создавал пустое место между «Остановить» и метками —
+                                     владелец пометил его багом). LastChildFill: метка — последний
+                                     ребёнок, заполняет остаток строки; ClipToBounds не нужен:
+                                     CharacterEllipsis обрезает хвост многоточием. -->
+                                <DockPanel Margin="0,0,0,4" LastChildFill="True">
+                                    <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center" ClipToBounds="True">
                                         <TextBlock Text="{DynamicResource L_Answer}" Foreground="{DynamicResource TextDimBrush}"
                                                    FontSize="11" FontWeight="Medium"
                                                    LineHeight="16" LineStackingStrategy="BlockLineHeight"/>
@@ -419,6 +505,18 @@
                                                 ToolTip="{DynamicResource L_TT_RetryAnswer}"
                                                 Visibility="{Binding RetryButtonVisibility}"/>
                                     </StackPanel>
+                                    <!-- Одна TextBlock-строка с Runs: в горизонтальном StackPanel дети
+                                         меряются с бесконечной шириной и TextTrimming не срабатывает —
+                                         при переполнении ClipToBounds резал строку посреди глифа
+                                         (артефакт вида «2,?rec» у края). TextBlock + CharacterEllipsis
+                                         обрезает хвост многоточием вместо среза глифов. -->
+                                    <TextBlock VerticalAlignment="Center" Margin="8,0,0,0"
+                                               Foreground="{DynamicResource TextMutedBrush}" FontSize="12"
+                                               FontFamily="{DynamicResource MonoFont}"
+                                               TextTrimming="CharacterEllipsis"
+                                               Visibility="{DynamicResource TimingLineVisibility}">
+                                        <Run Text="{Binding ChunkReadyText, Mode=OneWay}"/><Run Text="  "/><Run Text="{Binding SttSentText, Mode=OneWay}"/><Run Text="  "/><Run Text="{Binding LlmSentText, Mode=OneWay}"/>
+                                    </TextBlock>
                                 </DockPanel>
                                 <Border Background="{DynamicResource AnswerCardBrush}"
                                         BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
@@ -431,13 +529,24 @@
                                              Кегль и интерлиньяж — те же App-ресурсы, что у прежнего TextBox
                                              (OverlayAnswerFontSize / OverlayAnswerLineHeight): размер ответа не меняется.
                                              Mode=OneWay — компонент не пишет текст обратно в модель (иначе
-                                             AppendAnswerDelta сбрасывал бы признак стриминга). -->
+                                             привязки разметки и ответы бы затирались). -->
                                         <controls:MarkdownView Text="{Binding Answer, Mode=OneWay}"
                                                              Foreground="{DynamicResource TextBrightBrush}"
                                                              BaseFontSize="{DynamicResource OverlayAnswerFontSize}"
                                                              LineHeight="{DynamicResource OverlayAnswerLineHeight}"
                                                              Loaded="OnMarkdownViewLoaded"/>
-                                        <!-- Сработал лимит Ui.MaxAnswerChars: строка-ссылка ведёт в настройки
+                                        <!-- BB-082: живой индикатор шагов tool-loop —
+                                             пульсирующий орб + shimmer по метке +
+                                             дышащие точки + сегментный прогресс N/12.
+                                             Виден только у Sending-пузыря на время
+                                             счётного этапа (StageStep != null). -->
+                                        <controls:StepProgressIndicator FontSize="13"
+                                                             Margin="0,4,0,0"
+                                                             StageLabelText="{Binding StageLabel}"
+                                                             Step="{Binding StageStep}"
+                                                             Total="{Binding StageTotal}"
+                                                             Visibility="{Binding StageIndicatorVisibility}"/>
+                                        <!-- Сработал лимит Ui.MaxAnswerChars: строка-ссылка ведёт
                                              на вкладку «Оверлей» (золотая подсветка поля лимита). Видна только
                                              при реальной обрезке (AnswerTruncatedVisibility). Ссылка без
                                              подчёркивания — оно появляется при hover (триггер ниже). -->
@@ -572,6 +681,7 @@
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
@@ -589,7 +699,8 @@
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <!-- Лого-бейдж 28×28 r9, индиго-градиент, белая волна 1:1 (Overlay Final 6a, viewBox24) -->
-                <Border Grid.Column="0" Width="28" Height="28" CornerRadius="9"
+                <Border Grid.Column="0" Width="28" Height="28" CornerRadius="9" x:Name="LogoBadge"
+                        AutomationProperties.AutomationId="LogoBadge"
                         Background="{DynamicResource AccentGradientBrush}" VerticalAlignment="Center" Margin="0,0,8,0">
                     <Border.Effect>
                         <DropShadowEffect Color="#6078ff" BlurRadius="14" ShadowDepth="4" Opacity="0.6"/>
@@ -604,8 +715,10 @@
                 </Border>
                 <!-- Правая панель: чипы + кнопки. Auto-колонка → всегда полная ширина, кнопки не режутся. -->
                 <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
-                    <!-- Чипы-статусы 6a: точка 7px + mono-подпись, без рамки -->
-                    <Border x:Name="RecChip" BorderThickness="0" Background="Transparent" Margin="0,0,8,0"
+                    <!-- Чипы-статусы скрыты из UI по просьбе владельца («rec llm убери из ui,
+                         но пока из кода не убирай — в будущем может верну»): Border остаются
+                         Collapsed, логика мигания/кистей в code-behind нетронута. -->
+                    <Border x:Name="RecChip" Visibility="Collapsed" BorderThickness="0" Background="Transparent" Margin="0,0,8,0"
                             ToolTip="{DynamicResource L_TT_Rec}" VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal">
                             <Ellipse x:Name="RecIndicator" Width="7" Height="7" Fill="{DynamicResource TextMutedBrush}" VerticalAlignment="Center"/>
@@ -614,7 +727,7 @@
                                        Foreground="{DynamicResource TextDimBrush}" Margin="5,0,0,0" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Border>
-                    <Border x:Name="LlmChip" BorderThickness="0" Background="Transparent" Margin="0,0,6,0"
+                    <Border x:Name="LlmChip" Visibility="Collapsed" BorderThickness="0" Background="Transparent" Margin="0,0,6,0"
                             ToolTip="{DynamicResource L_TT_Llm}" VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal">
                             <Ellipse x:Name="LlmIndicator" Width="7" Height="7" Fill="{DynamicResource TextMutedBrush}" VerticalAlignment="Center"/>
@@ -624,33 +737,42 @@
                         </StackPanel>
                     </Border>
                     <!-- Робот (LLM-пауза) и пауза-аудио убраны из шапки:
-                         пауза аудио теперь на микрофоне в нижней панели; LLM-пауза — по хоткею Ctrl+Shift+Y -->
-                    <Button x:Name="AutoScrollButton" Style="{StaticResource TitleBarButton}" Width="27" Height="27" Click="OnAutoScrollClick" ToolTip="{DynamicResource L_TT_AutoScroll}">
-                        <ContentPresenter Content="{DynamicResource IconAutoScroll}" Width="14" Height="14"/>
-                    </Button>
+                         пауза аудио теперь на микрофоне в нижней панели; LLM-пауза — по хоткею Ctrl+Shift+Y.
+                         Кнопка голосового режима переехала в нижнюю панель — рядом с «Памятью».
+                         Автоскролл перенесён в правый нижний угол ленты чата (Grid.Row 4). -->
                     <Button x:Name="SettingsButton" Style="{StaticResource TitleBarButton}" Width="27" Height="27" Click="OnSettingsClick" ToolTip="{DynamicResource L_TT_Settings}"
                             AutomationProperties.AutomationId="SettingsButton">
                         <ContentPresenter Content="{DynamicResource IconSettings}" Width="15" Height="15"/>
                     </Button>
+                    <Button x:Name="ScreenShotButton" Style="{StaticResource TitleBarButton}" Width="28" Height="26" Margin="0,0,4,0" Click="OnScreenShotClick" ToolTip="{DynamicResource L_TT_Screenshot}"
+                            AutomationProperties.AutomationId="ScreenShotButton">
+                        <ContentPresenter Content="{DynamicResource IconScreenshot}" Width="14" Height="14"/>
+                    </Button>
                     <!-- Кнопки окна: свернуть / развернуть / скрыть. Слегка крупнее прежнего (24→28). -->
-                    <Button x:Name="MinimizeButton" Style="{StaticResource TitleBarButton}" Width="28" Height="28" Click="OnMinimizeClick" ToolTip="{DynamicResource L_TT_Minimize}">
+                    <Button x:Name="MinimizeButton" Style="{StaticResource TitleBarButton}" Width="28" Height="28" Click="OnMinimizeClick" ToolTip="{DynamicResource L_TT_Minimize}"
+                            AutomationProperties.AutomationId="MinimizeButton">
                         <ContentPresenter Content="{DynamicResource IconMinimize}" Width="15" Height="15"/>
                     </Button>
-                    <Button x:Name="MaximizeButton" Style="{StaticResource TitleBarButton}" Width="28" Height="28" Click="OnMaximizeClick" ToolTip="{DynamicResource L_TT_Maximize}">
+                    <Button x:Name="MaximizeButton" Style="{StaticResource TitleBarButton}" Width="28" Height="28" Click="OnMaximizeClick" ToolTip="{DynamicResource L_TT_Maximize}"
+                            AutomationProperties.AutomationId="MaximizeButton">
                         <ContentPresenter Content="{DynamicResource IconMaximize}" Width="14" Height="14"/>
                     </Button>
-                    <Button x:Name="HideButton" Style="{StaticResource TitleBarButton}" Width="28" Height="28" Click="OnHideClick" ToolTip="{DynamicResource L_TT_Hide}">
+                    <Button x:Name="HideButton" Style="{StaticResource TitleBarButton}" Width="28" Height="28" Click="OnHideClick" ToolTip="{DynamicResource L_TT_Hide}"
+                            AutomationProperties.AutomationId="HideButton">
                         <ContentPresenter Content="{DynamicResource IconClose}" Width="15" Height="15"/>
                     </Button>
                 </StackPanel>
                 <!-- Селектор промпта: пилюля #141b2c r10. Средняя *-колонка — сжимается при нехватке места
                      (MaxWidth=200 как прежний Width, MinWidth держит читаемость на узком окне). -->
-                <ComboBox Grid.Column="1" x:Name="PresetSelector" MinWidth="110" MaxWidth="200" MinHeight="30"
+            <ComboBox Grid.Column="1" x:Name="PresetSelector" MinWidth="110" MaxWidth="200" MinHeight="30"
+                      AutomationProperties.AutomationId="PresetSelector"
+                      HorizontalAlignment="Left" Margin="8,0,0,0"
                           FontSize="13"
                           Background="{DynamicResource PanelBrush}" Foreground="{DynamicResource TextBrightBrush}"
                           SelectionChanged="OnPresetSelectorChanged" ToolTip="{DynamicResource L_TT_Preset}"/>
-                <!-- Ряд действий (экспорт/протокол/скриншот/клоак/стереть) — одна пилюля
+                <!-- Ряд действий (экспорт/протокол/клоак/стереть) — одна пилюля
                      в шапке между селектором и статусами. Те же кнопки/хендлеры/тултипы.
+                     Скриншот-кнопка перенесена в правую панель — перед «свернуть».
                      Hit-test: все кнопки — ButtonBase → IsOverInteractive → клики доходят, а не HTCAPTION. -->
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,8,0">
                     <Border Style="{StaticResource ToolGroup}">
@@ -660,9 +782,6 @@
                             </Button>
                             <Button x:Name="ExportSummaryBtn" Style="{StaticResource TitleBarButton}" Width="28" Height="26" Margin="0,0,4,0" Click="OnExportAiSummary" ToolTip="{DynamicResource L_TT_Protocol}">
                                 <ContentPresenter Content="{DynamicResource IconAiProtocol}" Width="16" Height="16"/>
-                            </Button>
-                            <Button x:Name="ScreenShotButton" Style="{StaticResource TitleBarButton}" Width="28" Height="26" Margin="0,0,4,0" Click="OnScreenShotClick" ToolTip="{DynamicResource L_TT_Screenshot}">
-                                <ContentPresenter Content="{DynamicResource IconScreenshot}" Width="14" Height="14"/>
                             </Button>
                             <!-- Cloak (сквозной режим) временно скрыт: вешал главное окно. Вернуть после фикса. -->
                             <Button x:Name="CloakButton" Visibility="Collapsed" Style="{StaticResource TitleBarButton}" Width="28" Height="26" Margin="0,0,4,0" Click="OnCloakClick" ToolTip="{DynamicResource L_TT_Cloak}">
@@ -716,14 +835,15 @@
                 </StackPanel>
             </Grid>
 
-            <!-- Row 2: статус «Слушаю…» справа + пресеты скорости речи (только Инженерный режим).
-                 Ряд действий (экспорт/протокол/скриншот/стереть) переехал в шапку между селектором
-                 промпта и индикаторами. Margin.Left=52 выравнивает SpeedPresetGroup под левый край
-                 селектора: 16 (margin шапки) + 28 (лого) + 8 (его margin). -->
+            <!-- Row 2: пресеты скорости речи (только Инженерный режим) + баннеры/тосты.
+                 Пилюля статуса «Готов к распознаванию» переехала в SpaceBar (Row 3):
+                 одна компактная строка — статус слева, пространство/треды справа.
+                 Нижний отступ перенесён на SpeedPresetGroup, чтобы у свернутой группы
+                 строка занимала 0px (без мёртвого зазора). -->
             <StackPanel Grid.Row="2" x:Name="StatusRow">
-                <DockPanel LastChildFill="False" Margin="52,0,18,10">
+                <DockPanel LastChildFill="False" Margin="52,0,18,0">
                     <!-- Пресеты скорости речи — только в Инженерном режиме. -->
-                    <Border x:Name="SpeedPresetGroup" Style="{StaticResource ToolGroup}">
+                    <Border x:Name="SpeedPresetGroup" Style="{StaticResource ToolGroup}" Margin="0,0,0,10">
                         <StackPanel Orientation="Horizontal">
                             <Button x:Name="SlowSpeechBtn" Style="{StaticResource TitleBarButton}" Width="28" Height="26" Margin="0,0,4,0" Click="OnSilenceSpeedDown" ToolTip="{DynamicResource L_TT_SlowSpeech}">
                                 <Image Source="{DynamicResource BuddyExtra.Icon.SpeechSlow.Default}" Width="15" Height="15"/>
@@ -734,27 +854,6 @@
                             <Button x:Name="FastSpeechBtn" Style="{StaticResource TitleBarButton}" Width="28" Height="26" Click="OnSilenceSpeedUp" ToolTip="{DynamicResource L_TT_FastSpeech}">
                                 <Image Source="{DynamicResource BuddyExtra.Icon.SpeechFast.Default}" Width="15" Height="15"/>
                             </Button>
-                        </StackPanel>
-                    </Border>
-                    <!-- Волна 08: статус читается на любом фоне — локальная непрозрачная
-                         подложка PanelBrush только под статус (окно остаётся стеклом). -->
-                    <Border DockPanel.Dock="Right" Background="{DynamicResource PanelBrush}"
-                            CornerRadius="8" Padding="8,4" VerticalAlignment="Center">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Ellipse Width="7" Height="7" Fill="{DynamicResource SuccessBrush}" VerticalAlignment="Center">
-                                <Ellipse.Effect>
-                                    <DropShadowEffect Color="#68d6a4" BlurRadius="8" ShadowDepth="0" Opacity="0.7"/>
-                                </Ellipse.Effect>
-                            </Ellipse>
-                            <TextBlock x:Name="StatusText" Foreground="{DynamicResource TextMutedBrush}" FontSize="13"
-                                       LineHeight="18" LineStackingStrategy="BlockLineHeight"
-                                       Margin="9,0,0,0" VerticalAlignment="Center" Text="{DynamicResource L_Listening}"/>
-                            <!-- Инженерный индикатор: чанков в очереди STT + секунд аудио в буферах
-                                 (ещё не отправлено). Виден только в Config.Ui.EngineerMode,
-                                 обновляется в OnBlinkTick вместе с остальными индикаторами. -->
-                            <TextBlock x:Name="SttQueueText" Foreground="{DynamicResource TextMutedBrush}" FontSize="12"
-                                       FontFamily="{DynamicResource MonoFont}" Margin="10,0,0,0" VerticalAlignment="Center"
-                                       Visibility="Collapsed" ToolTip="{DynamicResource L_TT_SttQueue}" Text=""/>
                         </StackPanel>
                     </Border>
                 </DockPanel>
@@ -827,12 +926,15 @@
                             <Image Source="{DynamicResource BuddyExtra.Icon.StatusWarning.Default}"/>
                         </Viewbox>
                         <StackPanel VerticalAlignment="Center">
-                            <TextBlock Text="{DynamicResource L_McpApproveTitle}" Foreground="#FFE1B85A"
+                            <TextBlock x:Name="McpApprovalTitle" Text="{DynamicResource L_McpApproveTitle}" Foreground="#FFE1B85A"
                                        FontSize="14" FontWeight="SemiBold"
                                        LineHeight="20" LineStackingStrategy="BlockLineHeight"/>
                             <TextBlock x:Name="McpApprovalText" Foreground="#F0DBBB" FontSize="13"
                                        LineHeight="20" LineStackingStrategy="BlockLineHeight"
                                        TextWrapping="Wrap" Margin="0,6,0,0"/>
+                            <TextBlock x:Name="McpApprovalMeta" Foreground="{DynamicResource TextMutedBrush}"
+                                       FontSize="11" TextWrapping="Wrap" Margin="0,6,0,0"
+                                       Visibility="Collapsed"/>
                             <TextBlock x:Name="McpApprovalArgs" Foreground="{DynamicResource TextDimBrush}"
                                        FontSize="12" FontFamily="{DynamicResource MonoFont}"
                                        TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="60"
@@ -930,8 +1032,266 @@
                 </ItemsControl>
             </StackPanel>
 
+            <!-- BB-083: компактная полоса Пространства и Треда (высота ~32px).
+                 Левая зона: чип «Авто · Сфера/Проект» / «Закреплено · …» (+ замок у
+                 изолированных), кнопка «Вернуть» после авто-прыжка роутера, тумблер
+                 Авто/Закреплено. Правая: треды текущего пространства, «+ Новый»,
+                 «Цель» треда, «Сжать» в чистый тред. Все элементы — ButtonBase/
+                 TextBoxBase → IsOverInteractive → клики доходят, перетаскивание окна
+                 по фону строки сохраняется. Узкое окно (460–520px): левая колонка
+                 с чипом сжимается/обрезается (CharacterEllipsis), правая группа кнопок
+                 остаётся целиком видимой. -->
+            <StackPanel Grid.Row="3" x:Name="SpaceBarSection"
+                        AutomationProperties.AutomationId="SpaceBarSection">
+                <WrapPanel x:Name="SpaceBar" AutomationProperties.AutomationId="SpaceBar"
+                           Orientation="Horizontal" Margin="16,4,16,0">
+                    <!-- Левая пилюля статуса: одна строка с пространством и тредами на широком окне,
+                         аккуратный перенос на узком окне без обрезки кнопок справа. -->
+                    <Border Background="{DynamicResource PanelBrush}"
+                            CornerRadius="8" Padding="8,4" VerticalAlignment="Center"
+                            Margin="0,0,6,4">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Ellipse Width="7" Height="7" Fill="{DynamicResource SuccessBrush}" VerticalAlignment="Center">
+                                <Ellipse.Effect>
+                                    <DropShadowEffect Color="#68d6a4" BlurRadius="8" ShadowDepth="0" Opacity="0.7"/>
+                                </Ellipse.Effect>
+                            </Ellipse>
+                            <TextBlock x:Name="StatusText" Foreground="{DynamicResource TextMutedBrush}" FontSize="12"
+                                       MaxWidth="160" TextTrimming="CharacterEllipsis"
+                                       AutomationProperties.AutomationId="OverlayStatusText"
+                                       Margin="8,0,0,0" VerticalAlignment="Center" Text="{DynamicResource L_Listening}"/>
+                            <!-- Инженерный индикатор: очередь STT + буфер аудио. -->
+                            <TextBlock x:Name="SttQueueText" Foreground="{DynamicResource TextMutedBrush}" FontSize="12"
+                                       FontFamily="{DynamicResource MonoFont}" Margin="10,0,0,0" VerticalAlignment="Center"
+                                       Visibility="Collapsed" ToolTip="{DynamicResource L_TT_SttQueue}" Text=""/>
+                        </StackPanel>
+                    </Border>
+
+                    <Button x:Name="SpaceChipButton" Width="Auto"
+                            MaxWidth="185" MinWidth="68" VerticalAlignment="Center"
+                            Margin="0,0,6,4"
+                            Style="{StaticResource SpaceChipStyle}"
+                            Click="OnSpaceChipClick"
+                            AutomationProperties.AutomationId="SpaceChipButton"
+                            ToolTip="{DynamicResource L_Space_ChipTooltip}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <Canvas Grid.Column="0" x:Name="SpaceChipLockIcon" Width="10" Height="10"
+                                        VerticalAlignment="Center" Margin="0,0,4,0" Visibility="Collapsed">
+                                    <Rectangle Canvas.Left="2.5" Canvas.Top="4.5" Width="7" Height="5"
+                                               RadiusX="1" RadiusY="1" Fill="{DynamicResource TextMutedBrush}"/>
+                                    <Path Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="1.2"
+                                          Fill="Transparent" Data="M4 4.5v-1a2 2 0 0 1 4 0v1"/>
+                                </Canvas>
+                                <TextBlock Grid.Column="1" x:Name="SpaceChipText"
+                                           Text="{DynamicResource L_Space_ChipDefault}" FontSize="12" FontWeight="Medium"
+                                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                <Canvas Grid.Column="2" Width="10" Height="10" VerticalAlignment="Center" Margin="6,0,0,0">
+                                    <Path Stroke="{DynamicResource TextDimBrush}" StrokeThickness="1.5"
+                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                          Fill="Transparent" Data="M2.5 4l2.5 2.5L7.5 4"/>
+                                </Canvas>
+                            </Grid>
+                        </Button>
+                        <!-- Чип «План встречи»: виден только когда план задан
+                             (SetMeetingAgendaChip), клик → MeetingAgendaEditRequested. -->
+                        <Button x:Name="MeetingAgendaChip"
+                                Style="{StaticResource SpaceChipStyle}" Margin="0,0,6,4"
+                                VerticalAlignment="Center"
+                                Padding="9,0" MaxWidth="140" MinWidth="44"
+                                Visibility="Collapsed" Click="OnMeetingAgendaChipClick"
+                                AutomationProperties.AutomationId="MeetingAgendaChip"
+                                ToolTip="{DynamicResource L_Space_AgendaTooltip}">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="✎" FontSize="11" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource AccentSoftBrush}"/>
+                                <TextBlock Text="{DynamicResource L_Space_Agenda}" FontSize="12" FontWeight="Medium"
+                                           Margin="4,0,0,0" VerticalAlignment="Center"
+                                           MaxWidth="100" TextTrimming="CharacterEllipsis"/>
+                            </StackPanel>
+                        </Button>
+                        <!-- Замок закрепления пространства: круглая пилюля 26×26 с векторным
+                             замком (открыт = Авто, закрыт = Закреплено); при закреплении —
+                             спокойная подложка SelectedRowBrush + акцентная рамка/контур. -->
+                        <Button x:Name="SpacePinToggleBtn" Width="26" Height="26"
+                                Style="{StaticResource SpaceBarButton}" Margin="0,0,6,4" Padding="0"
+                                VerticalAlignment="Center"
+                                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                                Click="OnSpacePinToggleClick"
+                        AutomationProperties.AutomationId="SpacePinToggleBtn"
+                        ToolTip="{DynamicResource L_Space_PinAutoTooltip}">
+                            <Viewbox Width="13" Height="13">
+                                <Canvas x:Name="SpacePinIcon" Width="24" Height="24">
+                                    <Path x:Name="SpacePinShackleOpen"
+                                          Data="M7,11 V7 A5,5 0 0 1 16.4,4.8"
+                                          Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="2"
+                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                          Fill="Transparent"/>
+                                    <Path x:Name="SpacePinShackleLocked" Visibility="Collapsed"
+                                          Data="M7,11 V7 A5,5 0 0 1 17,7 V11"
+                                          Stroke="{DynamicResource AccentBrush}" StrokeThickness="2"
+                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                          Fill="Transparent"/>
+                                    <Path x:Name="SpacePinBody"
+                                          Data="M5,11 H19 A2,2 0 0 1 21,13 V19 A2,2 0 0 1 19,21 H5 A2,2 0 0 1 3,19 V13 A2,2 0 0 1 5,11 Z"
+                                          Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="2"
+                                          StrokeLineJoin="Round" Fill="Transparent"/>
+                                    <Ellipse x:Name="SpacePinDot" Canvas.Left="10.75" Canvas.Top="14.75"
+                                             Width="2.5" Height="2.5"
+                                             Fill="{DynamicResource TextMutedBrush}"/>
+                                </Canvas>
+                            </Viewbox>
+                        </Button>
+
+                    <!-- Кнопки треда -->
+                    <Button x:Name="ThreadsMenuButton" Style="{StaticResource SpaceBarButton}"
+                            Margin="0,0,6,4" VerticalAlignment="Center" Click="OnThreadsMenuClick"
+                            AutomationProperties.AutomationId="ThreadsMenuButton"
+                            ToolTip="{DynamicResource L_Space_ThreadsTooltip}">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="{DynamicResource L_Space_Threads}" FontSize="12" VerticalAlignment="Center"/>
+                            <Canvas Width="8" Height="8" VerticalAlignment="Center" Margin="4,0,0,0">
+                                <Path Stroke="{DynamicResource TextDimBrush}" StrokeThickness="1.4"
+                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                      Fill="Transparent" Data="M1.8 2.8l2.2 2.2 2.2-2.2"/>
+                            </Canvas>
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="NewThreadButton" Style="{StaticResource SpaceBarButton}"
+                            Margin="0,0,6,4" VerticalAlignment="Center" Click="OnNewThreadClick"
+                            AutomationProperties.AutomationId="NewThreadButton"
+                            ToolTip="{DynamicResource L_Space_NewThreadTooltip}">
+                        <TextBlock x:Name="NewThreadCaption" Text="{DynamicResource L_Space_NewThread}" VerticalAlignment="Center"/>
+                    </Button>
+                    <Button x:Name="ThreadGoalButton" Style="{StaticResource SpaceBarButton}"
+                            Margin="0,0,6,4" VerticalAlignment="Center" Click="OnThreadGoalClick"
+                            AutomationProperties.AutomationId="ThreadGoalButton"
+                            ToolTip="{DynamicResource L_Space_GoalTooltip}">
+                        <TextBlock Text="{DynamicResource L_Space_Goal}" FontSize="12" VerticalAlignment="Center"/>
+                    </Button>
+                    <Button x:Name="CompactThreadButton" Style="{StaticResource SpaceBarButton}"
+                            Margin="0,0,0,4" VerticalAlignment="Center" Click="OnCompactThreadClick"
+                            AutomationProperties.AutomationId="CompactThreadButton"
+                            ToolTip="{DynamicResource L_Space_CompactTooltip}">
+                        <TextBlock Text="{DynamicResource L_Space_Compact}" FontSize="12" VerticalAlignment="Center"/>
+                    </Button>
+                </WrapPanel>
+
+                <!-- Однострочный чип-превью цели треда: клик раскрывает редактор ниже. -->
+                <Button x:Name="ThreadGoalPreviewBar" Style="{StaticResource SpaceBarButton}"
+                        Height="24" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                        Margin="16,2,16,0" Visibility="Collapsed" Click="OnThreadGoalClick"
+                        AutomationProperties.AutomationId="ThreadGoalPreviewBar"
+                        BorderBrush="{DynamicResource AccentSoftBrush}" BorderThickness="1"
+                        ToolTip="{DynamicResource L_Space_GoalPreviewTooltip}">
+                    <DockPanel LastChildFill="True">
+                        <TextBlock DockPanel.Dock="Left" Text="◎" FontSize="11"
+                                   Foreground="{DynamicResource AccentSoftBrush}" Margin="8,0,6,0"
+                                   VerticalAlignment="Center"/>
+                        <TextBlock x:Name="ThreadGoalPreviewText" FontSize="12"
+                                   Foreground="{DynamicResource TextMutedBrush}"
+                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    </DockPanel>
+                </Button>
+
+                <!-- Редактор «Цель треда»: 1–3 строки + сохранение/очистка. -->
+                <Border x:Name="ThreadGoalPanel" Visibility="Collapsed" Margin="16,4,16,0"
+                        Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource AccentSoftBrush}"
+                        BorderThickness="1" CornerRadius="10" Padding="10,8"
+                        AutomationProperties.AutomationId="ThreadGoalPanel">
+                    <DockPanel LastChildFill="True">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                            <Button x:Name="ThreadGoalSaveBtn" Style="{StaticResource PrimaryButton}"
+                                    Height="28" MinHeight="28" Padding="14,0" Click="OnThreadGoalSaveClick"
+                                    AutomationProperties.AutomationId="ThreadGoalSaveBtn"
+                                    FocusVisualStyle="{x:Null}"
+                                        ToolTip="{DynamicResource L_Space_GoalSaveTooltip}">
+                                    <TextBlock Text="{DynamicResource L_Space_GoalSave}" FontSize="12" VerticalAlignment="Center"
+                                               Foreground="{DynamicResource AccentTextBrush}"/>
+                                </Button>
+                            <Button x:Name="ThreadGoalClearBtn" Style="{StaticResource SpaceBarButton}"
+                                    Height="28" Padding="14,0" Margin="8,0,0,0" Click="OnThreadGoalClearClick"
+                                    AutomationProperties.AutomationId="ThreadGoalClearBtn"
+                                    HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                                    FocusVisualStyle="{x:Null}"
+                                    ToolTip="{DynamicResource L_Space_GoalClearTooltip}">
+                                <TextBlock Text="{DynamicResource L_Space_GoalClear}" FontSize="12" VerticalAlignment="Center"/>
+                            </Button>
+                        </StackPanel>
+                        <TextBox x:Name="ThreadGoalBox" Style="{StaticResource MultilineInputText}"
+                                 MaxHeight="64" MinHeight="26" FontSize="12"
+                                 AutomationProperties.AutomationId="ThreadGoalBox"/>
+                    </DockPanel>
+                </Border>
+
+                <!-- Мягкая подсказка компактификации: контекст заполнен ≥ ~65%.
+                     Показывается из ApplyCompactionHint, скрывается крестиком или после запуска. -->
+                <Border x:Name="CompactionSuggestBanner" Visibility="Collapsed" Margin="16,4,16,0"
+                        Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource WarnBrush}"
+                        BorderThickness="1" CornerRadius="10" Padding="10,6"
+                        AutomationProperties.AutomationId="CompactionSuggestBanner">
+                    <DockPanel LastChildFill="True">
+                        <Button DockPanel.Dock="Right" x:Name="CompactionBannerDismissBtn"
+                                Style="{StaticResource BannerCloseButton}" Margin="6,0,0,0"
+                                VerticalAlignment="Top" Click="OnCompactionBannerDismiss"
+                                AutomationProperties.AutomationId="CompactionBannerDismissBtn"
+                                ToolTip="{DynamicResource L_CloseBtn}">
+                            <Viewbox Width="12" Height="12">
+                                <Canvas Width="24" Height="24">
+                                    <Path Stroke="{DynamicResource WarnBrush}" StrokeThickness="3" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                          Data="M6.5 6.5L17.5 17.5M17.5 6.5L6.5 17.5"/>
+                                </Canvas>
+                            </Viewbox>
+                        </Button>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                            <Button x:Name="CompactionBannerRunBtn" Style="{StaticResource SpaceBarButton}"
+                                    Click="OnCompactionBannerRun"
+                                    AutomationProperties.AutomationId="CompactionBannerRunBtn"
+                                    BorderBrush="{DynamicResource WarnBrush}">
+                                <TextBlock Text="Сжать сейчас" FontSize="12" Foreground="{DynamicResource WarnBrush}"
+                                           VerticalAlignment="Center"/>
+                            </Button>
+                        </StackPanel>
+                        <TextBlock x:Name="CompactionBannerText" FontSize="12"
+                                   Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"
+                                   Text="Контекст заполнен — сжать в чистый тред?"/>
+                    </DockPanel>
+                </Border>
+
+                <!-- Мягкое предложение выделить проект (ProjectSuggestionService): карточка
+                     без навязчивого попапа, кнопки «Создать» / «Позже». -->
+                <Border x:Name="ProjectSuggestBanner" Visibility="Collapsed" Margin="16,4,16,0"
+                        Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource AccentSoftBrush}"
+                        BorderThickness="1" CornerRadius="10" Padding="10,6"
+                        AutomationProperties.AutomationId="ProjectSuggestBanner">
+                    <DockPanel LastChildFill="True">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                            <Button x:Name="ProjectSuggestAcceptBtn" Style="{StaticResource SpaceBarButton}"
+                                    Padding="10,0" Click="OnProjectSuggestAccept"
+                                    AutomationProperties.AutomationId="ProjectSuggestAcceptBtn"
+                                    BorderBrush="{DynamicResource AccentSoftBrush}" BorderThickness="1">
+                                <TextBlock Text="Создать" FontSize="12" Foreground="{DynamicResource AccentSoftBrush}"
+                                           VerticalAlignment="Center"/>
+                            </Button>
+                            <Button x:Name="ProjectSuggestDismissBtn" Style="{StaticResource SpaceBarButton}"
+                                    Padding="10,0" Margin="6,0,0,0" Click="OnProjectSuggestDismiss"
+                                    AutomationProperties.AutomationId="ProjectSuggestDismissBtn">
+                                <TextBlock Text="Позже" FontSize="12" VerticalAlignment="Center"/>
+                            </Button>
+                        </StackPanel>
+                        <TextBlock x:Name="ProjectSuggestText" FontSize="12" TextWrapping="Wrap"
+                                   Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"/>
+                    </DockPanel>
+                </Border>
+            </StackPanel>
+
             <!-- History: scrollable list of Q/A pairs (макет: padding 4 18) -->
-            <Grid Grid.Row="3">
+            <Grid Grid.Row="4">
                 <ScrollViewer x:Name="HistoryScroll"
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Disabled"
@@ -984,12 +1344,25 @@
                     <TextBlock x:Name="ColdStartBody" Text="{DynamicResource L_ColdStartBody}" Foreground="{DynamicResource TextMutedBrush}"
                                Style="{StaticResource BodyText}" TextAlignment="Center" TextWrapping="Wrap" Margin="0,8,0,0"/>
                 </StackPanel>
+                <!-- Автоскролл: компактная пилюля поверх ленты в правом нижнем углу
+                     (перенесена из шапки — рядом со скроллбаром). PanelBrush-подложка,
+                     чтобы читалась над пузырями в обеих темах; отступ не задевает скроллбар. -->
+                <Button x:Name="AutoScrollButton" Style="{StaticResource TitleBarButton}"
+                        Width="28" Height="28" Click="OnAutoScrollClick"
+                        HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                        Margin="0,0,22,10" Panel.ZIndex="2"
+                        Background="{DynamicResource PanelBrush}"
+                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                        AutomationProperties.AutomationId="AutoScrollButton"
+                        ToolTip="{DynamicResource L_TT_AutoScroll}">
+                    <ContentPresenter Content="{DynamicResource IconAutoScroll}" Width="14" Height="14"/>
+                </Button>
             </Grid>
 
             <!-- Эквалайзер (заголовок по 6b: шеврон + АУДИО + «последние 2 мин» справа).
                  Клик по заголовку сворачивает, состояние в Config.Ui.TimelineCollapsed.
                  Вся секция видна только в Инженерном режиме (Config.Ui.EngineerMode). -->
-            <Grid x:Name="EqualizerSection" Grid.Row="4" Margin="18,4,18,0">
+            <Grid x:Name="EqualizerSection" Grid.Row="5" Margin="18,4,18,0">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
@@ -1025,7 +1398,7 @@
 
             <!-- Футер по 6a: mono-строка «Токены … / часы», ниже поле-пилюля r999
                  с плейсхолдером и круглой градиентной кнопкой-самолётиком -->
-            <StackPanel Grid.Row="5" x:Name="FooterRow">
+            <StackPanel Grid.Row="6" x:Name="FooterRow">
                 <DockPanel x:Name="SessionStatsRow" Margin="18,12,18,0" LastChildFill="False">
                     <!-- «Токены за встречу» — суммарный расход за сессию, НЕ размер контекста
                          (размер контекста показывает ContextInfoText). -->
@@ -1052,18 +1425,36 @@
                                Foreground="{DynamicResource TextMutedBrush}" FontSize="12"
                                FontFamily="{DynamicResource MonoFont}" VerticalAlignment="Center" Text="00:00:00"/>
                 </DockPanel>
+                <!-- Секундомеры STT/LLM/TTS не относятся к прогрессу инструментов. -->
+                <Border x:Name="StageTimingsPill" Visibility="Collapsed"
+                        CornerRadius="8" Padding="8,3" Margin="18,6,18,0"
+                        Background="{DynamicResource BgMediumBrush}"
+                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                        HorizontalAlignment="Left">
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse x:Name="StageTimingsDot" Width="7" Height="7"
+                                 Fill="{DynamicResource AccentBrush}"
+                                 VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <TextBlock x:Name="StageTimingsText" FontSize="11"
+                                   FontFamily="{DynamicResource MonoFont}"
+                                   Foreground="{DynamicResource TextMutedBrush}"
+                                   VerticalAlignment="Center"/>
+                    </StackPanel>
+                </Border>
                 <!-- Чипы прикреплённых документов: до двух строк WrapPanel (MaxHeight=62),
                      остальные под кнопкой «Ещё N» → диалог выбора. Наполняет SetAttachmentChips
                      (App перечитывает AttachmentStore после импорта/линковки/фактов). -->
-                <DockPanel x:Name="AttachmentChipsRow" Margin="18,0,18,0"
+                <DockPanel x:Name="AttachmentChipsRow" Margin="18,6,18,0"
                            Visibility="Collapsed" LastChildFill="True">
                     <Button DockPanel.Dock="Right" x:Name="MoreAttachmentsBtn" Click="OnAttachFilesClick"
                             Style="{StaticResource CompactButton}" Margin="4,2,0,2"
                             VerticalAlignment="Top" Visibility="Collapsed"/>
-                    <!-- ScrollViewer с выключенными полосами: обрезает чипы после двух строк;
-                         ItemsControl сама не клипует содержимое. -->
+                    <!-- ScrollViewer с Disabled-полосами: обрезает чипы после двух строк;
+                         ItemsControl сама не клипует содержимое. НЕ «Hidden» — тот оставляет
+                         колёсико/BringIntoView: первая строка уезжала под верхний край
+                         и слипалась с пилюлей таймингов (баг [Image #9]). -->
                     <ScrollViewer x:Name="AttachmentChipsScroll" MaxHeight="62" VerticalAlignment="Top"
-                                  VerticalScrollBarVisibility="Hidden" HorizontalScrollBarVisibility="Disabled">
+                                  VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Disabled">
                     <ItemsControl x:Name="AttachmentChipsList">
                         <ItemsControl.ItemsPanel>
                             <ItemsPanelTemplate>
@@ -1096,7 +1487,7 @@
 
                 <!-- Полоса черновика изображений (ТЗ §3): тайлы 116×92, превью+подпись,
                      крестик 24×24 в правом верхнем углу. Пусто → Collapsed. -->
-                <ScrollViewer x:Name="ImageDraftRow" Margin="18,0,18,8" Visibility="Collapsed"
+                <ScrollViewer x:Name="ImageDraftRow" Margin="18,6,18,8" Visibility="Collapsed"
                               HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
                     <ItemsControl x:Name="ImageDraftList">
                         <ItemsControl.ItemsPanel>
@@ -1106,7 +1497,7 @@
                         </ItemsControl.ItemsPanel>
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
-                                <Border x:Name="TileBd" AutomationProperties.AutomationId="DraftTile" Width="116" Height="92" Margin="0,0,8,0"
+                                <Border x:Name="TileBd" Width="116" Height="92" Margin="0,0,8,0"
                                         Background="{DynamicResource PanelBrush}"
                                         BorderBrush="{DynamicResource BorderBrush}"
                                         BorderThickness="1" CornerRadius="8" Cursor="Hand"
@@ -1136,7 +1527,7 @@
                                             <RowDefinition Height="*"/>
                                             <RowDefinition Height="20"/>
                                         </Grid.RowDefinitions>
-                                        <Image Source="{Binding Thumb}" Stretch="Uniform"/>
+                                        <Image Source="{Binding Thumb}" Stretch="Uniform" AutomationProperties.AutomationId="DraftTile"/>
                                         <!-- Preparing: полупрозрачный оверлей «Подготовка...» поверх тайла. -->
                                         <Border x:Name="PrepOverlay" Grid.RowSpan="2" Background="#99000000"
                                                 CornerRadius="8" Visibility="Collapsed">
@@ -1184,15 +1575,16 @@
                 <TextBlock x:Name="ImageDraftNotice" Margin="18,0,18,8" Visibility="Collapsed"
                            Foreground="{DynamicResource TextMutedBrush}" FontSize="12"
                            TextWrapping="Wrap"/>
-                <!-- Поле секретного сообщения: скруглённый прямоугольник r14, высота строки 44
-                     (рамка 1 + внутренние 12,5,5,5 + контент 32); кнопка-круг 32×32 справа. -->
-                <Border Margin="18,8,18,0" Height="44" Background="{DynamicResource PanelBrush}"
+                <!-- Поле секретного сообщения: скруглённый прямоугольник r14, авто-рост
+                     по многострочному вводу (MinHeight 44, вверх — до MaxHeight ChatInputBox);
+                     кнопка-круг 32×32 справа внизу. -->
+                <Border Margin="18,8,18,0" MinHeight="44" Background="{DynamicResource PanelBrush}"
                         BorderBrush="{DynamicResource InputBorderBrush}" BorderThickness="1"
                         CornerRadius="14" Padding="12,5,5,5">
                     <DockPanel LastChildFill="True">
                         <Button DockPanel.Dock="Right" x:Name="ChatSendBtn" Click="OnChatSend"
                                 Style="{StaticResource OverlaySendButton}"
-                                Margin="6,0,0,0"
+                                Margin="6,0,0,6" VerticalAlignment="Bottom"
                                 AutomationProperties.AutomationId="ChatSendBtn"
                                 AutomationProperties.Name="{DynamicResource L_TT_ChatSend}"
                                 ToolTip="{DynamicResource L_TT_ChatSend}">
@@ -1207,7 +1599,7 @@
                              подменяет PressedIconSwap (BuddyAttachment.Icon.Pressed). -->
                         <Button DockPanel.Dock="Right" x:Name="AttachFilesButton" Click="OnAttachFilesClick"
                                 Width="36" Height="36" MinWidth="36" MinHeight="36" Padding="0" Cursor="Hand"
-                                HorizontalAlignment="Center" VerticalAlignment="Center"
+                                HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,4"
                                 AutomationProperties.Name="{DynamicResource L_TT_AttachFiles}"
                                 ToolTip="{DynamicResource L_TT_AttachFiles}">
                             <Button.Template>
@@ -1234,21 +1626,28 @@
                             </Button.Template>
                         </Button>
                         <Grid VerticalAlignment="Center">
-                            <!-- Высота текстового контрола 32 (MinHeight=0 — иначе неявный
-                                 стиль TextBox вернул бы 36), Padding=0: отступ уже задал
-                                 контейнер. PART_ContentHost не должен повторно брать Padding
-                                 в Margin — двойной отступ. -->
+                            <!-- Многострочный авто-растущий ввод: AcceptsReturn — переводы строк
+                                 живут в тексте (бывший однострочный режим молча обрезал всё
+                                 после первого \r\n — баг вставки 04), рост до MaxHeight=160,
+                                 дальше — вертикальный скролл. Enter без Shift = отправка
+                                 (PreviewKeyDown до вставки перевода строки), Shift+Enter =
+                                 новая строка. PART_ContentHost тянется по высоте — скролл
+                                 появляется только за пределом MaxHeight. -->
                             <TextBox x:Name="ChatInputBox"
                                      Background="Transparent" Foreground="{DynamicResource TextBrush}"
                                      BorderThickness="0" Padding="0" FontSize="14" FontWeight="Normal"
-                                     Height="32" MinHeight="0"
+                                     AcceptsReturn="True" TextWrapping="Wrap"
+                                     MinHeight="44" MaxHeight="160"
+                                     VerticalScrollBarVisibility="Auto"
+                                     HorizontalScrollBarVisibility="Disabled"
+                                     VerticalContentAlignment="Center"
                                      AutomationProperties.AutomationId="ChatInputBox"
                                      AutomationProperties.Name="{DynamicResource L_TT_ChatInput}"
                                      ToolTip="{DynamicResource L_TT_ChatInput}"
-                                     KeyDown="OnChatInputKeyDown">
+                                     PreviewKeyDown="OnChatInputPreviewKeyDown">
                                 <TextBox.Template>
                                     <ControlTemplate TargetType="TextBox">
-                                        <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Center"/>
+                                        <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Stretch"/>
                                     </ControlTemplate>
                                 </TextBox.Template>
                             </TextBox>
@@ -1286,6 +1685,7 @@
                         BorderBrush="{DynamicResource InputBorderBrush}" BorderThickness="1" CornerRadius="14" Padding="5">
                     <Grid>
                         <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="Auto"/>
@@ -1372,11 +1772,33 @@
                                 </ControlTemplate>
                             </Button.Template>
                         </Button>
+                        <!-- Голосовой режим: toggle сессии (старт/стоп, переехал из шапки —
+                             тот же хоткей Ctrl+Shift+V для окна и AutomationId для прогонов UI). -->
+                        <Button Grid.Column="4" x:Name="VoiceButton" Click="OnVoiceClick"
+                                Width="24" Height="24" MinWidth="24" MinHeight="24" Margin="4,0,0,0" Cursor="Hand"
+                                ToolTip="{DynamicResource L_TT_Voice}"
+                                AutomationProperties.AutomationId="VoiceButton">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="Bd" Width="24" Height="24" CornerRadius="12"
+                                            Background="{DynamicResource HoverBrush}" RenderTransformOrigin="0.5,0.5">
+                                        <ContentPresenter x:Name="Cp" Content="{DynamicResource IconVoice}" Width="16" Height="16"/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsPressed" Value="True">
+                                            <Setter TargetName="Bd" Property="RenderTransform">
+                                                <Setter.Value><ScaleTransform ScaleX="0.9" ScaleY="0.9"/></Setter.Value>
+                                            </Setter>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
                         <!-- Живая волна: 24 бара, высоты обновляются из RMS в OnBlinkTick -->
-                        <StackPanel Grid.Column="4" x:Name="LiveWave" Orientation="Horizontal"
+                        <StackPanel Grid.Column="5" x:Name="LiveWave" Orientation="Horizontal"
                                     HorizontalAlignment="Center" VerticalAlignment="Center" Height="24"/>
                         <!-- Молния = Отправить (перенесена из ряда действий) -->
-                        <Button Grid.Column="5" x:Name="LiveSendBtn" Click="OnSendNow"
+                        <Button Grid.Column="6" x:Name="LiveSendBtn" Click="OnSendNow"
                                 Style="{StaticResource OverlaySendButton}"
                                 AutomationProperties.Name="{DynamicResource L_TT_SendNow}"
                                 ToolTip="{DynamicResource L_TT_SendNow}"

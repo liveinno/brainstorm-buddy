@@ -117,6 +117,8 @@ public partial class SettingsWindow : Window
 
         InitLocalSttTab();
         InitDiscoveryPanel();
+        InitRoutinesTab();
+        InitVaultPanel(VaultPanel);
         LanguageCombo.SelectedValue = App.Current.Config.Ui.Language;
 
         // Статический текст при открытии окна на EN-конфиге (SelectedValue выше не отстрелит
@@ -189,6 +191,8 @@ public partial class SettingsWindow : Window
         // (McpRequestObserved) — обновляем строку статуса без переоткрытия окна.
         App.Current.McpRequestObserved += OnMcpRequestObserved;
         Closed += (_, _) => App.Current.McpRequestObserved -= OnMcpRequestObserved;
+        App.Current.McpServersChanged += OnMcpServersChanged;
+        Closed += (_, _) => App.Current.McpServersChanged -= OnMcpServersChanged;
 
         // Pending OAuth-клиенты облачного доступа: опрос ~2.5с, пока открыта
         // MCP-вкладка. События у фасада нет — DispatcherTimer (§security-fix).
@@ -224,7 +228,12 @@ public partial class SettingsWindow : Window
         // Ключ скрыт по умолчанию (волна 06): PasswordBox поверх TextBox,
         // секрет передаётся между полями без потерь.
         SetSttApiKeyVisible(false);
+        InitVoiceTab();
         SetApiKeyVisible(false);
+        // Вкладка Telegram: контролы ← конфиг + подписка на живой статус бота.
+        LoadTelegramSettings();
+        // Вкладка «Хранилище»: подписи + ленивый аудит AppDataDir при первом открытии.
+        InitializeStorageTab();
 
         App.Current.Logger.Info($"SettingsWindow constructed (ApiKey present: {!string.IsNullOrEmpty(vm.ApiKey)}, devices: {vm.AudioDevices.Count})", "UI");
     }
@@ -630,6 +639,8 @@ public partial class SettingsWindow : Window
         // Рестарт захвата при смене Id делает AudioEngine.UpdateConfig (через ApplyLiveConfigChanges).
         _vm.Config.Audio.LoopbackDeviceId =
             SpeakerDeviceCombo.SelectedItem is BrainstormBuddy.Audio.AudioDeviceInfo spk ? spk.Id : string.Empty;
+        // Вкладка Telegram: контролы → конфиг (до Save/ApplyLiveConfigChanges ниже).
+        SaveTelegramSettings();
 
         // Стелс-alias: валидируем как имя файла (запрещённые символы, «.», зарезервир.)
         // ДО сохранения — битое имя уронило бы стартовый relaunch в молчаливый fallback.
@@ -639,6 +650,8 @@ public partial class SettingsWindow : Window
             return;
         }
         _vm.Config.Ui.StealthProcessName = stealthAlias; // нормализовано (trim, без «.exe»)
+
+        if (!SaveVoiceTabToConfig()) return;
 
         // Два отдельных контракта: запись файла и применение. У каждого — свой
         // текст в статус-строке: «не записано» ≠ «записано, но не применено».
@@ -805,6 +818,7 @@ public partial class SettingsWindow : Window
     {
         _rmsTimer.Stop();
         _mcpPendingTimer?.Stop();
+        DisposeRoutinesTab();
         StopMicTest();
         App.Current.Logger.Debug("SettingsWindow.OnClosed", "UI");
         base.OnClosed(e);
@@ -943,25 +957,18 @@ public partial class SettingsWindow : Window
 
         if (eng is "native" or "native3")
         {
-            bool wantV3 = eng == "native3";
-            bool haveV3 = wantV3 && App.Current.HasGigaamV3Model();
+            // GigaAM — только v3 (v2 удалён): статус = наличие файлов v3-модели.
+            // userDownloaded: модель лежит в %APPDATA%\models — её можно удалить кнопкой.
+            bool haveV3 = App.Current.HasGigaamV3Model();
             var gp = App.Current.GetGigaamModelPath();
-            bool have = wantV3 ? haveV3 : gp != null;
             var appDataModels = Path.Combine(App.Current.AppDataDir, "models");
-            bool userDownloaded = !wantV3 && gp != null && gp.StartsWith(appDataModels, StringComparison.OrdinalIgnoreCase);
-            if (wantV3)
-                GigaamModelStatus.Text = haveV3
-                    ? (string)FindResource("L_SetStt_GigaV3Found")
-                    : gp != null
-                        ? (string)FindResource("L_SetStt_GigaV3Missing")
-                        : (string)FindResource("L_SetStt_GigaNoneMissing");
-            else
-                GigaamModelStatus.Text = !have
-                    ? (string)FindResource("L_SetStt_GigaMissing")
-                    : (userDownloaded ? (string)FindResource("L_SetStt_GigaDownloaded") : (string)FindResource("L_SetStt_GigaBundled"));
-            GigaamModelStatus.Foreground = (System.Windows.Media.Brush)FindResource(have ? "SuccessBrush" : "WarnBrush");
-            // Кнопка скачивания — про v2-модель (для v3 прямого URL пока нет, показываем её только на ветке v2/пусто).
-            SttDownloadBtn.Visibility = !wantV3 && gp == null ? Visibility.Visible : Visibility.Collapsed;
+            bool userDownloaded = gp != null && gp.StartsWith(appDataModels, StringComparison.OrdinalIgnoreCase);
+            GigaamModelStatus.Text = haveV3
+                ? (string)FindResource("L_SetStt_GigaV3Found")
+                : (string)FindResource("L_SetStt_GigaMissing");
+            GigaamModelStatus.Foreground = (System.Windows.Media.Brush)FindResource(haveV3 ? "SuccessBrush" : "WarnBrush");
+            // Скачивание v3-модели по URL из конфига (Audio.SttModelUrl); без URL покажет ошибку.
+            SttDownloadBtn.Visibility = haveV3 ? Visibility.Collapsed : Visibility.Visible;
             GigaamDeleteBtn.Visibility = userDownloaded ? Visibility.Visible : Visibility.Collapsed;
         }
         else if (eng == "whisper")
@@ -977,22 +984,74 @@ public partial class SettingsWindow : Window
 
     // ===================== Подсветка раздела (по ссылке из плашки оверлея) =====================
     // Открывает нужную вкладку и мигает золотой рамкой вокруг ключевого контрола 3 раза.
+    // bb059: резолв любого deeplink'а — стабильный id ("ui.maxanswerchars"),
+    // legacy-ключ ("llm"/"voice"/"overlay") или имя контрола — через
+    // SettingsCatalog; вспышка рисуется вокруг КОНКРЕТНОГО контрола записи.
     public void HighlightSection(string? target)
     {
-        FrameworkElement? el = target switch
+        FrameworkElement? el = null;
+        var entry = SettingsCatalog.Resolve(target);
+        if (entry != null)
         {
-            "llm" => LlmProviderCombo,
-            "overlay" => OverlaySection,
-            _ => SttEngineCombo,
-        };
+            el = FindName(entry.ControlName) as FrameworkElement;
+            // "voice": у локального транспорта ws-поля нет — подсвечиваем
+            // ближайший видимый контрол (комбо транспорта).
+            if (el == null && entry.Id == "voice.baseurl" && IsVoiceLocalTransportSelected)
+                el = VoiceTransportCombo;
+        }
+        if (el == null)
+        {
+            // Совместимость для прямых вызовов старых ключей вне каталога.
+            el = target switch
+            {
+                "voice" => IsVoiceLocalTransportSelected ? VoiceTransportCombo : (FrameworkElement)VoiceBaseUrlBox,
+                "overlay" => OverlaySection,
+                _ => SttEngineCombo,
+            };
+        }
         if (el == null) return;
-        SelectTabContaining(el);
+        RevealSetting(el);
+    }
+
+    private void RevealSetting(FrameworkElement target)
+    {
+        SelectTabContaining(target);
+        // Раскрываем Expander'ы-предки: контент свёрнутого Expander'а есть в
+        // логическом, но не в визуальном дереве — BringIntoView/вспышка
+        // отработали бы по невидимому элементу.
+        for (DependencyObject? d = target;
+             d != null;
+             d = LogicalTreeHelper.GetParent(d) ?? VisualTreeHelper.GetParent(d))
+        {
+            if (d is Expander { IsExpanded: false } ex)
+                ex.IsExpanded = true;
+        }
         UpdateLayout();
         // дать вкладке раскрыться после смены, затем подсветить
         Dispatcher.BeginInvoke(new Action(() =>
         {
-            try { el.BringIntoView(); FlashElement(el); }
-            catch (Exception ex) { App.Current.Logger.Warn($"HighlightSection flash failed: {ex.Message}", "UI"); }
+            try
+            {
+                target.BringIntoView();
+                UpdateLayout();
+                // BringIntoView оставляет поле у края viewport и обрезает рамку.
+                // Как в навигации вкладок, задаём offset по геометрии контента.
+                for (DependencyObject? d = VisualTreeHelper.GetParent(target);
+                     d != null; d = VisualTreeHelper.GetParent(d))
+                {
+                    if (d is not ScrollViewer scroll || scroll.Content is not FrameworkElement content)
+                        continue;
+                    if (scroll.ScrollableHeight > 0)
+                    {
+                        var top = target.TranslatePoint(new System.Windows.Point(0, 0), content).Y;
+                        scroll.ScrollToVerticalOffset(Math.Max(0,
+                            top - Math.Max(12, (scroll.ViewportHeight - target.ActualHeight) / 2)));
+                        scroll.UpdateLayout();
+                    }
+                }
+                FlashElement(target);
+            }
+            catch (Exception ex) { App.Current.Logger.Warn($"Settings navigation failed: {ex.Message}", "UI"); }
         }), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
@@ -1092,17 +1151,17 @@ public partial class SettingsWindow : Window
     private void OnGigaamDeleteModel(object sender, RoutedEventArgs e)
     {
         var modelsDir = Path.Combine(App.Current.AppDataDir, "models");
-        var onnx = Path.Combine(modelsDir, "v2_ctc.onnx");
+        var onnx = Path.Combine(modelsDir, BrainstormBuddy.Stt.GigaamV3CtcDecoder.ModelFileName);
         if (!File.Exists(onnx)) { UpdateEnginePanels(); return; }
         if (AppMessageBox.Show(this, (string)FindResource("L_SetStt_GigaDeleteConfirm"),
                 (string)FindResource("L_SetStt_ModelDeleteTitle"), MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
         try
         {
             File.Delete(onnx);
-            var labels = Path.Combine(modelsDir, "labels.json");
-            if (File.Exists(labels)) File.Delete(labels);
+            var vocab = Path.Combine(modelsDir, BrainstormBuddy.Stt.GigaamV3CtcDecoder.VocabFileName);
+            if (File.Exists(vocab)) File.Delete(vocab);
             SttDownloadStatus.Text = (string)FindResource("L_SetStt_ModelDeleted");
-            App.Current.Logger.Info("GigaAM model deleted", "Ai");
+            App.Current.Logger.Info("GigaAM v3 model deleted", "Ai");
         }
         catch (Exception ex) { SttDownloadStatus.Text = string.Format((string)FindResource("L_SetStt_ModelBusyFmt"), ex.Message); }
         UpdateEnginePanels();
@@ -1633,7 +1692,8 @@ public partial class SettingsWindow : Window
         finally { SttSpeedTestBtn.IsEnabled = true; }
     }
 
-    // Скачать встроенную модель (GigaAM ONNX) в %APPDATA%\models. URL/токен — из конфига.
+    // Скачать встроенную модель (GigaAM v3 ONNX + BPE-vocab) в %APPDATA%\models.
+    // URL указывает на v3_e2e_ctc.int8.onnx; vocab тянется с тем же префиксом. URL/токен — из конфига.
     private async void OnSttDownloadModel(object sender, RoutedEventArgs e)
     {
         var cfg = App.Current.Config.Audio;
@@ -1649,10 +1709,10 @@ public partial class SettingsWindow : Window
         try
         {
             var modelsDir = Path.Combine(App.Current.AppDataDir, "models");
-            var modelDest = Path.Combine(modelsDir, "v2_ctc.onnx");
-            var labelsDest = Path.Combine(modelsDir, "labels.json");
+            var modelDest = Path.Combine(modelsDir, BrainstormBuddy.Stt.GigaamV3CtcDecoder.ModelFileName);
+            var vocabDest = Path.Combine(modelsDir, BrainstormBuddy.Stt.GigaamV3CtcDecoder.VocabFileName);
             int slash = cfg.SttModelUrl.LastIndexOf('/');
-            var labelsUrl = slash > 0 ? cfg.SttModelUrl.Substring(0, slash + 1) + "labels.json" : "";
+            var vocabUrl = slash > 0 ? cfg.SttModelUrl.Substring(0, slash + 1) + BrainstormBuddy.Stt.GigaamV3CtcDecoder.VocabFileName : "";
 
             var dl = new BrainstormBuddy.Stt.ModelDownloader();
             var progress = new Progress<double>(p =>
@@ -1661,8 +1721,8 @@ public partial class SettingsWindow : Window
                 else SttDownloadStatus.Text = (string)FindResource("L_Set_Downloading");
             });
 
-            if (!string.IsNullOrEmpty(labelsUrl))
-                await dl.DownloadAsync(labelsUrl, labelsDest, cfg.SttModelAuthHeader, cfg.SttModelAuthValue, 0, null, default);
+            if (!string.IsNullOrEmpty(vocabUrl))
+                await dl.DownloadAsync(vocabUrl, vocabDest, cfg.SttModelAuthHeader, cfg.SttModelAuthValue, 0, null, default);
             await dl.DownloadAsync(cfg.SttModelUrl, modelDest, cfg.SttModelAuthHeader, cfg.SttModelAuthValue,
                                    cfg.SttModelBytes, progress, default);
 
@@ -1885,7 +1945,7 @@ public partial class SettingsWindow : Window
         if (SettingsTabs.SelectedItem == HistoryTab) RefreshMeetingList();
         if (SettingsTabs.SelectedItem == MemoryTab) RefreshMemoryTab();
         if (SettingsTabs.SelectedItem == ScreenOcrTab) PopulateScreenOcrMonitors();
-
+        if (SettingsTabs.SelectedItem == RoutinesTab) EnsureRoutinesTabLoaded();
         // Программный Select() (автотесты, ссылки «перейти в раздел») меняет
         // контент, но не прокручивает сайдбар — пункт остаётся за пределами
         // видимости. BringIntoView на TabItem ненадёжен (событие гаснет до
@@ -1927,6 +1987,19 @@ public partial class SettingsWindow : Window
     }
 
 
+    /// <summary>Строка истории в настройках: обёртка над MeetingInfo — XAML
+    /// биндится к ListTitle/ListSubtitle, но показывать нужно title как в
+    /// MeetingHistoryWindow (DisplayTitle + MetaLine). Гидрация title идёт из
+    /// того же MeetingInfo (sidecar/backfill в MeetingTranscriptStore.LoadAll).</summary>
+    private sealed class MeetingHistoryRowVm
+    {
+        public MeetingHistoryRowVm(MeetingInfo info) => Info = info;
+        public MeetingInfo Info { get; }
+        public string ListTitle => Info.DisplayTitle;
+        public string ListSubtitle => Info.MetaLine;
+        public int AttachmentCount => Info.AttachmentCount;
+    }
+
     private void RefreshMeetingList()
     {
         try
@@ -1941,7 +2014,7 @@ public partial class SettingsWindow : Window
                         m.AttachmentCount = counts.TryGetValue(m.Id, out var c) ? c : 0;
             }
             catch { /* стор вложений мог не подняться — бейджи просто пустые */ }
-            MeetingHistoryList.ItemsSource = meetings;
+            MeetingHistoryList.ItemsSource = meetings.Select(m => new MeetingHistoryRowVm(m)).ToList();
 
             long total = 0;
             foreach (var m in meetings)
@@ -1973,7 +2046,7 @@ public partial class SettingsWindow : Window
     // «живую» встречу, если удалили её. Подтверждение — только при выборе > 1.
     private void OnDeleteSelectedMeeting(object sender, RoutedEventArgs e)
     {
-        var infos = MeetingHistoryList.SelectedItems.OfType<MeetingInfo>().ToList();
+        var infos = MeetingHistoryList.SelectedItems.OfType<MeetingHistoryRowVm>().Select(v => v.Info).ToList();
         if (infos.Count == 0) return;
         if (infos.Count > 1)
         {
@@ -2292,6 +2365,25 @@ public partial class SettingsWindow : Window
     {
         try { App.Current.OpenMemoryCenter(); }
         catch (Exception ex) { App.Current.Logger?.Error("OpenMemoryCenter failed", ex, "UI"); }
+    }
+
+    private void OnOpenImportWizard(object sender, RoutedEventArgs e)
+    {
+        App.Current.OpenImportWizard(this);
+        RefreshMemoryTab();
+    }
+
+    private void OnMcpServersChanged(object? sender, Core.Mcp.Catalog.McpServersChangedEventArgs e)
+    {
+        try
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _vm.RefreshMcpLists();
+                UpdateMcpTabState();
+            }));
+        }
+        catch { }
     }
 
     /// <summary>Минимальный ввод строки (как MemoryCenterWindow.PromptTextInput):

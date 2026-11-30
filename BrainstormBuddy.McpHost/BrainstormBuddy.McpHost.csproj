@@ -10,7 +10,7 @@
     <AssemblyName>BrainstormBuddy.McpHost</AssemblyName>
     <!-- Тихий stdio-сервер: единственный выход — протокол в stdout, логи в stderr. -->
     <InvariantGlobalization>true</InvariantGlobalization>
-    <Version>2.42.1</Version>
+    <Version>2.61.0</Version>
     <Description>Stdio MCP server bridging external MCP clients to BrainstormBuddy over the local named pipe.</Description>
   </PropertyGroup>
 

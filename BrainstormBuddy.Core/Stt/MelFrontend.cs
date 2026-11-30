@@ -5,22 +5,14 @@ namespace BrainstormBuddy.Stt;
 
 /// <summary>
 /// Лог-мел фронтенд, повторяющий torchaudio MelSpectrogram из GigaAM.
-/// Дефолт — параметры v2 (см. gigaam/preprocess.py и frontend_meta.json): sr=16000,
-/// n_fft=400, win=400, hop=160, n_mels=64, window=hann(periodic), power=2,
-/// center=True/reflect, mel_scale=htk, norm=None, затем ln(clamp(x, 1e-9, 1e9)).
-/// GigaAM v3 отличается: n_fft=win=320, center=false (без паддинга) — параметризовано
-/// через конструктор. Выход: [n_mels][frames]. Валидируется против ref_features.npy
-/// (см. tools/gigaam_export).
+/// GigaAM v3: n_fft=win=320, hop=160, n_mels=64, center=false (без паддинга),
+/// window=hann(periodic), power=2, mel_scale=htk, norm=None, затем ln(clamp(x,1e-9,1e9)).
+/// Параметры подаются через конструктор — v2-конфигурация (n_fft=win=400, center=true)
+/// удалена вместе с движком v2. Выход: [n_mels][frames].
 /// </summary>
 public sealed class MelFrontend
 {
     public const int SampleRate = 16000;
-    // Параметры GigaAM v2 (используются как дефолт конструктора и в тестах/валидаторах).
-    public const int NFft = 400;
-    public const int WinLength = 400;
-    public const int HopLength = 160;
-    public const int NMels = 64;
-
     private readonly int _nFft;
     private readonly int _winLength;
     private readonly int _hopLength;
@@ -34,10 +26,7 @@ public sealed class MelFrontend
     /// <summary>n_fft экземпляра — минимальная длина сигнала при center=false.</summary>
     public int Nfft => _nFft;
 
-    /// <summary>Фронтенд GigaAM v2: n_fft=win=400, hop=160, n_mels=64, center=true.</summary>
-    public MelFrontend() : this(NFft, WinLength, HopLength, NMels, center: true) { }
-
-    /// <summary>Параметризованный фронтенд (напр. v3: n_fft=320, win=320, hop=160, n_mels=64, center=false).</summary>
+    /// <summary>Фронтенд GigaAM v3: n_fft=320, win=320, hop=160, n_mels=64, center=false.</summary>
     public MelFrontend(int nFft, int winLength, int hopLength, int nMels, bool center)
     {
         _nFft = nFft;

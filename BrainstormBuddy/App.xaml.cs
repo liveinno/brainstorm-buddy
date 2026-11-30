@@ -17,6 +17,7 @@ using BrainstormBuddy.Core.Attachments;
 using BrainstormBuddy.Core.Backup;
 using BrainstormBuddy.Context;
 using BrainstormBuddy.Pdf;
+using BrainstormBuddy.Voice;
 
 using BrainstormBuddy.Memory;
 using BrainstormBuddy.Memory.Embeddings;
@@ -24,6 +25,8 @@ using BrainstormBuddy.Memory.Extraction;
 using BrainstormBuddy.Memory.Jobs;
 using BrainstormBuddy.Memory.Recall;
 using BrainstormBuddy.Memory.Storage;
+using BrainstormBuddy.Tools;
+using BrainstormBuddy.Tools.Host;
 using Application = System.Windows.Application;
 
 namespace BrainstormBuddy;
@@ -146,9 +149,6 @@ public partial class App : Application
     private long? _currentMemoryMeetingId;
     /// <summary>Id текущей memory-встречи (публично для MemoryWriter и окон); null — память выкл/не начата.</summary>
     public long? CurrentMeetingId => _currentMemoryMeetingId;
-    /// <summary>Уже писали JournalPath в текущую встречу (файл jsonl создаётся лениво в Append).</summary>
-    private bool _memoryJournalPathWritten;
-    /// <summary>Pre-call brief показываем один раз на встречу (при DefaultUse).</summary>
 
     // ===== MCP =====
     /// <summary>Входящий хост (named pipe); null — MCP выключен или старт упал.</summary>
@@ -180,9 +180,12 @@ public partial class App : Application
     /// <summary>Фасады, к которым уже подписан App (дедуп по ссылке).</summary>
     private readonly List<Core.Mcp.IMcpFacade> _mcpActivityFacades = new();
     private int _funnelPort;
+    /// <summary>Pre-call brief показываем один раз на встречу (при DefaultUse).</summary>
     private bool _preCallBriefShown;
     /// <summary>Открытое немодальное окно брифа: новая встреча закрывает старое.</summary>
     private PreCallBriefWindow? _preCallBrief;
+    // 2.58.0: переключение пространства, стартованное из брифа/чипа, — промпт ждёт его.
+    private Task? _pendingSpaceSwitch;
     /// <summary>MemoryReviewWindow уже на экране (одна копия, немодальное).</summary>
     private bool _reviewWindowOpen;
     /// <summary>Review показываем один раз на встречу (id последней показанной).</summary>
@@ -375,6 +378,11 @@ public partial class App : Application
             // доходит до журнала — заводим строки в app.log для диагностики §4/§14.
             AttachLog.Sink = line => Logger.Info(line, "Attach");
 
+            // Голосовой режим: пробник WebSocket-подключения для кнопки «Проверить»
+            // на вкладке настроек Voice (SettingsWindow.Voice).
+            SettingsWindow.VoiceWebSocketProbeHandler = Voice.Transport.VoiceWebSocketProber.ProbeAsync;
+            InitializeLocalVoiceSettings();
+
             // Наблюдаемость тихой смерти: до этого падения без managed-исключения
             // (native crash, kill, FailFast сторожа) не оставляли в логе НИЧЕГО —
             // сессия просто обрывалась без '=== exiting ==='. Хендлеры ставим сразу
@@ -447,8 +455,8 @@ public partial class App : Application
                 oaClient.Exchange += OnLlmExchange;
             Logger.Debug("OpenAiClient created", "Ai");
 
-            // Движок STT выбирается по конфигу: "native" (встроенный GigaAM ONNX) или
-            // "remote" (внешний сервер/Docker). При проблеме с native — откат на remote.
+            // Движок STT выбирается по конфигу: "native3" (встроенный GigaAM v3 ONNX),
+            // "whisper" или "remote" (внешний сервер/Docker). При проблеме — каскад фолбэков.
             SttEngine = CreateSttEngine();
             _sttEngineKey = ComputeSttEngineKey();
             Logger.Info($"STT engine: {SttEngine.Name}", "Ai");
@@ -524,7 +532,11 @@ public partial class App : Application
             // Дефолт чистой установки: OpenCode Go (AppConfig: BaseUrl opencode.ai/zen/go, ChatModel deepseek-v4.1-flash).
             Orchestrator = new AgentOrchestrator(Config.MultiAgent, Config.Api)
             {
-                Log = s => Logger.Info(s, "Agent")
+                Log = s => Logger.Info(s, "Agent"),
+                // Клауза голосового режима на промпт КАЖДОГО агента (multi-agent —
+                // тоже основная LLM): живое вычисление при каждом запросе, no-op
+                // при выключенной LLM/закрытой voice-сессии.
+                SystemPromptDecorator = ApplyVoiceSessionContextToPrompt
             };
             Logger.Info($"AgentOrchestrator initialized ({Config.MultiAgent.Scenarios.Count} scenarios, url={Config.Api.BaseUrl})", "Agent");
 
@@ -644,20 +656,8 @@ public partial class App : Application
                 // Встроенный поиск Buddy: поиск MemoryRecall/MeetingSearch идёт по
                 // closure — сервисы памяти поднимаются позже в OnStartup.
                 BuiltinTools = new Core.Mcp.Outgoing.BuiltinMemoryTools(
-                    searchMemory: (q, maxItems, budget, ct) =>
-                    {
-                        var recall = MemoryRecall;
-                        return recall == null
-                            ? Task.FromResult(new List<MemoryRecallHit>())
-                            : recall.RecallAsync(new MemoryRecallQuery(
-                                q,
-                                Scope: Config.Memory.ActiveProjectId.HasValue ? MemoryScopeType.Project : null,
-                                ScopeId: Config.Memory.ActiveProjectId,
-                                MeetingId: _currentMemoryMeetingId,
-                                MaxItems: maxItems,
-                                MaxTokens: budget,
-                                ExplicitSearch: true), ct);
-                    },
+                    searchMemory: (q, maxItems, budget, scope, person, ct) =>
+                        RecallMemoryForChatAsync(q, maxItems, budget, scope, person, ct),
                     searchMeetings: (q, options, ct) =>
                     {
                         var search = MeetingSearch;
@@ -680,12 +680,25 @@ public partial class App : Application
                     memoryEnabled: () => Config.Memory.Enabled &&
                         MemoryRecall != null && MemoryStore != null,
                     meetingsEnabled: () => Config.Memory.MeetingSearchEnabled &&
-                        MeetingSearch != null);
+                        MeetingSearch != null,
+                    getMaxSearchCalls: () => Config.Mcp.ChatMaxSteps);
+                // BB-079: единый каталог/policy/dispatcher инструментов — один на процесс,
+                // раньше Voice и Main LLM, чтобы оба видели один и тот же экземпляр.
+                EnsureBuddyToolInfra();
+
                 // Чатовый оркестратор исходящих инструментов: живёт только когда
                 // ApiClient умеет tools (OpenAiClient : IMcpToolLlm). Делит
                 // McpClientManager с остальным кодом (единый кеш соединений).
                 if (ApiClient is Core.Mcp.Outgoing.IMcpToolLlm toolLlm)
                 {
+                    // BB-079: транспорт чата — каталог-адаптер поверх BuiltinTools;
+                    // тот же маршрут (gate→dispatcher), что у Voice.
+                    Core.Mcp.Outgoing.IMcpToolTransport chatTransport =
+                        _toolCatalog != null && _toolDispatcher != null
+                            ? new BrainstormBuddy.Tools.Impl.BuiltinCatalogTools(
+                                _toolCatalog, _toolDispatcher,
+                                () => BuiltinToolsAvailable, BuiltinTools)
+                            : (Core.Mcp.Outgoing.IMcpToolTransport)BuiltinTools!;
                     McpChat = new Core.Mcp.Outgoing.McpChatOrchestrator(
                         // Выключенный общий MCP-тумблер убирает внешние серверы,
                         // но встроенный поиск Buddy остаётся доступен.
@@ -693,10 +706,11 @@ public partial class App : Application
                                                  : Array.Empty<McpOutgoingServer>(),
                         toolLlm,
                         journal: mcpOutgoingJournal,
-                        clients: McpOutgoing, transport: BuiltinTools, logger: Logger)
+                        clients: McpOutgoing, transport: chatTransport, logger: Logger)
                     {
                         IsLlmPausedFunc = () => IsLlmPaused || Config.Ui.LlmDisabled,
-                        IsMcpDisabledFunc = () => !Config.Mcp.Enabled && !BuiltinToolsAvailable,
+                        IsMcpDisabledFunc = () => !Config.Mcp.Enabled && !BuiltinToolsAvailable
+                            && _toolCatalog == null,
                         BuiltinToolsEnabled = () => BuiltinToolsAvailable,
                         BuiltinExtraBudgetTokens = () => MemoryBudgets.Plan(
                             Config.Memory, Config.Api.ChatModel, Config.Api.BaseUrl,
@@ -704,7 +718,13 @@ public partial class App : Application
                         ContextWindowFunc = () => ContextBudgetResolver.InputBudget(
                             Config.Api.ChatModel, Config.Api.BaseUrl),
                         ApprovalFunc = ConfirmMcpToolCallAsync,
-                        Progress = OnMcpToolProgress,
+                        // BB-079: единый gate — актор MainLlm, карточка в оверлее.
+                        // GateContextFunc также стартует research-job'ы (CreateJobRunner).
+                        GateContextFunc = () => _toolCatalog == null ? null
+                            : BuildBuddyGateContext(
+                                new BuddyToolOrigin(BuddyToolActor.MainLlm),
+                                BuddyToolScope.Full),
+                        PolicyProvider = _toolCatalog == null ? null : _toolPolicyProvider,
                     };
                 }
                 if (McpHost != null)
@@ -744,6 +764,7 @@ public partial class App : Application
                     _settingsWindow.Closed += (s, e2) =>
                     {
                         Logger.Debug("SettingsWindow closed", "UI");
+                        SettingsWindow.VoiceLocalTtsProgressSink = null;
                         _settingsWindow = null;
                     };
                     Logger.Debug("SettingsWindow prewarmed (hidden)", "UI");
@@ -773,6 +794,9 @@ public partial class App : Application
 
             _watchdog = new UiWatchdog(Dispatcher, Logger, AppDataDir);
             _watchdog.Start();
+            // Telegram-бот: автозапуск на старте (Enabled && AutoStart). Проверки
+            // конфига и сетевой цикл — внутри сервиса, старт здесь не блокирует.
+            StartOrReloadTelegramBot(respectAutoStart: true);
         }
         catch (Exception ex)
         {
@@ -1026,6 +1050,9 @@ public partial class App : Application
         {
             _overlay = new OverlayWindow();
             _overlay.Initialize(Config.Ui, WindowHelper.ApplyClickThrough, WindowHelper.ApplyExcludeFromCapture);
+            // 2.58.0: клик по чипу «План встречи» открывает компактный редактор
+            // повестки текущей встречи (сохранение в SQLite + обновление чипа).
+            _overlay.MeetingAgendaEditRequested += OnMeetingAgendaEditRequested;
             // Караоке-оверлей (телесуфлёр): создаётся вместе с главным оверлеем.
             // Click-through/стелс окно разруливает само по своему конфигу.
             _karaoke = new KaraokeWindow();
@@ -1040,6 +1067,8 @@ public partial class App : Application
             _overlay.RefreshMicMuteButton();
             _overlay.RefreshLlmPauseButton();
             _overlay.RefreshLlmOffButton();
+            // BB-083: чип пространства, меню «Треды», цель треда — подписка на события оверлея.
+            WireOverlaySpaces(_overlay);
             _overlay.RefreshSpeakerMuteButton();
             // Отложенное уведомление о состоянии STT-движка (модель не скачана / GPU нет / откат)
             if (_pendingSttNotice is { } notice)
@@ -1082,11 +1111,12 @@ public partial class App : Application
                 var tt = HotkeyManager.Register(Config.Hotkeys.ShowTrayIcon, "showtray");
                 var am = HotkeyManager.Register(Config.Hotkeys.AskMemory, "askmemory");
                 var mt = HotkeyManager.Register(Config.Hotkeys.MemoryToggle, "memtoggle");
+                var v = HotkeyManager.Register(Config.Hotkeys.ToggleVoiceWindow, "voice");
 
-                Logger.Info($"Hotkeys: toggle={t}, opacity={o}, settings={s}, logs={l}, pause={p}, llmpause={y}, screenshot={c}, karaoke={k}, screenocr={x}, ocrnow={n}, showtray={tt}, askmemory={am}, memtoggle={mt}", "UI");
+                Logger.Info($"Hotkeys: toggle={t}, opacity={o}, settings={s}, logs={l}, pause={p}, llmpause={y}, screenshot={c}, karaoke={k}, screenocr={x}, ocrnow={n}, showtray={tt}, askmemory={am}, memtoggle={mt}, voice={v}", "UI");
                 if (HotkeyManager.Ids.Count > 0)
                     Logger.Info("HotkeyMap: " + string.Join(' ', HotkeyManager.Ids.OrderBy(kv => kv.Value).Select(kv => $"{kv.Key}={kv.Value}")), "UI");
-                if (!(t && o && s && l && p && y && c && k && x && n && tt && am && mt))
+                if (!(t && o && s && l && p && y && c && k && x && n && tt && am && mt && v))
                     Notifier.ShowWarning(TT("L_Toast_Hotkeys_Title", "Горячие клавиши"),
                         TT("L_Toast_Hotkeys_Body", "Не удалось зарегистрировать некоторые горячие клавиши. Возможно, они заняты."));
 
@@ -1591,13 +1621,22 @@ public partial class App : Application
     /// <param name="isScreen">true → экранный промпт-оверрайд и OCR-UI статусы.</param>
     /// <param name="isManual">true → пузырь получает кнопку «Повторить» после Failed/Cancelled.</param>
     /// <param name="fromRetry">true → звучим из OnRetry (логировать для трассировки).</param>
-    private async Task RunManualAskAsync(QaPair pair, string label, bool isScreen,
+    /// <param name="syncToMainChat">false → внешний канал (Telegram): движок и
+    /// контекст те же, но записи в оверлей/караоке/журнал/историю пропускаются —
+    /// чат не расшаривается. UI-маркировка ответа тоже пропускается.</param>
+    /// <param name="externalCt">токен внешнего канала (отмена бота/запроса Telegram);
+    /// линкуется с токеном заявки оверлея.</param>
+    private async Task<(string? Answer, string? Error)> RunManualAskAsync(QaPair pair, string label, bool isScreen,
         bool isManual = true, bool fromRetry = false,
-        string? messageId = null, IReadOnlyList<ChatImageTileVm>? imageTiles = null)
+        string? messageId = null, IReadOnlyList<ChatImageTileVm>? imageTiles = null,
+        // BB-079: делегированный Voice-вызов несёт Origin=Delegation и
+        // пересечённый scope — tool-loop гейтится как дочерний вызов.
+        BuddyToolContext? gateContext = null,
+        bool syncToMainChat = true, CancellationToken externalCt = default)
     {
         var req = _overlay?.BeginRequest(pair, isManual);
         var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
-            CancellationToken.None, req?.Cts.Token ?? CancellationToken.None);
+            externalCt, req?.Cts.Token ?? CancellationToken.None);
         var ct = linkedCts.Token;
         try
         {
@@ -1608,7 +1647,9 @@ public partial class App : Application
             // map-reduce может жечь токены минутами — «новый чат» за это время
             // не должен утащить spend в свою встречу).
             var meetingKey = MeetingSpendKey;
-            var stream = Config.Advanced.StreamLlmAnswers;
+            // Без синхронизации стримить не во что: караоке-линия и дельта-продвижение
+            // пузыря — UI-эффекты главного чата, несинхронный ask оставляет тихими.
+            var stream = syncToMainChat && Config.Advanced.StreamLlmAnswers;
             var gotDelta = false;
             var streamId = stream ? (_karaoke?.BeginStreamLine("answer") ?? 0) : 0;
             var basePrompt = isScreen
@@ -1633,6 +1674,7 @@ public partial class App : Application
             sysPrompt = ApplyContextToPrompt(sysPrompt, plan?.SummaryBlock,
                 ctx?.State.EarlyContextDropped ?? false,
                 isManual ? AskPurpose.ManualChat : AskPurpose.BackgroundSpeech);
+            sysPrompt = ApplyVoiceSessionContextToPrompt(sysPrompt);
             // Пузырь-индикатор контекста (спека §UI): «Контекст: ≈N» или «Обновляю…».
             var ctxState = ctx?.State;
             _overlay?.SetContextInfo(ctxState?.SummaryInFlight == true
@@ -1656,7 +1698,8 @@ public partial class App : Application
 
             var mcpAnswer = (immediateAttachmentAnswer == null && isManual && !isScreen)
                 ? await TryMcpChatAnswerAsync(label, sysPrompt, plan?.Tail, attachments, ct, images: imgs,
-                    requestId: req != null ? "req-" + req.RequestId : null, bubble: pair)
+                    requestId: req != null ? "req-" + req.RequestId : null, bubble: pair,
+                    gateContext: gateContext)
                 : null;
             AskResult result;
             if (immediateAttachmentAnswer != null)
@@ -1665,30 +1708,7 @@ public partial class App : Application
             }
             else if (mcpAnswer != null)
             {
-                Logger.Info($"MCP tool answer: stop={mcpAnswer.StopReason} " +
-                    $"tools={mcpAnswer.ToolCalls.Count} sources={mcpAnswer.Sources.Count} " +
-                    $"requestId={mcpAnswer.RequestId}",
-                    "Answer");
-                var mcpText = mcpAnswer.Text;
-                if (!string.IsNullOrWhiteSpace(mcpText) && mcpAnswer.Sources.Count > 0)
-                    mcpText += "\n\n🔧 " + string.Join(", ", mcpAnswer.Sources);
-                // Встроенный поиск: источники фактов/встреч под ответом — по чему
-                // именно модель нашла данные (снимок из этого ответа, не общий
-                // изменяемый список — одновременные вопросы не смешиваются).
-                var builtinCites = mcpAnswer.Citations;
-                if (!string.IsNullOrWhiteSpace(mcpText) && builtinCites is { Count: > 0 })
-                    mcpText += "\n\n📚 " + string.Join(" · ",
-                        builtinCites.Distinct(StringComparer.Ordinal));
-                result = new AskResult(mcpText, mcpAnswer.PromptTokens,
-                    mcpAnswer.CompletionTokens, mcpAnswer.PromptTokens + mcpAnswer.CompletionTokens)
-                {
-                    Canceled = mcpAnswer.StopReason == Core.Mcp.Outgoing.McpLoopStopReason.Cancelled,
-                    Error = mcpAnswer.Error != null
-                        ? $"{mcpAnswer.Error.Code}: {mcpAnswer.Error.Message}" : null,
-                    // Оценочные токены (usage не прислали) — честно помечаем,
-                    // чтобы счётчик не выдавал оценку за точный расход.
-                    UsageReported = !mcpAnswer.Estimated
-                };
+                result = ConvertMcpAnswerToAskResult(mcpAnswer);
             }
             else
             {
@@ -1729,37 +1749,45 @@ public partial class App : Application
                 await Dispatcher.InvokeAsync(() =>
                 {
                     pair.PastMeetingHits = meetingHits; // §7: ссылки-источники под ответом
-                    _overlay?.MarkAnswered(pair, answer, DateTime.Now, sw.Elapsed.TotalMilliseconds);
-                    RefreshOverlayStatus();
-                    if (!gotDelta) _karaoke?.PushLine("answer", answer);
+                    if (syncToMainChat)
+                    {
+                        _overlay?.MarkAnswered(pair, answer, DateTime.Now, sw.Elapsed.TotalMilliseconds);
+                        RefreshOverlayStatus();
+                        if (!gotDelta) _karaoke?.PushLine("answer", answer);
+                    }
                 });
-                AppendJournalWithMemory("answer", answer);
-                // Журнал user-реплики: mid+imgs идут ТОЛЬКО при ответе — прерванная
-                // отправка не оставляет сирот (восстановление черновика по
-                // FindLastUnansweredImageIds).
-                if (!fromRetry && (messageId != null || imgRefs?.Count > 0))
-                    AppendJournalWithMemory("user", label, messageId: messageId, imgs: imgRefs);
-                lock (_historyLock)
+                if (syncToMainChat)
                 {
-                    _conversationHistory.Add(imgRefs?.Count > 0
-                        ? ChatMessage.UserWithImages(label, imgRefs)
-                        : ChatMessage.User(label));
-                    _conversationHistory.Add(ChatMessage.Assistant(answer));
-                    TrimHistory(_conversationHistory, Config.Advanced.HistorySize);
+                    AppendJournalWithMemory("answer", answer, source: "main");
+                    // Журнал user-реплики: mid+imgs идут ТОЛЬКО при ответе — прерванная
+                    // отправка не оставляет сирот (восстановление черновика по
+                    // FindLastUnansweredImageIds).
+                    if (!fromRetry && (messageId != null || imgRefs?.Count > 0))
+                        AppendJournalWithMemory("user", label, messageId: messageId, imgs: imgRefs);
+                    lock (_historyLock)
+                    {
+                        _conversationHistory.Add(imgRefs?.Count > 0
+                            ? ChatMessage.UserWithImages(label, imgRefs)
+                            : ChatMessage.User(label));
+                        _conversationHistory.Add(ChatMessage.Assistant(answer));
+                        TrimHistory(_conversationHistory, Config.Advanced.HistorySize);
+                    }
+                    // Контекст встречи параллельно легаси-истории (обрезка по токенам, не по счёту).
+                    if (imgRefs?.Count > 0)
+                        ctx?.AddPair(ChatMessage.UserWithImages(label, imgRefs), answer);
+                    else
+                        ctx?.AddPair(label, answer);
+                    SaveMeetingContextState();
+                    if (plan?.ScheduleSummary == true) RunContextSummaryAsync();
                 }
-                // Контекст встречи параллельно легаси-истории (обрезка по токенам, не по счёту).
-                if (imgRefs?.Count > 0)
-                    ctx?.AddPair(ChatMessage.UserWithImages(label, imgRefs), answer);
-                else
-                    ctx?.AddPair(label, answer);
-                SaveMeetingContextState();
-                if (plan?.ScheduleSummary == true) RunContextSummaryAsync();
+                return (answer, null);
             }
             else if (result.Canceled || (req != null && req.Cts.IsCancellationRequested))
             {
                 // Отмена по кнопке/токену — НЕ ошибка: нейтральная метка пузыря.
                 Logger.Info($"Manual ask cancelled in {sw.ElapsedMilliseconds}ms", "Answer");
                 _overlay?.MarkCancelled(pair);
+                return (null, null);
             }
             else
             {
@@ -1769,17 +1797,21 @@ public partial class App : Application
                     _overlay?.MarkFailed(pair, why, DateTime.Now, sw.Elapsed.TotalMilliseconds);
                     RefreshOverlayStatus();
                 });
+                return (null, why);
             }
         }
-        catch (OperationCanceledException) when (req?.Cts.IsCancellationRequested == true)
+        catch (OperationCanceledException) when (externalCt.IsCancellationRequested
+            || req?.Cts.IsCancellationRequested == true)
         {
             Logger.Info("Manual ask cancelled (request token)", "Answer");
             _overlay?.MarkCancelled(pair);
+            return (null, null);
         }
         catch (Exception ex)
         {
             Logger.Error("RunManualAskAsync failed", ex, "UI");
             await Dispatcher.InvokeAsync(() => _overlay?.MarkFailed(pair, ex.Message, DateTime.Now, 0));
+            return (null, ex.Message);
         }
         finally
         {
@@ -1788,44 +1820,157 @@ public partial class App : Application
         }
     }
 
+    /// <summary>Единая конвертация исхода MCP/Buddy tool-loop в AskResult для ручного чата и mic-воркера.</summary>
+    private AskResult ConvertMcpAnswerToAskResult(Core.Mcp.Outgoing.McpChatAnswer mcpAnswer)
+    {
+        Logger.Info($"MCP tool answer: stop={mcpAnswer.StopReason} " +
+            $"tools={mcpAnswer.ToolCalls.Count} sources={mcpAnswer.Sources.Count} " +
+            $"requestId={mcpAnswer.RequestId}",
+            "Answer");
+        var mcpText = mcpAnswer.Text;
+        var denied = mcpAnswer.ToolCalls
+            .Where(c => c.Denied)
+            .Select(c => c.ToolName)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        var deniedNote = denied.Count > 0
+            ? "⛔ " + string.Format(TT("L_McpDeniedFmt", "Отклонено: {0}"),
+                string.Join(", ", denied))
+            : null;
+        if (deniedNote != null && !string.IsNullOrWhiteSpace(mcpText))
+            mcpText += "\n\n" + deniedNote;
+        var builtinCites = mcpAnswer.Citations;
+        if (!string.IsNullOrWhiteSpace(mcpText) && builtinCites is { Count: > 0 })
+            mcpText += "\n\n📚 " + string.Join(" · ",
+                builtinCites.Distinct(StringComparer.Ordinal));
+        var mcpError = mcpAnswer.Error != null
+            ? $"{mcpAnswer.Error.Code}: {mcpAnswer.Error.Message}"
+            : McpStopReasonText(mcpAnswer);
+        if (deniedNote != null && string.IsNullOrWhiteSpace(mcpText))
+            mcpError = mcpError == null ? deniedNote : mcpError + " · " + deniedNote;
+        var limitSetting = mcpAnswer.StopReason switch
+        {
+            Core.Mcp.Outgoing.McpLoopStopReason.BudgetExhausted => "mcp.chatmaxtokens",
+            Core.Mcp.Outgoing.McpLoopStopReason.TimeExhausted => "mcp.chatmaxactiveseconds",
+            Core.Mcp.Outgoing.McpLoopStopReason.MaxSteps => "mcp.chatmaxsteps",
+            _ => null
+        };
+        if (limitSetting != null && mcpAnswer.Error == null)
+        {
+            var limitNote = McpStopReasonText(mcpAnswer) + ". [" +
+                UiText.Tr("Изменить лимит", "Change limit") +
+                "](buddy://settings/" + limitSetting + ")";
+            mcpText = string.IsNullOrWhiteSpace(mcpText) ? limitNote : mcpText + "\n\n" + limitNote;
+            mcpError = null;
+        }
+        return new AskResult(mcpText, mcpAnswer.PromptTokens,
+            mcpAnswer.CompletionTokens, mcpAnswer.PromptTokens + mcpAnswer.CompletionTokens)
+        {
+            Canceled = mcpAnswer.StopReason == Core.Mcp.Outgoing.McpLoopStopReason.Cancelled,
+            Error = mcpError,
+            UsageReported = !mcpAnswer.Estimated
+        };
+    }
+
     /// <summary>
-    /// Исходящий MCP tool-loop для ручного вопроса. Возвращает null, если MCP
-    /// выключен, оркестратор недоступен или ни один включённый сервер не отдал
-    /// инструментов — caller тогда идёт обычным AskAsync.
+    /// Исходящий MCP tool-loop для ручного вопроса. null — только когда
+    /// инструментальный путь вообще не применим (оркестратор не создан, выключен
+    /// AskAsync (<see cref="Core.Mcp.Outgoing.McpChatAnswer.RequiresFallback"/>:
+    /// нет включённых серверов / серверы без инструментов). Включённый, но
+    /// сломанный путь (SERVERS_UNREACHABLE, сбои вызовов, отказы) остаётся
+    /// явным типизированным исходом — silent-null отсутствует.
     /// </summary>
     private async Task<Core.Mcp.Outgoing.McpChatAnswer?> TryMcpChatAnswerAsync(
         string label, string sysPrompt, IReadOnlyList<ChatMessage>? tail,
         string? attachmentsContext, CancellationToken ct,
         IReadOnlyList<Core.Images.ChatImagePayload>? images = null, string? requestId = null,
-        QaPair? bubble = null)
+        QaPair? bubble = null,
+        /// <summary>BB-079: для делегированных Voice-вызовов — Origin с
+        /// ParentActor=Voice и пересечённый scope. null → строится свой.</summary>
+        BuddyToolContext? gateContext = null)
     {
         var mcp = McpChat;
         if (mcp == null) return null;
         // Встроенные инструменты памяти доступны и без внешних MCP-серверов;
         // внешние — только при включённом общем тумблере.
         var external = Config.Mcp.Enabled && Config.Mcp.OutgoingServers.Any(s => s.Enabled);
-        if (!external && !BuiltinToolsAvailable) return null;
+        if (!external && !BuiltinToolsAvailable && _toolCatalog == null) return null;
         // Пауза/выключенный LLM: один ручной шаг обслуживается обычным путём
         // (ниже AskAsync), без tool-loop — иначе пауза убивала бы ответ целиком.
         if (IsLlmPaused || Config.Ui.LlmDisabled) return null;
         var prompt = sysPrompt;
         if (!string.IsNullOrWhiteSpace(attachmentsContext))
             prompt += "\n\n" + attachmentsContext;
+        if (_toolCatalog != null && _toolPolicyProvider != null)
+        {
+            var capActor = gateContext?.Origin.Actor ?? BuddyToolActor.MainLlm;
+            var capScope = gateContext?.Scope ?? BuddyToolScope.Full;
+            var capBlock = BuddyCapabilityPromptBuilder.Build(
+                _toolCatalog, _toolPolicyProvider, capActor, capScope,
+                UiText.Tr("Доступные инструменты Buddy (в tool-вызовах с префиксом buddy_):",
+                    "Available Buddy tools (prefixed with buddy_ in tool calls):"),
+                runtimeHint: (_browserClient as IBrowserRelayDiagnostics)?.ExtensionHint);
+            if (!string.IsNullOrWhiteSpace(capBlock))
+                prompt += "\n\n" + capBlock;
+        }
         try
         {
+            // BB-090: tool-loop при сборке messages выкидывает ChatMessage.Images
+            // из истории (у оркестратора нет резолвера — в отличие от
+            // AskCoreAsync с imageResolver). Отдаём картинки последнего
+            // image-bearing user-хода хвоста как payloads текущего запроса:
+            // контекст скриншота/вставки доезжает на follow-up и ретрае,
+            // дальше одного хода истории base64 не шлём; дедуп по ImageId.
+            var effectiveImages = await MergeLastHistoryImagesAsync(
+                tail, images, ct).ConfigureAwait(false);
+
+            // BB-079: gateContext и policyProvider идут парой — McpToolLoop требует
+            // оба, иначе ArgumentException. Null-контекст → orchestrator строит свой.
+            // BB-081: статус берём из типизированных событий — «Ищу…» появляется
+            // только при реальном ToolInvokeBegin, Terminal его снимает.
             var answer = await mcp.AskWithToolsAsync(label, tail, prompt,
-                maxTokens: Config.Advanced.MaxResponseTokens, images: images,
+                maxTokens: Config.Advanced.MaxResponseTokens, images: effectiveImages,
+                baseBudget: new Core.Mcp.Outgoing.McpTaskBudget(
+                    Config.Mcp.ChatMaxTokens > 0 ? Config.Mcp.ChatMaxTokens : null,
+                    Config.Mcp.ChatMaxActiveSeconds > 0 ? Config.Mcp.ChatMaxActiveSeconds : null,
+                    Config.Mcp.ChatMaxSteps > 0 ? Config.Mcp.ChatMaxSteps : null),
                 requestId: requestId, ct: ct,
-                progress: (stage, done, total) => OnMcpToolProgress(bubble, stage, done, total));
-            if (answer != null && answer.StopReason != Core.Mcp.Outgoing.McpLoopStopReason.Cancelled)
-                _overlay?.SetContextInfo(null, false);
+                progressEvents: ev => OnMcpToolProgressEvent(bubble, ev),
+                gateContext: gateContext,
+                policyProvider: gateContext != null || _toolCatalog != null ? _toolPolicyProvider : null);
+            if (answer == null)
+                return null;
+            if (answer.RequiresFallback)
+            {
+                // Путь неприменим (нет серверов/инструментов) — не ошибка:
+                // обычный AskAsync, как раньше. Исход логируем для диагностики.
+                Logger.Info($"MCP tool path skipped: {answer.StopReason} " +
+                    $"err={answer.Error?.Code ?? "-"} " +
+                    $"failed=[{string.Join(",", answer.FailedServers)}]", "Mcp");
+                // Terminal уже показал причину («Нет серверов…») — перед обычным
+                // ask'ом возвращаем нейтральное ожидание, чтобы пузырь не висел
+                // с устаревшей «ошибкой», пока идёт реальный запрос к модели.
+                if (bubble != null)
+                    _overlay?.SetWaitingText(bubble, TT("L_Answer_Waiting", "Отправляю вопрос…"));
+                return null;
+            }
             return answer;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            Logger.Warn($"MCP chat path failed, falling back to plain ask: {ex.Message}", "Mcp");
-            return null; // ошибка MCP не блокирует обычный чат (спека §439)
+            // Сбой самой оркестрации (не цикла) → типизированная ошибка для
+            // карточки, а не тихий провал в обычный чат (BB-081).
+            Logger.Warn($"MCP chat path failed: {ex.Message}", "Mcp");
+            // Та же классификация, что в оркестраторе: типизированный вид и
+            // текст без секретов/переносов (raw ex.Message на карточку нельзя).
+            var info = Core.Mcp.Outgoing.McpOutgoingError.Classify(ex);
+            return new Core.Mcp.Outgoing.McpChatAnswer(null,
+                Array.Empty<Core.Mcp.Outgoing.McpToolCallSummary>(),
+                Array.Empty<string>(), 0, Core.Mcp.Outgoing.McpLoopStopReason.Error,
+                new McpError(info.Kind.ToString(),
+                    string.IsNullOrEmpty(info.Detail) ? info.Title : info.Detail))
+            { RequestId = requestId };
         }
     }
 
@@ -1845,30 +1990,87 @@ public partial class App : Application
         var summary = string.Format(
             TT("L_McpApproveFmt", "Сервер «{0}» просит выполнить «{1}» ({2})"),
             server.Name, tool.OriginalName, riskText);
+        // BB-079 meta-строка: актор/инструмент/группа/риск — та же карточка,
+        // что и у BuddyToolDispatcher (секретов в args нет — они не передаются).
+        var meta = $"MainLlm · mcp:{server.Name}/{tool.OriginalName} · Mcp · {riskText}";
 
         // Спека §491: подтверждение — карточка ВНУТРИ оверлея (не модалка,
         // не видна на захвате экрана). Overlay вызывается с фонового потока
         // tool-loop → сам маршаллит через Dispatcher.
         if (_overlay == null || !Dispatcher.CheckAccess() && _overlay.Dispatcher.HasShutdownStarted)
             return Task.FromResult(false);
-        return _overlay.RequestMcpApproval(summary, args);
+        return _overlay.RequestToolApproval(summary, args, meta);
     }
 
-    /// <summary>Прогресс tool-loop → строка статуса пузыря (reuse канала «Контекст: ≈N»).</summary>
-    private void OnMcpToolProgress(string? stage, int? done, int? total)
-        => OnMcpToolProgress(null, stage, done, total);
-
-    /// <summary>Этап реального поиска показывается и в самой карточке вместо
-    /// «(ожидание ответа LLM…)» — только когда инструмент действительно вызван.</summary>
+    /// <summary>Прогресс инструментов показываем только внутри карточки ответа.</summary>
     private void OnMcpToolProgress(QaPair? bubble, string? stage, int? done, int? total)
     {
-        var text = done != null && total != null
-            ? $"{stage} {done}/{total}"
-            : stage;
-        if (string.IsNullOrWhiteSpace(text)) return;
-        if (bubble != null) _overlay?.SetWaitingText(bubble, text + "…");
-        _overlay?.SetContextInfo(text, true, showProvidedText: true);
+        if (bubble == null || string.IsNullOrWhiteSpace(stage)) return;
+        if (done != null && total != null)
+            _overlay?.SetStageProgress(bubble, stage, done.Value, total.Value);
+        else
+            _overlay?.SetWaitingText(bubble, stage + "…");
     }
+
+    /// <summary>Terminal заменяет ожидание итогом; ToolInvokeEnd сохраняет
+    /// последний этап до следующего события. Статусы аудио и контекста не меняются.</summary>
+    private void OnMcpToolProgressEvent(QaPair? bubble,
+        Core.Mcp.Outgoing.McpToolProgressEvent ev)
+    {
+        try
+        {
+            switch (ev.Kind)
+            {
+                case Core.Mcp.Outgoing.McpProgressKind.Terminal:
+                    // Итог остаётся в карточке до публикации ответа.
+                    if (bubble != null && !string.IsNullOrWhiteSpace(ev.Stage))
+                        _overlay?.SetWaitingText(bubble, ev.Stage + "…");
+                    break;
+                case Core.Mcp.Outgoing.McpProgressKind.ToolInvokeBegin:
+                case Core.Mcp.Outgoing.McpProgressKind.ToolProgress:
+                    OnMcpToolProgress(bubble, ev.Stage, ev.Done, ev.Total);
+                    break;
+                case Core.Mcp.Outgoing.McpProgressKind.ToolInvokeEnd:
+                    break;
+                default:
+                    OnMcpToolProgress(bubble, ev.Stage, ev.Done, ev.Total);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Debug($"MCP progress callback: {ex.Message}", "Mcp");
+        }
+    }
+
+
+    /// <summary>Причина останова tool-loop без McpError (пауза, бюджет, время,
+    /// лимит шагов, нет прогресса) — показываем её, а не «пустой ответ от LLM».
+    /// Текст зеркалит McpToolLoop.TerminalStage (Core-internal, отсюда недоступен).
+    /// FinalText/Cancelled → null: первый — успех, второй обрабатывается отдельно.</summary>
+    private static string? McpStopReasonText(Core.Mcp.Outgoing.McpChatAnswer a) =>
+        a.StopReason switch
+        {
+            Core.Mcp.Outgoing.McpLoopStopReason.FinalText or
+            Core.Mcp.Outgoing.McpLoopStopReason.Cancelled => null,
+            Core.Mcp.Outgoing.McpLoopStopReason.Paused or
+            Core.Mcp.Outgoing.McpLoopStopReason.LlmPaused =>
+                UiText.Tr("Ответ приостановлен (пауза LLM)", "Answer paused (LLM paused)"),
+            Core.Mcp.Outgoing.McpLoopStopReason.LlmMcpDisabled =>
+                UiText.Tr("Исходящий MCP выключен", "Outgoing MCP is disabled"),
+            Core.Mcp.Outgoing.McpLoopStopReason.BudgetExceeded or
+            Core.Mcp.Outgoing.McpLoopStopReason.BudgetExhausted =>
+                UiText.Tr("Бюджет поиска исчерпан", "Search budget exhausted") +
+                    (string.IsNullOrEmpty(a.BudgetReason) ? "" : $" ({a.BudgetReason})"),
+            Core.Mcp.Outgoing.McpLoopStopReason.TimeExhausted =>
+                UiText.Tr("Время поиска исчерпано", "Search time exhausted") +
+                    (string.IsNullOrEmpty(a.BudgetReason) ? "" : $" ({a.BudgetReason})"),
+            Core.Mcp.Outgoing.McpLoopStopReason.MaxSteps =>
+                UiText.Tr("Достигнут лимит шагов поиска", "Search step limit reached"),
+            Core.Mcp.Outgoing.McpLoopStopReason.NoProgress =>
+                UiText.Tr("Поиск остановлен: новых данных нет", "Search stopped: no new data"),
+            _ => UiText.Tr("Ошибка", "Error"),
+        };
 
     /// <summary>
     /// Хоткей «showtray» (Ctrl+Shift+T): возвращает значок в трей, когда HideTrayIcon скрыл его.
@@ -2095,6 +2297,10 @@ public partial class App : Application
             else
             {
                 _meetingHistoryWindow = new MeetingHistoryWindow();
+                // BB-083: фильтр по пространствам + кнопка «Продолжить тред».
+                _meetingHistoryWindow.SetMemoryStore(MemoryStore);
+                _meetingHistoryWindow.ContinueThreadRequested +=
+                    (id, path) => _ = LoadThreadAsync(id, path);
                 _meetingHistoryWindow.Closed += (s, e) => _meetingHistoryWindow = null;
                 _meetingHistoryWindow.Show();
             }
@@ -2114,7 +2320,7 @@ public partial class App : Application
         if (SttEngine is BrainstormBuddy.Stt.IGigaamSttEngine nat) return nat;
         try
         {
-            var gig = CreateGigaamEngineForVersion(Config.Audio.SttEngine, BrainstormBuddy.Stt.SttAccel.Cpu, 0, out var merr);
+            var gig = CreateGigaamEngine(BrainstormBuddy.Stt.SttAccel.Cpu, 0, out var merr);
             if (gig == null)
             {
                 error = merr ?? UiText.Tr("Модель GigaAM не найдена. Скачайте её в настройках → Локальный STT, либо переустановите полную версию.", "GigaAM model not found. Download it in Settings → Local STT, or reinstall the full version.");
@@ -2203,12 +2409,9 @@ public partial class App : Application
         catch { return wmiIndex; }
     }
 
-    /// <summary>Путь к найденной модели GigaAM (или null) — для статуса/удаления в настройках.</summary>
+    /// <summary>Путь к найденной модели GigaAM v3 (или null) — для статуса в настройках.</summary>
     public string? GetGigaamModelPath()
-    {
-        var (m, _) = ResolveGigaamModel();
-        return m;
-    }
+        => ResolveGigaamV3Model().onnx;
 
     // Освобождает закэшированный Whisper (например, перед удалением файла модели).
     public void DisposeWhisperEngine()
@@ -2358,7 +2561,7 @@ public partial class App : Application
             {
                 var accel = fileAccel == "gpu" ? BrainstormBuddy.Stt.SttAccel.DirectML : BrainstormBuddy.Stt.SttAccel.Cpu;
                 int dev = fileAccel == "gpu" ? ResolveFileGpuIndex() : 0;
-                var owned = CreateGigaamEngineForVersion(Config.Audio.SttEngine, accel, dev, out var merr);
+                var owned = CreateGigaamEngine(accel, dev, out var merr);
                 if (owned == null)
                 {
                     error = merr ?? UiText.Tr("Модель GigaAM не найдена. Скачайте её в настройках → Локальный STT, либо переустановите полную версию.", "GigaAM model not found. Download it in Settings → Local STT, or reinstall the full version.");
@@ -2649,18 +2852,23 @@ public partial class App : Application
     /// </summary>
     public void RefreshOverlayStatus()
     {
-        // «Думаю над …»: метка первого (единственного активного) запроса.
-        // Краткая: secret/screen — каноничные лейблы; голос — начало вопроса.
-        var thinking = FirstThinkingLabel();
-        var input = new BrainstormBuddy.Services.OverlayStatusInput(
-            IsPaused, IsLlmPaused, _sttOk, _sttErrMsg, _sttWarmedUp, IsTranscribing, _sttHttpStatus, _sttErrKind,
-            thinking);
-        // T(key) возвращает сам ключ, если ресурса нет — тогда берём RU-фолбэк из резолвера.
-        var status = BrainstormBuddy.Services.OverlayStatusResolver.Resolve(input,
-            (k, fb) => T(k) is { } s && s != k && !s.StartsWith("[") ? s : fb);
-        try { Dispatcher.InvokeAsync(() => _overlay?.ApplyStatus(status)); }
+        try
+        {
+            Dispatcher.InvokeAsync(() =>
+            {
+                // Снимаем состояние на UI-потоке: очередь не должна вернуть
+                // «Думаю…» из снимка, сделанного до завершения запроса или нового чата.
+                var input = new BrainstormBuddy.Services.OverlayStatusInput(
+                    IsPaused, IsLlmPaused, _sttOk, _sttErrMsg, _sttWarmedUp, IsTranscribing, _sttHttpStatus, _sttErrKind,
+                    FirstThinkingLabel());
+                var status = BrainstormBuddy.Services.OverlayStatusResolver.Resolve(input,
+                    (k, fb) => T(k) is { } s && s != k && !s.StartsWith("[") ? s : fb);
+                _overlay?.ApplyStatus(status);
+            });
+        }
         catch { /* приложение уже уходит — статус некому показывать */ }
     }
+
 
     /// <summary>Короткая метка активного LLM-запроса для статуса «Думаю над …».
     /// null — активных нет (Thinking не показывается).</summary>
@@ -2712,7 +2920,7 @@ public partial class App : Application
         bw.Flush(); return ms.ToArray();
     }
 
-    // Создаёт STT-движок по конфигу. "native" (GigaAM ONNX) с откатом на "remote" при проблеме.
+    // Создаёт STT-движок по конфигу. "native3" (встроенный GigaAM v3 ONNX) с откатом на Whisper/"remote".
     private BrainstormBuddy.Ai.ISttEngine CreateSttEngine()
     {
         var eng = Config.Audio.SttEngine?.ToLowerInvariant();
@@ -2738,7 +2946,8 @@ public partial class App : Application
             return new BrainstormBuddy.Ai.RemoteSttService(ApiClient);
         }
 
-        // Встроенный GigaAM (по умолчанию): v3 ("native3") или v2 ("native") → Whisper → remote.
+        // Встроенный GigaAM v3 (по умолчанию): "native3" (и легаси "native", которое
+        // ConfigLoader уже перевёл в "native3") → Whisper → remote.
         // ВАЖНО: никогда не проваливаемся молча в remote, если локальная модель есть.
         if (eng == "native" || eng == "native3")
         {
@@ -2829,7 +3038,7 @@ public partial class App : Application
             }
             else wantAccel = BrainstormBuddy.Stt.SttAccel.Cpu;
 
-            var svc = CreateGigaamEngineForVersion(Config.Audio.SttEngine, wantAccel, gpuDevice, out var merr);
+            var svc = CreateGigaamEngine(wantAccel, gpuDevice, out var merr);
             if (svc == null)
             {
                 error = merr ?? UiText.Tr("модель GigaAM ONNX не найдена", "GigaAM ONNX model not found");
@@ -2851,66 +3060,25 @@ public partial class App : Application
         }
     }
 
-    // Создаёт встроенный GigaAM выбранной версии. "native3" (и любой id кроме явного "native"
-    // — напр. файловая транскрибация при движке whisper) → сначала v3; если файлов v3 нет —
-    // WARN и откат на v2. Явный "native" → v2. null + error, если не найдена ни одна модель.
-    private BrainstormBuddy.Stt.IGigaamSttEngine? CreateGigaamEngineForVersion(
-        string? engineId, BrainstormBuddy.Stt.SttAccel accel, int gpuDevice, out string? error)
+    // Создаёт встроенный GigaAM v3 (единственная поддерживаемая версия; v2 удалён).
+    // null + error, если файлы v3-модели не найдены.
+    private BrainstormBuddy.Stt.IGigaamSttEngine? CreateGigaamEngine(
+        BrainstormBuddy.Stt.SttAccel accel, int gpuDevice, out string? error)
     {
         error = null;
-        bool preferV3 = !string.Equals(engineId, "native", StringComparison.OrdinalIgnoreCase);
-        if (preferV3)
+        var (v3onnx, v3vocab) = ResolveGigaamV3Model();
+        if (v3onnx == null || v3vocab == null)
         {
-            var (v3onnx, v3vocab) = ResolveGigaamV3Model();
-            if (v3onnx != null && v3vocab != null)
-            {
-                var v3 = new BrainstormBuddy.Stt.NativeGigaamV3SttService(v3onnx, v3vocab, accel, gpuDevice, logger: Logger);
-                Logger.Info($"Native STT ready (v3): {v3onnx} (provider={v3.ActiveProvider})", "Ai");
-                return v3;
-            }
-            Logger.Warn("Модель GigaAM v3 не найдена — откат на v2 (если она есть)", "Ai");
-        }
-
-        var (model, labels) = ResolveGigaamModel();
-        if (model == null || labels == null)
-        {
-            error = preferV3 ? UiText.Tr("модели GigaAM v3 и v2 не найдены", "GigaAM v3 and v2 models not found") : UiText.Tr("модель GigaAM ONNX не найдена", "GigaAM ONNX model not found");
+            error = UiText.Tr("модель GigaAM v3 не найдена", "GigaAM v3 model not found");
             return null;
         }
-        var v2 = new BrainstormBuddy.Stt.NativeGigaamSttService(model, labels, accel, gpuDevice, logger: Logger);
-        Logger.Info($"Native STT ready (v2): {model} (provider={v2.ActiveProvider})", "Ai");
-        return v2;
+        var v3 = new BrainstormBuddy.Stt.NativeGigaamV3SttService(v3onnx, v3vocab, accel, gpuDevice, logger: Logger);
+        Logger.Info($"Native STT ready (v3): {v3onnx} (provider={v3.ActiveProvider})", "Ai");
+        return v3;
     }
 
-    // Ищет ONNX-модель и labels по приоритету:
-    // конфиг → %APPDATA%\models (докачка) → рядом с exe\models (вариант C: инсталлятор) → dev artifacts/.
-    private (string? model, string? labels) ResolveGigaamModel()
-    {
-        var candidates = new List<string>();
-        if (!string.IsNullOrWhiteSpace(Config.Audio.SttModelPath)) candidates.Add(Config.Audio.SttModelPath);
-        candidates.Add(Path.Combine(AppDataDir, "models", "v2_ctc.onnx"));
-        candidates.Add(Path.Combine(AppContext.BaseDirectory, "models", "v2_ctc.onnx")); // вариант C: рядом с exe
-        candidates.Add(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "artifacts", "gigaam", "v2_ctc.onnx"))); // dev
-        foreach (var m in candidates)
-        {
-            if (File.Exists(m))
-            {
-                var dir = Path.GetDirectoryName(m)!;
-                var labels = new[]
-                {
-                    Path.Combine(dir, "labels.json"),
-                    Path.Combine(AppDataDir, "models", "labels.json"),
-                    Path.Combine(AppContext.BaseDirectory, "models", "labels.json"),
-                    Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "tools", "gigaam_export", "labels.json")),
-                }.FirstOrDefault(File.Exists);
-                if (labels != null) return (m, labels);
-            }
-        }
-        return (null, null);
-    }
-
-    // Ищет модель GigaAM v3 (onnx + vocab в одной папке) по тем же приоритетам, что v2:
-    // конфиг (файл или каталог) → %APPDATA%\models → рядом с exe\models → dev artifacts/gigaam-v3.
+    // Ищет модель GigaAM v3 (onnx + vocab в одной папке): конфиг (файл или каталог)
+    // → %APPDATA%\models → рядом с exe\models → dev artifacts/gigaam-v3.
     private (string? onnx, string? vocab) ResolveGigaamV3Model()
         => BrainstormBuddy.Stt.GigaamV3ModelResolver.Resolve(Config.Audio.SttV3ModelPath, new[]
         {
@@ -3181,6 +3349,14 @@ public partial class App : Application
     {
         try
         {
+            // «LLM выкл» (чистый транскрибатор): протокол — тот же платный запрос
+            // в основную модель. Кнопку не скрываем (режим может включиться за
+            // сеанс), но до сбора транскрибации показываем подсказку и выходим.
+            if (Config.Ui.LlmDisabled)
+            {
+                Notifier.ShowInfo(TT("L_Toast_LlmOff", "LLM выключен"), TT("L_Toast_LlmOffSummary", "Включите LLM кнопкой на нижней панели, чтобы составлять протокол встречи."));
+                return;
+            }
             var allText = CollectFullTranscript();
             if (string.IsNullOrWhiteSpace(allText))
             {
@@ -3193,6 +3369,10 @@ public partial class App : Application
                 "Составь краткий протокол: 1) Тема встречи, 2) Участники (если упоминались), 3) Ключевые вопросы и ответы (тезисно), 4) Договорённости и дальнейшие шаги. " +
                 "Пиши на русском, структурированно, без воды. " +
                 "Если транскрибация обрывочная — отметь это и выдели то, что удалось понять.\n\n" + allText;
+            // Клауза голосового режима: в транскрибации могут быть делегированные
+            // [Voice …] поручения — модель должна понимать их источник (no-op при
+            // выключенной основной LLM/закрытой voice-сессии).
+            summaryPrompt = ApplyVoiceSessionContextToPrompt(summaryPrompt);
 
             var sw = Stopwatch.StartNew();
             // R4: расход экспорта протокола — прямой (пользователь нажал кнопку),
@@ -3298,7 +3478,6 @@ public partial class App : Application
         await Dispatcher.InvokeAsync(() =>
         {
             pair = _overlay?.AddSendingItem(label, 0, DateTime.Now, null, null, 0);
-            _overlay?.SetStatus(TT("L_Status_ThinkingSecret", "Думаю над [secret]…"));
             // Караоке: секретное сообщение — реплика юзера без метки [secret].
             _karaoke?.PushLine("user", text);
             AppendJournalWithMemory("user", text); // журнал — всегда, без фильтров Show*
@@ -3311,16 +3490,30 @@ public partial class App : Application
     /// Отправка сообщения с картинками (ТЗ image-chat §9). Черновик инвалидируется
     /// ТОЛЬКО на принятии отправки; при паузе LLM снапшот (текст+imageIds) едет в
     /// pause-буфер и при снятии паузы сольётся одним запросом вместе с картинками.
+    /// Тело работает только на UI-потоке (ClearChatInput/черновик/пауз-буфер):
+    /// вызов с фонового потока (screen.share_to_chat после ConfigureAwait(false))
+    /// сам маршалится на диспетчер — иначе VerifyAccess в ClearChatInput ронял
+    /// отправку ПОСЛЕ пузыря и карточка зависала в «Отправляю вопрос…» навсегда.
     /// </summary>
-    internal async Task SendChatWithImagesAsync(string text, ChatImageFlow.SentImageSet set)
+    internal Task SendChatWithImagesAsync(string text, ChatImageFlow.SentImageSet set)
+    {
+        if (!Dispatcher.CheckAccess())
+            // Task-осведомлённый InvokeAsync(Func<Task>): Task операции
+            // завершается вместе с внутренней отправкой.
+            return Dispatcher.InvokeAsync(() => SendChatWithImagesAsync(text, set)).Task;
+        return SendChatWithImagesOnUiAsync(text, set);
+    }
+
+    private async Task SendChatWithImagesOnUiAsync(string text, ChatImageFlow.SentImageSet set)
     {
         var flow = ChatImages;
         if (flow == null) { await SendSecretMessage(text); return; }
         var imageIds = set.Tiles.Select(t => t.ImageId).ToArray();
 
-        // Пауза LLM: буферизуем снапшот целиком (спека §9 — «пауза LLM буферизует
-        // снапшот с imageIds»). Тайлы уже сняты flow — принято в отправку, поле чистим.
-        if (IsLlmPaused)
+        // Пауза/выключенный LLM: буферизуем снапшот целиком (спека §9 — «пауза
+        // LLM буферизует снапшот с imageIds»; «LLM выкл» копит, как STT-реплики,
+        // и сливает при включении). Тайлы уже сняты flow — принято в отправку.
+        if (Config.Ui.LlmDisabled || IsLlmPaused)
         {
             var pausedLabel = string.IsNullOrEmpty(text) ? "[Изображение]" : text;
             _pauseBuf.Add("[secret]", pausedLabel, imageIds);
@@ -3336,7 +3529,6 @@ public partial class App : Application
         await Dispatcher.InvokeAsync(() =>
         {
             pair = _overlay?.AddSendingItem(labelText, 0, DateTime.Now, null, null, 0, imageTiles: set.Tiles);
-            _overlay?.SetStatus(TT("L_Status_ThinkingSecret", "Думаю над [secret]…"));
             _karaoke?.PushLine("user", text);
         });
         if (pair == null)
@@ -3359,6 +3551,103 @@ public partial class App : Application
 
         await RunManualAskAsync(pair, string.IsNullOrEmpty(text) ? labelText : $"[secret] {text}",
             isScreen: false, isManual: true, messageId: mid, imageTiles: set.Tiles);
+    }
+
+    /// <summary>
+    /// screen.share_to_chat: готовый PNG кадра экрана → картинка в главном чате.
+    /// prompt == null: честный пост без вызова LLM (bubble «[screen-shot]»,
+    /// журнал с imgRefs — в истории встречи видна сама картинка, хвост контекста
+    /// несёт Images и резолвит их при следующем запросе). prompt задан: тот же
+    /// путь, что Ctrl+V + текст (SendChatWithImagesAsync → LLM отвечает в окне);
+    /// отправка fire-and-forget — ответ инструмента не ждёт раундтрип модели.
+    /// </summary>
+    internal async Task<string> PostScreenImageToChatAsync(
+        byte[] png, int width, int height, string? prompt)
+    {
+        var flow = ChatImages ?? throw new InvalidOperationException("chat images unavailable");
+        var meetingId = SafeEnsureMeeting();
+
+        var tile = await flow.PrepareTileFromBytesAsync(
+            png, $"screenshot-{DateTime.Now:yyyyMMdd-HHmmss}.png").ConfigureAwait(false);
+        if (tile == null || tile.State != ChatImageTileState.Ready)
+            throw new InvalidOperationException("screen image prepare failed");
+
+        if (prompt != null)
+        {
+            // «LLM выкл»: запрос не уходит в модель — как и у STT-реплик,
+            // prompt с imageId копим в pause-буфер (сольётся при включении),
+            // а картинку постим в историю (видна в чате и в контексте встречи).
+            if (Config.Ui.LlmDisabled)
+            {
+                _pauseBuf.Add("[screen]", prompt, new[] { tile.ImageId });
+                PostScreenBubbleOnly(flow, tile, width, height, meetingId, prompt);
+                Logger.Info($"screen-share: LLM выключен — prompt '{TruncateToast(prompt, 80)}' ушёл в pause-буфер", "ChatImg");
+                return $"posted: {width}x{height} to chat";
+            }
+
+            // Известный no-vision вердикт (каталог/пробой/фиксированный отказ API):
+            // дёргать модель заведомо бессмысленно — постим картинку и честно
+            // сообщаем вместо ошибочного аска с висящей карточкой. Картинка
+            // остаётся в истории — follow-up у модели с vision её увидит.
+            var cap = ImageCapabilities?.GetCached(Core.Images.ImageCapabilityService.KeyFor(Config.Api));
+            if (cap?.State == Core.Images.ImageSupportState.Unsupported)
+            {
+                Logger.Info($"screen-share: модель не принимает изображения ({cap.Source}), пост без ask", "ChatImg");
+                PostScreenBubbleOnly(flow, tile, width, height, meetingId, prompt);
+                PushOverlayToast(ToastKind.Info,
+                    TT("L_ImgSection", "Изображения"),
+                    TT("L_ImgUnsupportedBlocked", "Выбранная модель не принимает изображения"));
+                return $"posted: {width}x{height} to chat";
+            }
+
+            // Тот же путь, что текст+картинка из поля ввода: pause-буфер,
+            // bubble/журнал/ctx — внутри SendChatWithImagesAsync.
+            // Отправка UI-only: метод сам маршалится на диспетчер при вызове
+            // с фонового потока (после ConfigureAwait(false) мы на thread pool).
+            // Fault-лог: исключение позже пузыря не должно зависать молча.
+            var set = new ChatImageFlow.SentImageSet(Guid.NewGuid().ToString("N"),
+                meetingId ?? "", new[] { tile });
+            var send = SendChatWithImagesAsync(prompt, set);
+            _ = send.ContinueWith(t =>
+                    Logger.Error("screen-share: отправка картинки в LLM упала", t.Exception!, "ChatImg"),
+                TaskContinuationOptions.OnlyOnFaulted);
+            return $"sent: {width}x{height} posted to chat, main LLM answering";
+        }
+
+        // Без prompt — только пост в чат/журнал (модель не тратится).
+        PostScreenBubbleOnly(flow, tile, width, height, meetingId, null);
+        return $"posted: {width}x{height} to chat";
+    }
+
+    /// <summary>
+    /// Пост кадра экрана в чат/журнал БЕЗ вызова LLM (нет prompt, LLM выключен
+    /// или модель без image-входа): картинка ложится в историю и ctx-хвост как
+    /// user-реплика с Images — при следующем вопросе LLM получит её как контекст.
+    /// </summary>
+    private void PostScreenBubbleOnly(ChatImageFlow flow, ChatImageTileVm tile,
+        int width, int height, string? meetingId, string? prompt)
+    {
+        var marker = $"Screenshot {width}x{height}" +
+            (string.IsNullOrWhiteSpace(prompt) ? "" : $" — «{TruncateToast(prompt, 80)}»");
+        var msg = Ai.ChatMessage.UserWithImages("[screen-shot]",
+            new List<Core.Images.ChatImageRef>
+            {
+                new(tile.ImageId, tile.FileName ?? "screenshot.png",
+                    tile.Mime ?? "image/png", tile.Width, tile.Height, tile.SendByteSize),
+            });
+        var mid = Guid.NewGuid().ToString("N");
+        // Тот же image-bubble, что у отправки с картинками: transcriptOnly =
+        // пузырь «отвечен» без вызова LLM (модель не зовём — это просто пост).
+        _overlay?.AddSendingItem(marker, 0, DateTime.Now, null, null, 0,
+            transcriptOnly: true, imageTiles: new[] { tile });
+        _meetingContext?.AddPair(msg, "");
+        AppendJournalWithMemory("question", marker, messageId: mid, imgs: msg.Images);
+        try
+        {
+            if (meetingId != null) flow.Store.Link(tile.ImageId, meetingId, mid, 0);
+        }
+        catch (Exception ex) { Logger.Warn($"chat-image: screen link {mid}: {ex.Message}", "ChatImg"); }
+        _karaoke?.PushLine("question", marker);
     }
 
     /// <summary>Payload'ы картинок текущего сообщения (байты с диска, SendPath).</summary>
@@ -3404,6 +3693,53 @@ public partial class App : Application
             return new Core.Images.ChatImagePayload(
                 r.ImageId, s.Ref.MimeType, File.ReadAllBytes(path), s.Ref.Width, s.Ref.Height);
         };
+    }
+
+    /// <summary>
+    /// BB-090: tool-loop роняет ChatMessage.Images из хвоста истории (оркестратор
+    /// не имеет резолвера imageId→байты — в отличие от AskCoreAsync). Чтобы
+    /// follow-up/ретрай видел скриншот или вставленную картинку, резолвим payloads
+    /// ПОСЛЕДНЕГО image-bearing user-хода хвоста и подклеиваем к images текущего
+    /// запроса (дедуп по ImageId — ретрай не шлёт дубль). Дальше одного хода
+    /// истории base64 не уходит: старшие картинки остаются текстовыми ссылками.
+    /// Диск-I/O резолвера — на пуле; отсутствие стора/файлов — тихий пропуск.
+    /// </summary>
+    private async Task<IReadOnlyList<Core.Images.ChatImagePayload>?> MergeLastHistoryImagesAsync(
+        IReadOnlyList<ChatMessage>? tail, IReadOnlyList<Core.Images.ChatImagePayload>? current,
+        CancellationToken ct)
+    {
+        var resolver = BuildImagePayloadResolver();
+        if (tail == null || resolver == null) return current;
+        var lastWithImages = tail.LastOrDefault(m =>
+            m.Role == "user" && m.Images is { Count: > 0 });
+        if (lastWithImages == null) return current;
+        var resolved = await Task.Run(() =>
+        {
+            var list = new List<Core.Images.ChatImagePayload>(lastWithImages.Images!.Count);
+            foreach (var r in lastWithImages.Images)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    var p = resolver(r);
+                    if (p != null) list.Add(p);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
+                {
+                    Logger.Warn($"chat-image: history resolve {r.ImageId}: {ex.Message}", "ChatImg");
+                }
+            }
+            return list;
+        }, ct).ConfigureAwait(false);
+        if (resolved.Count == 0) return current;
+        var merged = current != null
+            ? new List<Core.Images.ChatImagePayload>(current)
+            : new List<Core.Images.ChatImagePayload>();
+        var seen = new HashSet<string>(merged.Select(p => p.ImageId), StringComparer.Ordinal);
+        foreach (var p in resolved)
+            if (seen.Add(p.ImageId)) merged.Add(p);
+        return merged;
     }
 
     /// <summary>
@@ -3466,7 +3802,8 @@ public partial class App : Application
                 intensitySource: () => Config.Memory.ExtractionIntensity,
                 // §8.1: фоновый LLM-расход извлечения фактов — в отдельный счётчик
                 // «Документы и память», не в «Потрачено за встречу».
-                onUsage: res => AccountUsage(res, background: true));
+                onUsage: res => AccountUsage(res, background: true),
+                activeProjectSource: () => Config.Memory.ActiveProjectId);
             _factWorker = new AttachmentFactWorker(
                 _attachmentStore, extractor,
                 () => CurrentMeetingId,
@@ -3813,6 +4150,10 @@ public partial class App : Application
                 docs.Select(d => d.Doc.DocumentId), StringComparer.Ordinal);
             foreach (var item in runner.SnapshotItems())
             {
+                // Пункт, зафиксированный на ДРУГУЮ встречу (импортили до ResetConversation),
+                // долинкуется к ней же — чип «В обработке» в новой встрече не показываем.
+                // null = без зафиксированной встречи → линковка пойдёт к текущей: чип уместен.
+                if (item.MeetingId != null && item.MeetingId != meetingId) continue;
                 if (item.DocumentId != null && linkedIds.Contains(item.DocumentId)) continue;
                 if (item.ExtractFinished) continue;   // финал есть, но связи ещё нет — мигнёт при следующем refresh
                 // §5.2: живой прогресс «В обработке: 48/51 стр. · 94%» — ProgressDone/Total
@@ -3862,6 +4203,7 @@ public partial class App : Application
             // Memory recall + правила директив памяти — общий билдер для всех LLM-путей.
             (fullSystemPrompt, _) = await BuildSystemPromptWithMemoryAsync(
                 fullSystemPrompt, pair.Question ?? "", CancellationToken.None);
+            fullSystemPrompt = ApplyVoiceSessionContextToPrompt(fullSystemPrompt);
             // R4: расширение ответа — прямой пользовательский запрос; ключ встречи
             // фиксируем на старте (чат мог смениться, пока ответ в полёте).
             var meetingKey = MeetingSpendKey;
@@ -3980,6 +4322,7 @@ public partial class App : Application
 
     public void ResetConversation()
     {
+        NoteThreadContextReset();
         lock (_historyLock)
         {
             _conversationHistory = new List<ChatMessage>();
@@ -4002,18 +4345,43 @@ public partial class App : Application
         FinalizeMemoryMeeting();
         // Следующая реплика начнёт новый файл-журнал встречи (старая остаётся в истории).
         MeetingJournal?.BeginNewMeeting();
+        // Вложения живой встречи не перетекают в новую: CurrentId уже null —
+        // чипы прячем сразу, а долинковка фоновых импортов идёт к СТАРОЙ
+        // встрече (MeetingId зафиксирован при enqueue), так что новый
+        // LLM-контекст чужие документы не увидит.
+        try
+        {
+            Dispatcher.Invoke(() =>
+            {
+                RefreshAttachmentChips();
+                // Черновик картинок тоже начинается с нуля: persisted-снапшот
+                // остаётся у старой встречи (история), у новой — пусто.
+                ChatImages?.RestoreDraftForCurrentMeeting();
+            });
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"ResetConversation: attachments/drafts reset failed: {ex.Message}", "App");
+        }
         // Контекст встречи тоже чистый: сводка/хвост не протекают через ResetConversation.
         _meetingContext?.Reset();
         _pauseBuf.Clear();
         SaveMeetingContextState();
         // И новая запись mem_meetings — флаги из Config.Memory.Default*.
-        BeginMemoryMeeting();
+        // 2.58.0: галочка брифа «не показывать перед новым текстовым чатом» —
+        // чат запускается сразу, без модалки Pre-call Brief (встреча создаётся всё равно).
+        var showBrief = !Config.Memory.SkipPreCallBriefForTextChat;
+        BeginMemoryMeeting(showPreCallBrief: showBrief);
         // Speaker-идентификаторы (S1..S<n>) валидны только внутри звонка — новый чат = новый набор.
         // Nemotron: finish текущего стрима + новый — fed-поток НЕ прерываем:
         // Core считает индексы кумулятивно от attach, шкала буфера не разъезжается.
         _speakerDiarizer?.Reset();
         _lastLoopbackSpeakerId = null;
         _lastLoopbackSpeakerEpoch = -1;
+        // Omni-режим — отдельный разговор: без сброса его realtime-сессия
+        // помнит прежний чат (resume-транскрипт + контекст провайдера).
+        // Живая сессия перезапускается на чистом контексте внутри.
+        ResetOmniVoiceContext();
     }
 
     // ================= ПАМЯТЬ (спека memory.txt) =================
@@ -4058,15 +4426,22 @@ public partial class App : Application
                 () => Config.Memory.ExtractMaxTokens,
                 intensitySource: () => Config.Memory.ExtractionIntensity,
                 // §8.1: фоновая память — отдельный счётчик, не «Потрачено за встречу».
-                onUsage: res => AccountUsage(res, background: true)) : null;
+                onUsage: res => AccountUsage(res, background: true),
+                // 2.59: резолв scope кандидатов (person/space атрибуты + сфера встречи).
+                scopeStore: store,
+                activeProjectSource: () => Config.Memory.ActiveProjectId) : null;
             var consolidator = new MemoryConsolidator(memApi, embedder, Config.Memory, Logger,
                 onUsage: res => AccountUsage(res, background: true));
 
             cts = new CancellationTokenSource();
             var handlers = new MemoryJobHandlers(store, Config.Memory,
-                extractor, consolidator, embedder, Logger, cts.Token);
+                extractor, consolidator, embedder, Logger, cts.Token,
+                autoSummaryAndTitle: () => Config.Voice.AutoSummaryAndTitle);
             // Review-режим: после extract-джоба показать окно проверки Pending-фактов.
             handlers.ExtractionApplied = OnMemoryExtractionApplied;
+            // Авто-титул встречи синхронизируется и в sidecar MeetingJournal (для окна истории).
+            handlers.JournalTitleSink = MeetingJournal;
+            handlers.PeopleLlmApi = memApi;
             var worker = new MemoryJobWorker(store, handlers.CreateHandlers(), Config.Memory, Logger);
             var workerTask = Task.Run(() => worker.RunAsync(cts.Token));
 
@@ -4080,6 +4455,8 @@ public partial class App : Application
 
             // Раз в запуск — снос сегментов и устаревших фактов по retention (спека RETENTION).
             store.EnqueueJob("retention");
+            // Автозаполнение раздела «Люди» из накопленной памяти (дедуплицировано по pending/running).
+            PeopleAutoSyncService.EnqueueDebounced(store);
             // Реальный бэкфилл (спека §34/§36): до-эмбед активных фактов без
             // embedding текущего vector-space — покрывает и старт с пустой базы,
             // и смену модели (тег сменился → все items «неэбеджены»). Нет
@@ -4098,6 +4475,10 @@ public partial class App : Application
             _memoryStore = store;
             // Стор опубликован - MCP-клиенты, ждущие память, получают его сразу.
             _memoryPublished.Set();
+            // BB-083: пространства (роутер/мост Telegram) и расписания — поверх
+            // опубликованного стора. Оба вызова идемпотентны и не бросают.
+            InitSpacesSubsystem();
+            InitRoutinesSubsystem();
             // §8: E5 опубликован — включаем смысловую ветку поиска встреч и
             // фоновый до-эмбеддинг уже проиндексированных реплик (без ожидания
             // следующего поискового запроса).
@@ -4109,13 +4490,14 @@ public partial class App : Application
             // «нового чата» писались бы в никуда (meeting row создавался только в Reset).
             // BeginMemoryMeeting может открывать PreCallBrief и дёргает оверлей →
             // только UI-поток; при фоновой инициализации из настроек маршаллим на Dispatcher.
-            // Старт приложения не должен показывать окна поверх чата: встреча
-            // создаётся сразу (сегменты до первого «нового чата» пишутся в неё),
-            // но pre-call brief остаётся только для явного «нового чата».
+            // Первый текстовый тред показывает настройку встречи; обычный
+            // рестарт не открывает бриф повторно и сохраняет выбор пользователя.
+            var showInitialBrief = !Config.Memory.SkipPreCallBriefForTextChat
+                && store.ListMeetings(limit: 1).Count == 0;
             if (Dispatcher.CheckAccess())
-                BeginMemoryMeeting(showPreCallBrief: false);
+                BeginMemoryMeeting(showPreCallBrief: showInitialBrief);
             else
-                Dispatcher.InvokeAsync(() => { if (!_shuttingDown) BeginMemoryMeeting(showPreCallBrief: false); });
+                Dispatcher.InvokeAsync(() => { if (!_shuttingDown) BeginMemoryMeeting(showPreCallBrief: showInitialBrief); });
         }
         catch (Exception ex)
         {
@@ -4143,6 +4525,10 @@ public partial class App : Application
     /// </summary>
     private void TeardownMemoryServices()
     {
+        // BB-083: подсистемы пространств/расписаний гасим при любом выключении
+        // памяти (и до раннего return — Dispose* идемпотентны).
+        try { DisposeRoutinesSubsystem(); } catch { }
+        try { DisposeSpacesSubsystem(); } catch { }
         if (MemoryStore == null) return;
         Logger?.Info("Memory teardown: stopping services", "Memory");
         try
@@ -4154,6 +4540,7 @@ public partial class App : Application
         // Снапшот ссылок → обнуление полей → отложенный dispose в фоне.
         var store = _memoryStore;
         var cts = _memoryCts;
+        var worker = _memoryWorker;
         var workerTask = _memoryWorkerTask;
         _memoryStore = null;
         MemoryRecall = null;
@@ -4165,6 +4552,29 @@ public partial class App : Application
         _memoryWorkerTask = null;
         _memoryCts = null;
         _overlay?.RefreshMemoryButton();
+
+        // §4.4 exit-flush: свежепоставленная summarize/extract джоба не должна
+        // теряться. Даём воркеру до ~2.5с на дренаж очереди (тот же claim-цикл,
+        // ConfigureAwait(false) внутри → блокировка без дедлока); что не успело —
+        // останется pending в mem_jobs и доиграет на следующем запуске
+        // (ClaimJob приоритетно берёт summarize_meeting/extract первыми).
+        if (worker != null)
+        {
+            try
+            {
+                // Дедлайн — и на ожидание между джобами, и на саму выполняющуюся
+                // джобу: handler не получает ct, поэтому суммарный лимит держим
+                // гонкой WhenAny — недоигранная джоба продолжится в фоне до
+                // cts.Cancel() ниже и в pending подхватится на следующем запуске
+                // (RequeueStale по JobStaleSec).
+                var drain = worker.WaitForPendingJobsAsync(TimeSpan.FromMilliseconds(2500));
+                var finished = Task.WhenAny(drain, Task.Delay(TimeSpan.FromMilliseconds(2500)))
+                    .GetAwaiter().GetResult();
+                var drained = ReferenceEquals(finished, drain) && drain.GetAwaiter().GetResult();
+                Logger?.Debug($"Memory drain at teardown: {(drained ? "empty" : "timeout")}", "Memory");
+            }
+            catch { /* выход/тоггл важнее застрявшей джобы */ }
+        }
 
         try { cts?.Cancel(); } catch { }
         _ = Task.Run(() =>
@@ -4192,26 +4602,47 @@ public partial class App : Application
     /// Тут же лениво прописываем JournalPath (jsonl-файл появляется в первом Append).
     /// </summary>
     private void AppendJournalWithMemory(string role, string text, string? speaker = null,
-        string? messageId = null, IReadOnlyList<Core.Images.ChatImageRef>? imgs = null)
+        string? messageId = null, IReadOnlyList<Core.Images.ChatImageRef>? imgs = null,
+        string? source = null, bool suppressVoiceEcho = false, string? sttChannel = null)
     {
-        MeetingJournal?.Append(role, text, speaker, messageId, imgs?.Select(i => i.ImageId).ToArray());
+        long? mid;
+        string? journalPath;
+        lock (_threadSwapLock)
+        {
+            MeetingJournal?.Append(role, text, speaker, messageId, imgs?.Select(i => i.ImageId).ToArray(), source);
+            mid = _currentMemoryMeetingId;
+            journalPath = MeetingJournal?.CurrentPath;
+        }
+
+        // Досылка каждой реплики чата в живую голосовую сессию (дедуп эха —
+        // WasOriginatedByVoice внутри контроллера; неблокирующе, ошибки в лог).
+        // ДО ранних return памяти: при Memory=off/без WriteMemory реплики чата
+        // всё равно должны доходить до голосового собеседника.
+        // suppressVoiceEcho — зеркало mic-речи из сессии без серверной
+        // транскрипции: аудио юзера сессия уже получила, текстовый повтор был
+        // бы вторым ходом «скажи то же самое».
+        // sttChannel — канал основного STT, породивший реплику: «мик выкл»
+        // сессии закрывает и текстовый мост её слуха (CanFeedMainSttTurnToVoiceSession),
+        // иначе mute обходился бы досылкой транскрипта.
+        var vs = _voiceSession;
+        if (vs != null && vs.IsActive && !suppressVoiceEcho
+            && VoiceModeLaunchCommand.CanFeedMainSttTurnToVoiceSession(sttChannel, vs.MicMuted))
+            _ = vs.PushExternalTurnContextAsync(role, text);
 
         var store = MemoryStore;
-        var mid = _currentMemoryMeetingId;
         if (store == null || mid == null) return;
         try
         {
             var m = store.GetMeeting(mid.Value);
             if (m == null || !m.WriteMemory) return;
 
-            if (!_memoryJournalPathWritten)
+            if (!string.Equals(m.JournalPath, journalPath, StringComparison.Ordinal))
             {
-                var jp = MeetingJournal?.CurrentPath;
+                var jp = journalPath;
                 if (!string.IsNullOrEmpty(jp))
                 {
                     m.JournalPath = jp;
                     store.UpsertMeeting(m);
-                    _memoryJournalPathWritten = true;
                     Logger.Debug($"Memory: journal_path set → {jp}", "Memory");
                 }
             }
@@ -4237,10 +4668,13 @@ public partial class App : Application
     /// </summary>
     private void BeginMemoryMeeting(bool showPreCallBrief = true)
     {
+        NoteThreadContextReset();
         // Ручные алиасы спикеров живут только внутри встречи.
         lock (_speakerAliases) _speakerAliases.Clear();
-        _currentMemoryMeetingId = null;
-        _memoryJournalPathWritten = false;
+        lock (_threadSwapLock)
+        {
+            _currentMemoryMeetingId = null;
+        }
         _preCallBriefShown = false;
 
         var store = MemoryStore;
@@ -4275,7 +4709,11 @@ public partial class App : Application
                 StartedAtUtc = DateTime.UtcNow,
                 JournalPath = MeetingJournal?.CurrentPath ?? "",
             };
-            _currentMemoryMeetingId = store.UpsertMeeting(m);
+            lock (_threadSwapLock)
+                _currentMemoryMeetingId = store.UpsertMeeting(m);
+            // 2.58.0: новая встреча = пустая повестка — чип «План встречи» скрыт
+            // до ввода плана в брифе или через чип.
+            _overlay?.SetMeetingAgendaChip(null);
             // R4: usage-счётчик узнаёт активную встречу — spend ask'ов, стартовавших
             // в ЭТОЙ встрече, копится в «Потрачено за встречу»; поздний spend
             // предыдущей (ответ в полёте на момент смены чата) уйдёт в фон.
@@ -4294,10 +4732,16 @@ public partial class App : Application
     /// Финализация текущей memory-встречи: EndedAtUtc + extract-джоба (если встреча
     /// записывалась и SaveMode != off). Вызывается на «новый чат» и на выходе.
     /// </summary>
-    private void FinalizeMemoryMeeting()
+    private void FinalizeMemoryMeeting(bool invalidateThreadLoad = true)
     {
+        if (invalidateThreadLoad) NoteThreadContextReset();
         var store = MemoryStore;
-        var mid = _currentMemoryMeetingId;
+        long? mid;
+        lock (_threadSwapLock)
+        {
+            mid = _currentMemoryMeetingId;
+            _currentMemoryMeetingId = null;
+        }
         if (store == null || mid == null) return;
         try
         {
@@ -4307,25 +4751,23 @@ public partial class App : Application
                 m.EndedAtUtc = DateTime.UtcNow;
                 store.UpsertMeeting(m);
             }
-            var segments = m != null ? store.GetSegments(mid.Value).Count : 0;
-            if (m != null && m.WriteMemory && m.MemoryMode != "off" && segments > 0 &&
-                !string.Equals(Config.Memory.ReviewMode, "manual", StringComparison.OrdinalIgnoreCase))
+            if (m != null)
             {
-                store.EnqueueJob("extract", MemoryJson.Serialize(new { meetingId = mid.Value }));
-                Logger.Info($"Memory: extraction job enqueued for meeting {mid.Value}", "Memory");
+                // Единая точка постановки post-meeting джоб (§4.4): extract при
+                // записи фактов, иначе summarize_meeting по тумблеру автосаммари.
+                MemoryJobHandlers.EnqueueMeetingJobs(store, m, Config.Memory,
+                    Config.Voice.AutoSummaryAndTitle);
+                _memoryWorker?.WakeUp();
             }
             else
             {
-                Logger.Info($"Memory: meeting {mid.Value} ended without extraction " +
-                    $"(write={m?.WriteMemory}, mode={m?.MemoryMode}, segments={segments}, " +
-                    $"review={Config.Memory.ReviewMode})", "Memory");
+                Logger.Info($"Memory: meeting {mid.Value} not found at finalize", "Memory");
             }
         }
         catch (Exception ex)
         {
             Logger.Warn($"Memory: finalize meeting failed: {ex.Message}", "Memory");
         }
-        _currentMemoryMeetingId = null;
         _overlay?.RefreshMemoryButton();
     }
 
@@ -4393,7 +4835,8 @@ public partial class App : Application
         try
         {
             var w = new PreCallBriefWindow();
-            w.Initialize(MemoryStore, MemoryRecall, m.ProjectId);
+            w.Initialize(MemoryStore, MemoryRecall, m.ProjectId,
+                text => _overlay?.SetComposerText(text, append: true));
             // Owner=overlay держит бриф выше Topmost-оверлея: иначе показанный
             // позже оверлей перекрывает кнопки и первый клик «не закрывает».
             if (_overlay != null) w.Owner = _overlay;
@@ -4428,18 +4871,40 @@ public partial class App : Application
     /// </summary>
     private void SavePreCallBriefChoices(PreCallBriefWindow w, long meetingId)
     {
+        if (_shuttingDown) return;
+        // 2.58.0: галочка «не показывать перед новым текстовым чатом» пишется в
+        // config.json при любом закрытии брифа (она про показ окна, не про встречу).
+        try
+        {
+            if (Config.Memory.SkipPreCallBriefForTextChat != w.SkipForTextChat)
+            {
+                Config.Memory.SkipPreCallBriefForTextChat = w.SkipForTextChat;
+                SaveConfigSafe();
+            }
+        }
+        catch (Exception ex) { Logger.Warn($"Memory: brief skip-flag save failed: {ex.Message}", "Memory"); }
         var store = MemoryStore;
         // «Пропустить»/Esc (Started=false) — отказ от брифа: тоглы встречи не трогаем,
         // они уже проставлены дефолтами в BeginMemoryMeeting.
-        if (_shuttingDown || store == null || !w.Started) return;
+        if (store == null || !w.Started) return;
         try
         {
             var m = store.GetMeeting(meetingId);
             if (m == null) return;
+            // BB-083: выбранное в брифе пространство побеждает активное —
+            // встреча привязывается к нему, приложение переключается (pin).
+            // 2.58.0: не fire-and-forget — таск ждёт BuildSystemPromptWithMemoryAsync
+            // до сборки первого промпта, иначе 1-й ход уходит без повестки/scope.
+            if (w.SelectedProjectId != ActiveSpaceProjectId)
+            {
+                m.ProjectId = w.SelectedProjectId;
+                _pendingSpaceSwitch = SwitchSpaceAsync(w.SelectedProjectId, pin: true, source: "manual");
+            }
             m.UseMemory = w.UseMemoryChecked;
             m.WriteMemory = w.WriteMemoryChecked;
             m.Agenda = w.AgendaText;
             store.UpsertMeeting(m);
+            _overlay?.SetMeetingAgendaChip(string.IsNullOrWhiteSpace(m.Agenda) ? null : m.Agenda);
             Logger.Info($"Memory: pre-call brief saved for meeting {meetingId} " +
                 $"(use={m.UseMemory}, write={m.WriteMemory}, agenda={m.Agenda.Length} chars)", "Memory");
         }
@@ -4447,6 +4912,148 @@ public partial class App : Application
         {
             Logger.Warn($"Memory: pre-call brief save failed: {ex.Message}", "Memory");
         }
+    }
+
+    /// <summary>
+    /// Клик по чипу «План встречи» на оверлее: компактный просмотр/редактирование
+    /// повестки текущей встречи; сохранение в SQLite и обновление чипа. 2.58.0.
+    /// </summary>
+    private void OnMeetingAgendaEditRequested()
+    {
+        try
+        {
+            var store = MemoryStore;
+            var mid = _currentMemoryMeetingId;
+            if (store == null || mid == null) return;
+            var m = store.GetMeeting(mid.Value);
+            if (m == null) return;
+            if (EditAgendaDialog(_overlay, m.Agenda) is not { } edited) return;
+            m.Agenda = edited.Trim();
+            store.UpsertMeeting(m);
+            _overlay?.SetMeetingAgendaChip(m.Agenda.Length > 0 ? m.Agenda : null);
+            Logger.Info($"Memory: meeting {mid} agenda updated via chip ({m.Agenda.Length} chars)", "Memory");
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Memory: agenda chip edit failed: {ex.Message}", "Memory");
+        }
+    }
+    /// <summary>«→ В чат» из окон памяти: текст в композер оверлея. 2.58.0.</summary>
+    internal void SendTextToComposer(string text)
+        => _overlay?.SetComposerText(text, append: true);
+
+
+    /// <summary>
+    /// Компактный редактор плана встречи (одна строка-заголовок + многострочное
+    /// поле + «Сохранить»/«Отмена»). null → отменено. Только DynamicResource —
+    /// работает в Dark/Light темах без хардкода цветов.
+    /// </summary>
+    private static string? EditAgendaDialog(Window? owner, string current)
+    {
+        var box = new System.Windows.Controls.TextBox
+        {
+            Text = current,
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            MinHeight = 96,
+            VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto,
+        };
+        Window? dialog = null;
+        dialog = new Window
+        {
+            Title = "План встречи",
+            Width = 420,
+            MinHeight = 200,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterScreen,
+            Content = new System.Windows.Controls.DockPanel
+            {
+                Margin = new Thickness(12),
+                Children =
+                {
+                    DockBottom(new System.Windows.Controls.StackPanel
+                    {
+                        Orientation = System.Windows.Controls.Orientation.Horizontal,
+                        HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
+                        Margin = new Thickness(0, 10, 0, 0),
+                        Children =
+                        {
+                            MakeBtn("Отмена", () => dialog!.DialogResult = false,
+                                margin: new Thickness(0, 0, 8, 0)),
+                            MakeBtn("Сохранить", () => dialog!.DialogResult = true,
+                                isPrimary: true),
+                        },
+                    }),
+                    box,
+                },
+            },
+        };
+        dialog.SetResourceReference(Window.BackgroundProperty, "BgBrush3");
+        dialog.SetResourceReference(Window.ForegroundProperty, "TextBrush3");
+        if (System.Windows.Application.Current.TryFindResource("UiFontFamily")
+            is System.Windows.Media.FontFamily fam) dialog.FontFamily = fam;
+        dialog.FontSize = 13;
+        if (owner != null) dialog.Owner = owner;
+        return dialog.ShowDialog() == true ? box.Text : null;
+
+        static UIElement DockBottom(UIElement el)
+        {
+            System.Windows.Controls.DockPanel.SetDock(el, System.Windows.Controls.Dock.Bottom);
+            return el;
+        }
+        static System.Windows.Controls.Button MakeBtn(string caption, Action onClick,
+            bool isPrimary = false, Thickness margin = default)
+        {
+            var b = new System.Windows.Controls.Button
+            {
+                Content = caption,
+                Padding = new Thickness(12, 5, 12, 5),
+                Margin = margin,
+                MinWidth = 80,
+                VerticalContentAlignment = VerticalAlignment.Center,
+            };
+            b.Click += (_, _) => onClick();
+            if (isPrimary)
+                b.SetResourceReference(System.Windows.Controls.Button.StyleProperty, "PrimaryActionButton");
+            return b;
+        }
+    }
+
+    private Task<List<MemoryRecallHit>> RecallMemoryForChatAsync(
+        string text, int maxItems, int maxTokens, string? scope, string? person,
+        CancellationToken ct, bool explicitSearch = true, Action<MemoryRecallTrace>? trace = null)
+    {
+        var recall = MemoryRecall;
+        var store = MemoryStore;
+        if (!Config.Memory.Enabled || recall == null || store == null)
+            return Task.FromResult(new List<MemoryRecallHit>());
+
+        var personId = MemoryScopeResolver.FindPerson(store, person);
+        if (!string.IsNullOrWhiteSpace(person) && personId == null)
+            return Task.FromResult(new List<MemoryRecallHit>());
+
+        var activeProjectId = Config.Memory.ActiveProjectId;
+        var selectedScope = scope?.Trim();
+        var all = string.Equals(selectedScope, "all", StringComparison.OrdinalIgnoreCase);
+        var global = string.Equals(selectedScope, "global", StringComparison.OrdinalIgnoreCase);
+        var projectId = activeProjectId;
+        if (!string.IsNullOrEmpty(selectedScope) && !all && !global &&
+            !string.Equals(selectedScope, "active", StringComparison.OrdinalIgnoreCase))
+        {
+            projectId = MemoryScopeResolver.ResolveSpace(store, selectedScope);
+            if (projectId == null)
+                return Task.FromResult(new List<MemoryRecallHit>());
+        }
+
+        var query = new MemoryRecallQuery(text,
+            Scope: global ? MemoryScopeType.Global : !all && projectId.HasValue ? MemoryScopeType.Project : null,
+            ScopeId: global || all ? null : projectId,
+            MeetingId: _currentMemoryMeetingId,
+            MaxItems: maxItems, MaxTokens: maxTokens, ExplicitSearch: explicitSearch,
+            PersonId: personId, IncludePersons: !global, IncludeGlobal: !global);
+        return all || query.Scope == null
+            ? recall.RecallCrossSpaceAsync(query, ct, activeProjectId: activeProjectId, trace: trace)
+            : recall.RecallAsync(query, ct, trace);
     }
 
     /// <summary>
@@ -4475,6 +5082,39 @@ public partial class App : Application
             reservedTokens: (baseSystemPrompt.Length + 4000) / 4);
         var autoRid = requestId ?? "auto-" + Guid.NewGuid().ToString("N")[..8];
         var meetingChars = Math.Max(400, budgets.MeetingTokens * 4);
+        // 2.58.0: переключение пространства, запрошенное брифом/чипом, обязано
+        // завершиться до сборки промпта — иначе 1-й ход уходит со старым scope
+        // и без повестки (гонка fire-and-forget SwitchSpaceAsync).
+        var pendingSwitch = _pendingSpaceSwitch;
+        if (pendingSwitch != null)
+        {
+            _pendingSpaceSwitch = null;
+            try { await pendingSwitch.ConfigureAwait(false); }
+            catch (Exception ex) { Logger.Warn($"Memory: pending space switch failed: {ex.Message}", "Memory"); }
+        }
+        // Повестка читается до любого early return — блок <meeting_agenda>
+        // обязан быть в промпте на КАЖДОМ ходе (AutoRecall=false, recall-таймаут,
+        // недоступная память — неважно).
+        long? mid = null;
+        MemoryMeeting? meeting = null;
+        var agenda = "";
+        if (store != null)
+        {
+            try
+            {
+                mid = _currentMemoryMeetingId;
+                meeting = mid != null ? store.GetMeeting(mid.Value) : null;
+                agenda = meeting?.Agenda.Trim() ?? "";
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Memory: meeting read failed: {ex.Message}", "Memory");
+            }
+        }
+        // BB-083: авто-роутер пространств решает ДО recall — переключение
+        // меняет scope памяти/встреч этой же реплики; блок пространства
+        // (<space_playbook>/<thread_goal>/NDA-правила) идёт в системный промпт.
+        var spaceBlock = await ApplySpaceRoutingAndPromptAsync(queryText, ct).ConfigureAwait(false);
         // Этап в карточке — только при реальном поиске, не вместо любого ожидания.
         if (MeetingSearch != null && Config.Memory.MeetingSearchEnabled &&
             !string.IsNullOrWhiteSpace(queryText))
@@ -4496,6 +5136,13 @@ public partial class App : Application
                     $"extra={budgets.ExtraSearchTokens} clamped={budgets.Clamped} " +
                     $"builtinTools={BuiltinToolsAvailable}", "Memory");
         var prompt = meetingBlock.Length > 0 ? meetingBlock + "\n\n" + baseSystemPrompt : baseSystemPrompt;
+        // 2.58.0: <meeting_agenda> — безусловный блок (как <thread_goal>): план
+        // встречи из Pre-call Brief обязан быть виден агенту с первого хода,
+        // даже при выключенном AutoRecall/упавшем recall.
+        var agendaPrefix = MeetingAgendaBlock.PrefixFor(agenda);
+        if (agendaPrefix.Length > 0)
+            prompt = agendaPrefix + prompt;
+        if (spaceBlock.Length > 0) prompt = spaceBlock.TrimEnd() + "\n\n" + prompt;
         // §6 аудита 16.10: действующий уровень интенсивности всегда в контексте —
         // чат отвечает на вопрос о настройке фактом, а не догадкой.
         var statusLine = MemoryPrompts.IntensityStatusLine(
@@ -4534,19 +5181,6 @@ public partial class App : Application
         if (store == null || !Config.Memory.Enabled)
             return (StatusBlock(RecallStepState.Disabled) + "\n" + prompt + statusLine, meetingHits);
 
-        long? mid = null;
-        MemoryMeeting? meeting = null;
-        var agenda = "";
-        try
-        {
-            mid = _currentMemoryMeetingId;
-            meeting = mid != null ? store.GetMeeting(mid.Value) : null;
-            agenda = meeting?.Agenda.Trim() ?? "";
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn($"Memory: meeting read failed: {ex.Message}", "Memory");
-        }
         var useMemory = meeting?.UseMemory ?? (mid == null && Config.Memory.DefaultUseMemory);
         // WriteMemory активна ⇒ модель знает формат директив. SaveMode=off — писать нельзя.
         var writeMemory = (meeting?.WriteMemory ?? (mid == null && Config.Memory.DefaultWriteMemory)) &&
@@ -4561,7 +5195,6 @@ public partial class App : Application
             {
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 linked.CancelAfter(MemoryRecallTimeoutMs);
-                var projId = Config.Memory.ActiveProjectId;
                 // Бюджеты (настройки памяти): обычный ответ получает
                 // AutoRecallBudgetTokens (8000), а явная просьба «все/полный
                 // список» — плюс ExtraSearchBudgetTokens и без лимита по числу
@@ -4572,15 +5205,9 @@ public partial class App : Application
                 // бюджет сразу. С инструментами остаток остаётся tool-loop.
                 var budget = budgets.MemoryTokens +
                     (wantsAll && !BuiltinToolsAvailable ? budgets.ExtraSearchTokens : 0);
-                var hits = await recall.RecallAsync(new MemoryRecallQuery(
-                    queryText,
-                    Scope: projId.HasValue ? MemoryScopeType.Project : null,
-                    ScopeId: projId,
-                    MeetingId: mid,
-                    // Лимит фактов снимает сам recall при полносписочном
-                    // запросе (QueryWantsFullList); здесь — обычная настройка.
-                    MaxItems: Config.Memory.RecallMaxItems,
-                    MaxTokens: budget), linked.Token,
+                var hits = await RecallMemoryForChatAsync(queryText,
+                    Config.Memory.RecallMaxItems, budget, scope: null, person: null,
+                    linked.Token, explicitSearch: false,
                     trace: t => Logger.Info($"MEMDIAG rid={autoRid} recall " +
                         $"q=\"{(queryText.Length > 120 ? queryText[..120] + "…" : queryText)}\" " +
                         $"ftsCandidates={t.FtsCandidates} vectorCandidates={t.VectorCandidates} " +
@@ -4618,12 +5245,6 @@ public partial class App : Application
                             ? $"{id}:{h.Score:F3}{(h.Why.Length > 0 ? "[" + h.Why + "]" : "")}"
                             : id.ToString())),
                     "Memory");
-                // Повестка из Pre-call Brief — первой строкой блока, до hits.
-                if (agenda.Length > 0)
-                    block = string.IsNullOrWhiteSpace(block)
-                        ? $"<memory_context>\nПовестка встречи: {agenda}\n</memory_context>"
-                        : block.Replace("<memory_context>\n",
-                                        $"<memory_context>\nПовестка встречи: {agenda}\n");
                 if (!string.IsNullOrWhiteSpace(block))
                     prompt = block + "\n\n" + prompt;
             }
@@ -4642,8 +5263,14 @@ public partial class App : Application
         }
 
         prompt = StatusBlock(memoryState) + "\n" + prompt;
+        // Идентичность Buddy (кто ты и где работаешь, проактивность инструментов,
+        // дословность памяти) — на сборке, до правил записи памяти: действует и на
+        // пользовательские промпты, миграция редакций пресетов не нужна.
+        prompt += "\n\n" + BuiltinPrompts.BuddyIdentitySection;
         if (writeMemory)
             prompt += MemoryRulesPromptSuffix;
+        if (writeMemory || BuiltinToolsAvailable)
+            prompt += "\n" + MemoryPrompts.MetadataRules;
         // Встроенные инструменты доступны модели всегда (без внешнего MCP):
         // без инструкции модель не знает, что можно дочитать память сама.
         if (BuiltinToolsAvailable)
@@ -4886,7 +5513,7 @@ public partial class App : Application
                 // иначе контекст не сжимается до конца встречи.
                 var res = await ContextSummarizer.AskWithBudgetRetryAsync(
                     budget => ApiClient.AskAsync(prompt,
-                        ContextSummarizer.SystemPrompt, budget,
+                        ApplyVoiceSessionContextToPrompt(ContextSummarizer.SystemPrompt), budget,
                         new List<ChatMessage>(), CancellationToken.None,
                         background: true),
                     Math.Min(ContextSummarizer.DefaultMaxTokens, Config.Advanced.MaxResponseTokens),
@@ -4967,6 +5594,13 @@ public partial class App : Application
             _overlay?.MarkFailed(pair, TT("L_Answer_NoRetry", "Повтор недоступен"), DateTime.Now, 0);
             return;
         }
+        // «LLM выкл» мог включиться уже ПОСЛЕ исходного ответа/ошибки — повтор
+        // в LLM не отправляем; метка пузыря та же, что у речевого пути (6448).
+        if (Config.Ui.LlmDisabled)
+        {
+            _overlay?.MarkAnswered(pair, T("L_LlmDisabledMark"), DateTime.Now, 0);
+            return;
+        }
         _overlay?.ReopenForRetry(pair);
         _overlay?.SetWaitingText(pair, TT("L_Answer_Waiting", "Отправляю вопрос…"));
         _ = Task.Run(async () => await RunManualAskAsync(pair, args.Text, args.IsScreen,
@@ -5000,13 +5634,18 @@ public partial class App : Application
     private const string MemoryRulesPromptSuffix =
         "\n\nПРАВИЛА ПАМЯТИ:\n" +
         "- Если собеседник ЯВНО просит запомнить/внести в память/обновить факт — добавь в САМОЕ НАЧАЛО ответа директиву: " +
-        "[[MEMORY_ADD]]краткий факт[[/MEMORY_ADD]], для правки: " +
-        "[[MEMORY_UPDATE]]старый факт→новый факт[[/MEMORY_UPDATE]], для забывания: " +
+        "[[MEMORY_ADD type=\"…\" status=\"…\" space=\"…\" person=\"…\"]]запись[[/MEMORY_ADD]], для правки: " +
+        "[[MEMORY_UPDATE type=\"…\" status=\"…\" space=\"…\" person=\"…\"]]старая запись→новая запись[[/MEMORY_UPDATE]], для забывания: " +
         "[[MEMORY_FORGET]]факт[[/MEMORY_FORGET]].\n" +
+        "- Значения атрибутов выбирай по МЕТАДАННЫМ ПАМЯТИ. Пропускай person, если человек не назван; многоточия в примере — не значения.\n" +
         "- Каждая директива — ОДИН факт. По умолчанию не более 2 директив за ответ; если пользователь " +
         "ЯВНО просит запомнить несколько фактов сразу — выдай директиву на КАЖДЫЙ из них (до 20 за ответ), " +
         "ничего не теряя и не прося повторить. НИКОГДА не повторяй директиву в следующих ответах — " +
         "один раз выдал, дальше хранилище само.\n" +
+        "- Текст директивы — ДОСЛОВНЫЕ слова пользователя: сохраняй отрицания («нельзя», «не», " +
+        "«нет», «never»), имена, числа, даты, адреса, диагнозы, аллергии и дозировки лекарств " +
+        "как сказано; ЗАПРЕЩЕНО смягчать, эвфемизировать и перефразировать " +
+        "(«нельзя острую еду» ≠ «определённую еду»).\n" +
         "- В блоке <memory_context> уже подгружены известные факты: если факт (или та же мысль другими словами) " +
         "уже там — директиву НЕ выдавай вообще.\n" +
         "- Директивы скрыты от пользователя: НИКОГДА не повторяй их текст, слово «MEMORY_» и «записал/запомнил» " +
@@ -5070,7 +5709,8 @@ public partial class App : Application
 
         try
         {
-            var applied = await new MemoryWriter(store, Logger, MemoryConsolidator as MemoryConsolidator)
+            var applied = await new MemoryWriter(store, Logger, MemoryConsolidator as MemoryConsolidator,
+                    activeProjectSource: () => Config.Memory.ActiveProjectId)
                 .ApplyAsync(dirs, CurrentMeetingId, ct);
             if (applied.Count > 0)
             {
@@ -5324,6 +5964,10 @@ public partial class App : Application
                 foreach (var (item, key, fb) in _trayItems) item.Text = TT(key, fb);
             // Статус/плашка пустого состояния пишутся как .Text (не DynamicResource) — пересчитываем.
             RefreshOverlayStatus();
+            // Чип пространства/подсказка закрепа/субтитры тредов — тоже императивные
+            // (OverlayWindow.Spaces.ApplySpaceState): без повторного пуша снимок,
+            // собранный на старом UiText.Lang, оставляет «Авто · Общий чат» в en UI.
+            _ = RefreshOverlaySpaceStateAsync();
             Logger?.Info($"Language applied: {lang}", "UI");
         }
         catch (Exception ex)
@@ -5334,6 +5978,14 @@ public partial class App : Application
 
     /// <summary>Локализованная строка по ключу (для статусов из кода). Фолбэк — сам ключ.</summary>
     public string T(string key) => Current.TryFindResource(key) as string ?? key;
+
+    /// <summary>
+    /// Тайминги стадий голосового оборота из VoiceWindow (без изменения App.Voice.cs):
+    /// VoiceWindow вызывает этот метод при завершении хода; пилюля в OverlayWindow
+    /// рисуется через её Dispatcher. stt/llm/tts — секунды (null = стадия не измерена).
+    /// </summary>
+    public void ReportVoiceStageTimings(double? sttSec, double? llmSec, double? ttsSec, string source) =>
+        _overlay?.UpdateStageTimings(sttSec, llmSec, ttsSec, source);
 
     public void ApplyLiveConfigChanges()
     {
@@ -5418,6 +6070,12 @@ public partial class App : Application
             McpHttp = null;
         }
         if (McpChat != null) _ = McpChat.RefreshServersAsync();
+
+        // Применение окна и смена голосового транспорта без перезапуска приложения.
+        ApplyVoiceConfigChanges();
+        // Telegram-бот: рестарт со свежим токеном/политиками или останов
+        // (Enabled=false). Сам внутри fire-and-forget и no-op при пустом токене.
+        StartOrReloadTelegramBot();
         Logger.Debug("Live config applied", "Config");
     }
 
@@ -5481,6 +6139,9 @@ public partial class App : Application
                     break;
                 case "memtoggle":
                     ToggleMeetingMemory();
+                    break;
+                case "voice":
+                    ToggleVoiceWindow();
                     break;
             }
         });
@@ -5612,8 +6273,11 @@ public partial class App : Application
             if (!buffer.Flush(out var wav, out var info) || wav.Length == 0) return;
             // Тот же путь, что у чанков VAD в MainLoop: очередь + пульс маркера в оверлее.
             // Info нужна только loopback-ветке (диаризация по стриму) — для mic default.
+            // Окно — по исходному info (до diar-сдвига): дедуп голосовой сессии сверяет
+            // wall-clock «когда звучало», а не момент флаша.
+            var (wStart, wEnd) = ChunkWallWindow(buffer, info, wav.Length);
             var diarInfo = source == "loopback" ? ToDiarStreamInfo(info) : default;
-            if (writer.TryWrite(new ChunkItem(wav, source, diarInfo)))
+            if (writer.TryWrite(new ChunkItem(wav, source, diarInfo, wStart, wEnd)))
             {
                 Logger.Info($"Pause flush: {wav.Length} bytes [{source}]", "Loop");
                 _overlay?.PulseChunkMarker();
@@ -5671,7 +6335,11 @@ public partial class App : Application
                             var txt = tab > 0 ? line[(tab + 1)..] : line;
                             if (txt.Length == 0) continue;
                             var sent = Encoding.UTF8.GetBytes($"BTX:{src}:{txt}");
-                            if (writer.TryWrite(new ChunkItem(sent, src)))
+                            // Инъекция — «звучит прямо сейчас»: окно = текущий тик,
+                            // чтобы дедуп голосовой сессии мог её подавить (приёмка
+                            // voice-suppression через тот же BTX-канал).
+                            var injNow = Environment.TickCount64;
+                            if (writer.TryWrite(new ChunkItem(sent, src, default, injNow, injNow)))
                                 Logger.Info($"SpeechInject [{src}]: '{txt.Substring(0, Math.Min(50, txt.Length))}'", "Loop");
                         }
                     }
@@ -5858,7 +6526,7 @@ public partial class App : Application
         else
             _overlay?.SetTokensDetailed(false, _tokenLedger.MeetingTokens,
                 _tokenLedger.MeetingPromptTokens, _tokenLedger.MeetingCompletionTokens,
-                _tokenLedger.BackgroundTokens);
+                _tokenLedger.BackgroundTokens, usageEstimated: _tokenLedger.UsageUnknown);
     }
 
     // Иконка трея из встроенного ресурса (лого дизайнера). tray.ico объявлена как <Resource>,
@@ -5923,9 +6591,19 @@ public partial class App : Application
         var clearHistoryItem = trayItem("L_Tray_ClearHistory", "Очистить историю", (s, e) =>
         {
             Logger.Debug("Tray: Clear history", "UI");
-            _overlay?.ClearHistory();
+            // Полный «новый чат» как у кнопки-корзины шапки: чат, счётчики,
+            // встреча, контекст Omni. ClearHistory внутри ResetConversation.
+            Dispatcher.Invoke(ResetConversation);
         });
         var memoryItem = trayItem("L_Tray_Memory", "Память", (s, e) => { Logger.Debug("Tray: Open memory center", "UI"); Dispatcher.Invoke(OpenMemoryCenter); });
+        var voiceItem = trayItem("L_Tray_Voice", "Голосовой режим", (s, e) => { Logger.Debug("Tray: Toggle voice window", "UI"); Dispatcher.Invoke(ToggleVoiceWindow); });
+        // «Вернуть окно Omni»: активен только когда голосовая сессия идёт,
+        // а её окно спрятано/свёрнуто (иначе возвращать нечего).
+        var showOmniItem = trayItem("L_Tray_ShowOmni", "Показать голосовое окно Omni", (s, e) =>
+        {
+            Logger.Info("Tray: show Omni voice window", "UI");
+            Dispatcher.Invoke(ShowVoiceWindow);
+        });
         var exitItem = trayItem("L_Tray_Exit", "Выход", (s, e) => { Logger.Info("Tray: Exit requested", "UI"); Shutdown(); });
 
         menu.Items.Add(showItem);
@@ -5935,6 +6613,8 @@ public partial class App : Application
         menu.Items.Add(logsItem);
         menu.Items.Add(meetingsItem);
         menu.Items.Add(memoryItem);
+        menu.Items.Add(voiceItem);
+        menu.Items.Add(showOmniItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(pauseAudioItem);
         menu.Items.Add(pauseLlmItem);
@@ -5942,6 +6622,12 @@ public partial class App : Application
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(exitItem);
         TrayIcon.ContextMenuStrip = menu;
+        menu.Opening += (_, _) =>
+        {
+            // Пункт «Показать окно Omni» активен только при живой сессии и
+            // недоступном взгляду окне — иначе в нём нет смысла.
+            showOmniItem.Enabled = IsVoiceWindowAway() && _voiceSession?.IsActive == true;
+        };
         TrayIcon.DoubleClick += (s, e) => { Logger.Debug("Tray: Double-click → show", "UI"); ShowOverlay(); };
     }
 
@@ -6012,15 +6698,19 @@ public partial class App : Application
                 if (AudioEngine.TryGetChunk(out var wav, out var chunkInfo))
                 {
                     // Info — уже в шкале diar-стрима (baseline вычтен здесь, у enqueue):
-                    // воркер и IdentifyRange работают с item.Info напрямую.
-                    var item = new ChunkItem(wav, "loopback", ToDiarStreamInfo(chunkInfo));
+                    // воркер и IdentifyRange работают с item.Info напрямую. Окно
+                    // «когда звучало» считаем ДО сдвига по исходному chunkInfo.
+                    var (wStart, wEnd) = AudioBuffer != null
+                        ? ChunkWallWindow(AudioBuffer, chunkInfo, wav.Length) : (0, 0);
+                    var item = new ChunkItem(wav, "loopback", ToDiarStreamInfo(chunkInfo), wStart, wEnd);
                     gotChunk = chunkChannel.Writer.TryWrite(item);
                     if (gotChunk) { totalEnqueued++; Logger.Info($"Chunk #{totalEnqueued} [loopback] enqueued: {wav.Length} bytes", "Loop"); _overlay?.PulseChunkMarker(); }
                     else { totalDropped++; Logger.Warn($"Chunk dropped (queue full): {wav.Length} bytes", "Loop"); }
                 }
-                if (!gotChunk && MicAudioBuffer != null && AudioEngine.TryGetMicChunk(out var micWav))
+                if (!gotChunk && MicAudioBuffer != null && AudioEngine.TryGetMicChunk(out var micWav, out var micInfo))
                 {
-                    var item = new ChunkItem(micWav, "mic");
+                    var (wStart, wEnd) = ChunkWallWindow(MicAudioBuffer, micInfo, micWav.Length);
+                    var item = new ChunkItem(micWav, "mic", default, wStart, wEnd);
                     gotChunk = chunkChannel.Writer.TryWrite(item);
                     if (gotChunk) { totalEnqueued++; Logger.Info($"Chunk #{totalEnqueued} [mic] enqueued: {micWav.Length} bytes", "Loop"); _overlay?.PulseChunkMarker(); }
                     else { totalDropped++; Logger.Warn($"Mic chunk dropped: {micWav.Length} bytes", "Loop"); }
@@ -6060,12 +6750,38 @@ public partial class App : Application
         Logger.Info($"MainLoop: stopped. Uptime: {uptime:hh\\:mm\\:ss}, chunks enqueued: {totalEnqueued}", "Loop");
     }
 
+    /// <summary>Wall-clock окно «когда реально звучало аудио чанка» в TickCount64.
+    /// Строится по абсолютным индексам ChunkInfo и живой привязке буфера
+    /// (LastSampleTicks ↔ PushedSamples): wav покрывает [WavStartSample, EmitSample),
+    /// поэтому ticks(s) = lastTicks − (pushed − s)·1000/rate.
+    /// Почему не момент pop'а: VAD-чанк эмитится с задержкой (постролл/тишина),
+    /// и голос Omni мог играть внутри этой задержки — окно должно описывать
+    /// захваченный звук, а не момент, когда его достали из буфера. Именно оно
+    /// решает «вошёл ли чанк в сессию/воспроизведение», а не позиция воркера.
+    /// Метаданные недоступны (WavStartSample&lt;0 или длинна=0) → (0,0) «неизвестное»:
+    /// гейт такое пропускает — нет скрытого молчания без привязки.</summary>
+    private (long StartTicks, long EndTicks) ChunkWallWindow(AudioBuffer buffer, ChunkInfo info, int wavBytes)
+    {
+        var rate = info.SampleRate > 0 ? info.SampleRate : (Config?.Audio?.SampleRate ?? 16000);
+        if (info.WavStartSample < 0 || wavBytes <= 44)
+            return (0, 0);
+        var pushed = buffer.PushedSamples;
+        var lastTicks = buffer.LastSampleTicks;
+        if (lastTicks <= 0 || pushed <= 0) return (0, 0);
+        var start = lastTicks - (pushed - info.WavStartSample) * 1000L / rate;
+        var end = lastTicks - (pushed - info.EmitSample) * 1000L / rate;
+        if (end < start) end = start;
+        return (start, end);
+    }
+
+
     private async Task WorkerLoopAsync(System.Threading.Channels.ChannelReader<ChunkItem> reader,
         System.Threading.Channels.ChannelWriter<AnswerJob> answerWriter, CancellationToken ct)
     {
         Logger.Info("WorkerLoop (STT): started", "Worker");
         var lastConnectionError = DateTime.MinValue;
         var totalProcessed = 0;
+        var voiceSuppressed = 0; // чанки, отброшенные гейтом дедупа голосовой сессии
         var startedAt = DateTime.Now;
 
         try
@@ -6074,6 +6790,37 @@ public partial class App : Application
             {
                 try
                 {
+                    // Дедуп с голосовой сессией Omni ДО любых вычислений (STT/журнал/LLM):
+                    // окно чанка — когда он реально звучал, а не когда дошла очередь.
+                    // mic: интервал «сессия слушала» закрывает дубль зеркаленной речи;
+                    // loopback: подавляется только голос Omni (интервал + LoopbackGateTailMs).
+                    var gateSrc = chunkItem.Source == "mic" ? VoiceAudioSource.Microphone
+                        : chunkItem.Source == "loopback" ? VoiceAudioSource.SystemLoopback
+                        : (VoiceAudioSource?)null;
+                    var voiceMirror = false;
+                    if (gateSrc != null && !_voiceIngestionGate.ShouldIngestMainChunk(
+                            gateSrc.Value, chunkItem.CapturedStartTicks, chunkItem.CapturedEndTicks,
+                            Config.Voice.LoopbackGateTailMs, Environment.TickCount64))
+                    {
+                        // Транспорт без серверной транскрипции входа (AIMLAPI:
+                        // input_transcription_not_supported — проверено
+                        // voice-bench 2026-11-25 на gemini-3.8-live): зеркалить
+                        // на сессию нечему → подавленный mic-чанк идёт своим
+                        // STT, но ТОЛЬКО транскриптом (без LLM-задачи: вопрос
+                        // юзера голосом отвечает сама Omni; ответ, которому
+                        // нужен LLM, приходит делегированным [Voice]-запросом).
+                        // Иначе слова юзера пропадали из ленты и журнала на всю
+                        // сессию — дефект 2.48.0.
+                        voiceMirror = chunkItem.Source == "mic"
+                            && _voiceSession?.EmitsInputTranscription == false;
+                        if (!voiceMirror)
+                        {
+                            voiceSuppressed++;
+                            Logger.Info($"[voice-suppress] {chunkItem.Source} chunk dropped (gate): window={chunkItem.CapturedStartTicks}-{chunkItem.CapturedEndTicks}", "Worker");
+                            continue;
+                        }
+                        Logger.Info($"[voice-suppress] mic chunk mirrored as transcript (no input transcription): window={chunkItem.CapturedStartTicks}-{chunkItem.CapturedEndTicks}", "Worker");
+                    }
                     totalProcessed++;
                     var chunkStart = DateTime.Now;
                     var wav = chunkItem.Wav;
@@ -6264,7 +7011,8 @@ public partial class App : Application
                           ?? (diarizer != null && diarizer.StreamEpoch == _lastLoopbackSpeakerEpoch
                               ? _lastLoopbackSpeakerId : null)
                         : null;
-                    var label = source == "mic" ? TT("L_Label_Mic", "[Микрофон]") : (speakerId != null ? $"[{speakerId}]" : TT("L_Label_Speaker", "[Динамик]"));
+                    var label = voiceMirror ? TT("L_Label_OmniUser", "[Omni · Вы]")
+                        : source == "mic" ? TT("L_Label_Mic", "[Микрофон]") : (speakerId != null ? $"[{speakerId}]" : TT("L_Label_Speaker", "[Динамик]"));
                     // Если markedText начинается с метки спикера '[S<цифра>…]'
                     // (внутричанковая разметка этого чанка ИЛИ склеенная через
                     // агрегатор), внешнюю метку доминанта не дублируем. Проверка
@@ -6278,7 +7026,7 @@ public partial class App : Application
                     // «LLM выкл» (чистый транскрибатор): пузырь сразу без блока ответа — ни строки
                     // «ожидание», ни пометок, и задача в LLM-очередь не ставится вовсе.
                     bool llmOff = Config.Ui.LlmDisabled;
-                    var pair = _overlay?.AddSendingItem(labeledText, audioSeconds, chunkStart, sttStart, sttEnd, sttMs, transcriptOnly: llmOff, speakerId: speakerId);
+                    var pair = _overlay?.AddSendingItem(labeledText, audioSeconds, chunkStart, sttStart, sttEnd, sttMs, transcriptOnly: llmOff || voiceMirror, speakerId: speakerId);
                     // Караоке-лента: та же реплика, но БЕЗ метки — роль по каналу
                     // ([Микрофон] → "user", динамик → "question"). Фильтрация Show* — внутри PushLine.
                     // При опознанном спикере префиксуем текст: «S1: …»; у
@@ -6287,12 +7035,45 @@ public partial class App : Application
                         source != "mic" && speakerId != null && !hasInnerMarkup ? $"{speakerId}: {text}" : markedText);
                     // Краш-журнал: та же роль, БЕЗ фильтров Show* — реплика на диске сразу.
                     // speaker сохраняется отдельным полем jsonl; внутричанковые метки — в тексте.
-                    AppendJournalWithMemory(source == "mic" ? "user" : "question", markedText, speaker: speakerId);
+                    // Зеркало mic-речи живой сессии — источник «omni» (как у
+                    // серверной транскрипции OnVoiceTurnCompleted); эхо-досылку
+                    // текста в сессию подавляем — аудио юзера там уже звучало.
+                    AppendJournalWithMemory(source == "mic" ? "user" : "question", markedText,
+                        speaker: speakerId, source: voiceMirror ? "omni" : null,
+                        suppressVoiceEcho: voiceMirror, sttChannel: source);
                     await Dispatcher.InvokeAsync(() =>
                     {
                         RefreshOverlayStatus();
                         _overlay?.SetTimelineState(TimelineState.Idle);
                     });
+
+                    // BB-081: команда запуска Omni распознаётся только здесь — из
+                    // ФИНАЛЬНОЙ реплики собственного mic-канала основного STT
+                    // (после Clean/агрегации, до веток LLM-выкл/паузы и до отброса
+                    // «оверлей закрыт»: запуск исполняется и без видимого пузыря).
+                    // Loopback, речь Omni и дубли сессии отсечены источником/гейтом
+                    // выше; «мик выкл»/«запись на паузе»/CaptureMic=false закрывает
+                    // строгий канальный гейт CanAcceptFromMainStt — mic-текст тогда
+                    // может попасть сюда только тест-инъекцией/хвостом буфера и
+                    // командой не считается (идёт обычным путём в буфер/LLM).
+                    // Команда в LLM не уходит — исход подставляется ответом.
+                    // Зеркало mic-речи сессии без серверной транскрипции входа
+                    // (voiceMirror): дальше по коду идти НЕЛЬЗЯ — реплика уже
+                    // показана/записана транскриптом, а её задача LLM-ответа
+                    // принадлежит самой Omni (делегированный [Voice]-запрос).
+                    // Иначе main-LLM отвечал бы на слова юзера второй раз
+                    // параллельно с Omni (дубль-ответ + лишняя строка «answer»
+                    // в журнале + трата токенов); а voice-launch команда,
+                    // сказанная при живой Omni-сессии, переключала бы её дважды
+                    // (здесь + голосовой командой сессии).
+                    if (voiceMirror)
+                        continue;
+
+                    if (VoiceModeLaunchCommand.CanAcceptFromMainStt(
+                            source, Config.Audio.CaptureMic, Config.Ui.MicMuted, IsPaused)
+                        && TryHandleVoiceLaunchCommand(text, pair))
+                        continue;
+
 
                     if (pair == null) continue; // оверлей закрыт
                     Logger.Info($"Overlay emitted [{source}] chunk #{totalProcessed} pre_llm_ms={(DateTime.Now - chunkStart).TotalMilliseconds:F0}", "Worker");
@@ -6347,7 +7128,7 @@ public partial class App : Application
         catch (OperationCanceledException) { Logger.Info("WorkerLoop: cancelled", "Worker"); }
 
         var uptime = DateTime.Now - startedAt;
-        Logger.Info($"WorkerLoop (STT): stopped. Uptime: {uptime:hh\\:mm\\:ss}, processed: {totalProcessed}", "Worker");
+        Logger.Info($"WorkerLoop (STT): stopped. Uptime: {uptime:hh\\:mm\\:ss}, processed: {totalProcessed}, voice-suppressed: {voiceSuppressed}", "Worker");
     }
 
     // ── Answer-воркер: отвечает LLM'ом на задачи из очереди и подставляет ответ в свой пузырь. ──
@@ -6441,7 +7222,7 @@ public partial class App : Application
                             _overlay?.ShowMultiAgent(pair, visible);
                             // Караоке: агрегированный ответ агентов одной строкой-ответом.
                             _karaoke?.PushLine("answer", string.Join("\n", visible.Select(r => r.Text)));
-                            AppendJournalWithMemory("answer", string.Join("\n", visible.Select(r => r.Text)));
+                            AppendJournalWithMemory("answer", string.Join("\n", visible.Select(r => r.Text)), source: "main");
                             totalAnswered++;
                             await Dispatcher.InvokeAsync(() => _overlay?.SetTimelineState(TimelineState.Received)); // зелёный: агенты ответили
                         }
@@ -6465,6 +7246,7 @@ public partial class App : Application
                     var (sysPrompt, meetingHits) = await BuildSystemPromptWithMemoryAsync(Config.Advanced.SystemPrompt, job.Text, act);
                     sysPrompt = ApplyContextToPrompt(sysPrompt, plan?.SummaryBlock,
                         ctx?.State.EarlyContextDropped ?? false, AskPurpose.BackgroundSpeech);
+                    sysPrompt = ApplyVoiceSessionContextToPrompt(sysPrompt);
                     var ctxSt = ctx?.State;
                     _overlay?.SetContextInfo(ctxSt?.SummaryInFlight == true
                         ? TT("L_ContextSummarizing", "Обновляю контекст…")
@@ -6479,17 +7261,26 @@ public partial class App : Application
                     var attachmentRoute = await BuildAttachmentRouteSafeAsync(job.Text, plan, act);
                     var attachments = attachmentRoute?.Payload;
                     var immediateAttachmentAnswer = attachmentRoute?.ImmediateAnswer;
+                    // Реплики самого пользователя с микрофона («включи голосовой режим»,
+                    // «добавь голосовую команду…») идут через единый tool-loop с BuddyTools.
+                    // Речь собеседника из loopback НИКОГДА не получает доступ к инструментам хоста.
+                    var isMicUser = string.Equals(job.Source, "mic", StringComparison.Ordinal);
+                    var micMcpAnswer = (immediateAttachmentAnswer == null && isMicUser)
+                        ? await TryMcpChatAnswerAsync(job.Text, sysPrompt, plan?.Tail, attachments, act,
+                            requestId: req != null ? "req-" + req.RequestId : null, bubble: pair)
+                        : null;
                     var askResult = immediateAttachmentAnswer != null
                         ? new AskResult(immediateAttachmentAnswer, 0, 0, 0)
-                        : await ApiClient.AskAsync(labeledText, sysPrompt, Config.Advanced.MaxResponseTokens, plan != null ? new List<ChatMessage>(plan.Tail) : SnapshotLegacyHistory(), act,
-                            stream ? (Action<string>)(d =>
-                            {
-                                gotDelta = true;
-                                _overlay?.AppendAnswerDelta(pair, d);
-                                _karaoke?.AppendToStreamLine(streamId, d);
-                            }) : null,
-                            attachmentsContext: attachments);
-                    // Memory-директивы: применить (тост) и вырезать до финала стрим-строки —
+                        : micMcpAnswer != null
+                            ? ConvertMcpAnswerToAskResult(micMcpAnswer)
+                            : await ApiClient.AskAsync(labeledText, sysPrompt, Config.Advanced.MaxResponseTokens, plan != null ? new List<ChatMessage>(plan.Tail) : SnapshotLegacyHistory(), act,
+                                stream ? (Action<string>)(d =>
+                                {
+                                    gotDelta = true;
+                                    _overlay?.AppendAnswerDelta(pair, d);
+                                    _karaoke?.AppendToStreamLine(streamId, d);
+                                }) : null,
+                                attachmentsContext: attachments);
                     // сырой текст с [[MEMORY_*]] уже мог отстримиться в ленту.
                     var mem = await ProcessMemoryDirectivesAsync(askResult?.Content, act);
                     var answer = mem.Clean;
@@ -6525,8 +7316,13 @@ public partial class App : Application
                         }
                         QaLogger?.Log(labeledText, answer!, "OK", job.SttMs, askMs, job.AudioSeconds, Config.Api.ChatModel);
                         _overlay?.MarkAnswered(pair, answer!, askEnd, askMs);
+                        // Пилюля таймингов стадий (2.54.0): STT-время есть только у
+                        // голосовых job; у текстовых/файловых — просто LLM.
+                        _overlay?.UpdateStageTimings(
+                            job.SttMs > 0 ? job.SttMs / 1000.0 : null,
+                            askMs / 1000.0, null, "Чат");
                         if (!gotDelta) _karaoke?.PushLine("answer", answer!);
-                        AppendJournalWithMemory("answer", answer!); // финальный текст — и при стриминге, и без
+                        AppendJournalWithMemory("answer", answer!, source: "main"); // финальный текст — и при стриминге, и без
                         await Dispatcher.InvokeAsync(() => { pair.PastMeetingHits = meetingHits; _overlay?.SetTimelineState(TimelineState.Received); UpdateTokenDisplay(); }); // §7: ссылки-источники + зелёный статус
                         // Контекст встречи параллельно легаси-истории: пара в хвост,
                         // состояние в sidecar, фоновая сводка по расписанию плана.
@@ -6803,6 +7599,12 @@ public partial class App : Application
             // и на разрушении диспетчера бросают NRE → DispatcherUnhandledException
             // метит сессию как crash, а юзер видит «падение» при выходе.
             try { _overlay?.Close(); } catch { /* не мешаем выходу */ }
+            // Голосовая сессия: глушим с дедлайном 2с (OnExit синхронный).
+            TeardownVoiceSession();
+            // Telegram-бот: останавливаем до смерти диспетчера и движков —
+            // long-poll цикл мог держать фоновые задачи с обратными вызовами в App.
+            try { StopTelegramBotAsync().Wait(TimeSpan.FromSeconds(3)); }
+            catch (Exception ex) { Logger?.Warn($"Telegram bot stop on exit: {ex.Message}", "Telegram"); }
 
             _watchdog?.Dispose();
             _mainLoopCts?.Cancel();
@@ -6812,6 +7614,12 @@ public partial class App : Application
 
             HotkeyManager?.Dispose();
             Logger?.Debug("HotkeyManager disposed", "App");
+
+            try { _browserClient?.Dispose(); } // убивает наш managed-браузер (свой user-data-dir)
+            catch (Exception ex) { Logger?.Warn($"Browser client dispose failed: {ex.Message}", "App"); }
+
+            try { _desktopController?.Dispose(); }
+            catch (Exception ex) { Logger?.Warn($"Desktop controller dispose failed: {ex.Message}", "App"); }
 
             AudioEngine?.Dispose();
             Logger?.Debug("AudioEngine disposed", "Audio");
@@ -6909,7 +7717,8 @@ public partial class App : Application
 
 // Info: метаданные чанка. Для loopback — уже сдвинутые в шкалу diar-стрима (см. ToDiarStreamInfo),
 // для mic — default (диаризация по mic не работает).
-internal readonly record struct ChunkItem(byte[] Wav, string Source, ChunkInfo Info = default);
+internal readonly record struct ChunkItem(byte[] Wav, string Source, ChunkInfo Info = default,
+    long CapturedStartTicks = 0, long CapturedEndTicks = 0);
 
 // Задача ответа LLM: STT-воркер кладёт сюда после показа вопроса, answer-воркер отвечает
 // и подставляет ответ в Pair (тот самый пузырь). Развязка STT↔LLM (транскрипция «рекой»).

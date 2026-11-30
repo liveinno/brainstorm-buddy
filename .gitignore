@@ -82,12 +82,12 @@ testaudios/*_transcript.txt
 memory.txt
 2026-10-*_transcript.txt
 
+# ===== Prod-only private/tooling ignores (kept from prod) =====
 # Local release instructions, evidence and private work notes
 /.release-private/
 /AGENTS.md
 /.omp/RULES.md
 /SESSION_LOG_*.md
 /BACKLOG_LOCAL.md
-
 # локальные скриншоты (не для публикации)
 pdf_imgs/

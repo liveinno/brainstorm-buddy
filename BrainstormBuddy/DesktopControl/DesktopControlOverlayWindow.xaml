@@ -1,0 +1,104 @@
+<Window x:Class="BrainstormBuddy.DesktopControl.DesktopControlOverlayWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        Focusable="False"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        FontFamily="{DynamicResource UiFontFamily}"
+        Title="BrainstormBuddy Desktop Control">
+
+    <!-- BB-082: прозрачная рамка-подсветка вокруг управляемого окна + пилюля
+         статуса. Через WM_NCHITTEST всё кроме StopButton возвращает
+         HTTRANSPARENT — окно на 100% click-through, кликабельна только
+         кнопка «Стоп (Esc)». WDA_EXCLUDEFROMCAPTURE + WS_EX_NOACTIVATE
+         ставятся в code-behind на SourceInitialized. -->
+    <Window.Resources>
+        <Style x:Key="StopButtonStyle" TargetType="Button">
+            <Setter Property="Foreground" Value="#ffffff"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Padding" Value="10,4"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                CornerRadius="10"
+                                Background="#d0342c"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#ef4444"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#a81f1f"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="40"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <!-- Пилюля статуса: «● Агент управляет окном: <Title>» + красный Стоп.
+             Сидит в верхней полосе, центрируется по горизонтали. -->
+        <Border x:Name="PillPanel"
+                Grid.Row="0"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Top"
+                Margin="0,4,0,0"
+                CornerRadius="15"
+                Padding="10,4"
+                Background="{DynamicResource PanelBrush}"
+                BorderBrush="{DynamicResource InputBorderBrush}"
+                BorderThickness="1">
+            <Border.Effect>
+                <DropShadowEffect Color="#80000000" BlurRadius="12" ShadowDepth="1" Opacity="0.9"/>
+            </Border.Effect>
+            <StackPanel Orientation="Horizontal">
+                <Ellipse Width="8" Height="8"
+                         VerticalAlignment="Center"
+                         Fill="{DynamicResource AccentBrush}"/>
+                <TextBlock VerticalAlignment="Center"
+                           Margin="7,0,10,0"
+                           FontSize="12"
+                           Foreground="{DynamicResource TextBrush}">
+                    <Run Text="Агент управляет окном: "/><Run x:Name="WindowTitleRun" Text="—"/><Run x:Name="ActionRun" Text=""/>
+                </TextBlock>
+                <Button x:Name="StopButton"
+                        Style="{StaticResource StopButtonStyle}"
+                        Content="Стоп (Esc)"/>
+            </StackPanel>
+        </Border>
+
+        <!-- Свечение-рамка вокруг целевого окна: 3px акцент + мягкая тень.
+             Плавающая полоса сверху отводит место пилюле (Grid.Row=1). -->
+        <Border x:Name="FrameBorder"
+                Grid.Row="1"
+                Margin="0,0,0,0"
+                BorderThickness="3"
+                CornerRadius="6"
+                BorderBrush="{DynamicResource AccentBrush}">
+            <Border.Effect>
+                <DropShadowEffect Color="#b06f8cff" BlurRadius="18" ShadowDepth="0" Opacity="0.85"/>
+            </Border.Effect>
+        </Border>
+    </Grid>
+</Window>

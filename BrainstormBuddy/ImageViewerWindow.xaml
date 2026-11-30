@@ -5,6 +5,7 @@
         ResizeMode="CanResize" ShowInTaskbar="False" Topmost="True"
         MinWidth="360" MinHeight="280"
         Title="BrainstormBuddy Image Viewer" Opacity="0"
+        AutomationProperties.AutomationId="ImageViewerWindow"
         Loaded="OnLoaded" KeyDown="OnKeyDown">
 
     <Window.Resources>
@@ -93,13 +94,16 @@
                 <TextBlock x:Name="FileNameText" VerticalAlignment="Center"
                            FontSize="14" FontWeight="Medium" Foreground="{DynamicResource TextBrightBrush}"
                            TextTrimming="CharacterEllipsis" Margin="0,0,120,0"
+                           AutomationProperties.AutomationId="FileNameText"
                            ToolTip="{Binding RelativeSource={RelativeSource Self}, Path=Text}"/>
                 <TextBlock x:Name="CounterText" VerticalAlignment="Center"
                            HorizontalAlignment="Center"
+                           AutomationProperties.AutomationId="CounterText"
                            FontSize="12" Foreground="{DynamicResource TextMutedBrush}"/>
                 <Button x:Name="CloseBtn" Style="{StaticResource ViewerIconBtn}"
                         Width="36" Height="36"
                         HorizontalAlignment="Right" VerticalAlignment="Center"
+                        AutomationProperties.AutomationId="CloseBtn"
                         Click="OnCloseClick" ToolTip="Esc">
                     <ContentControl Content="{DynamicResource IconClose}" Width="14" Height="14"/>
                 </Button>
@@ -111,11 +115,14 @@
                  кнопкой, двойной клик — Fit. Картинка не заходит под панели. -->
             <Grid Grid.Row="1" x:Name="Viewport" ClipToBounds="True"
                   Background="{DynamicResource BgDarkerBrush}"
+                  AutomationProperties.AutomationId="Viewport"
                   MouseLeftButtonDown="OnViewportMouseDown" MouseLeftButtonUp="OnViewportMouseUp"
                   MouseMove="OnViewportMouseMove" MouseWheel="OnViewportMouseWheel"
                   SizeChanged="OnViewportSizeChanged"
                   Cursor="SizeAll">
-                <Image x:Name="Picture" Stretch="Uniform" RenderTransformOrigin="0,0"
+                <Canvas>
+                <Image x:Name="Picture" Stretch="None" RenderTransformOrigin="0,0"
+                       AutomationProperties.AutomationId="Picture"
                        Visibility="Collapsed">
                     <Image.RenderTransform>
                         <TransformGroup>
@@ -124,9 +131,11 @@
                         </TransformGroup>
                     </Image.RenderTransform>
                 </Image>
+                </Canvas>
                 <!-- Плейсхолдер отсутствующего оригинала (ТЗ §4). -->
                 <StackPanel x:Name="UnavailablePanel" VerticalAlignment="Center"
-                            HorizontalAlignment="Center" Visibility="Collapsed">
+                            HorizontalAlignment="Center" Visibility="Collapsed"
+                            AutomationProperties.AutomationId="UnavailablePanel">
                     <TextBlock Text="{DynamicResource L_ImgUnavailable}" FontSize="14"
                                Foreground="{DynamicResource TextMutedBrush}"/>
                 </StackPanel>
@@ -138,20 +147,25 @@
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center"
                             VerticalAlignment="Center">
                     <Button x:Name="FitBtn" Style="{StaticResource ViewerTextBtn}"
+                            AutomationProperties.AutomationId="FitBtn"
                             Content="{DynamicResource L_ImgFit}" Click="OnFitClick"/>
                     <Button x:Name="OneToOneBtn" Style="{StaticResource ViewerTextBtn}"
+                            AutomationProperties.AutomationId="OneToOneBtn"
                             Content="100%" Click="OnOneToOneClick" Margin="6,0,0,0"/>
                     <Button x:Name="ZoomOutBtn" Style="{StaticResource ViewerIconBtn}"
                             Width="32" Height="32"
+                            AutomationProperties.AutomationId="ZoomOutBtn"
                             Click="OnZoomOutClick" Margin="14,0,0,0">
                         <Path Data="{DynamicResource GeoImgMinus}" Stroke="{DynamicResource TextBrightBrush}"
                               StrokeThickness="2" Width="14" Height="14" Stretch="Uniform"/>
                     </Button>
                     <TextBlock x:Name="ZoomText" VerticalAlignment="Center" Width="52"
                                TextAlignment="Center" FontSize="13"
+                               AutomationProperties.AutomationId="ZoomText"
                                Foreground="{DynamicResource TextMutedBrush}" Text="100%"/>
                     <Button x:Name="ZoomInBtn" Style="{StaticResource ViewerIconBtn}"
                             Width="32" Height="32"
+                            AutomationProperties.AutomationId="ZoomInBtn"
                             Click="OnZoomInClick">
                         <Path Data="{DynamicResource GeoImgPlus}" Stroke="{DynamicResource TextBrightBrush}"
                               StrokeThickness="2" Width="14" Height="14" Stretch="Uniform"/>

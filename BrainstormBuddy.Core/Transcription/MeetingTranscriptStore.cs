@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using BrainstormBuddy.Memory;
 
 namespace BrainstormBuddy.Transcription;
 
@@ -21,6 +22,9 @@ public sealed class MeetingJournalLine
     /// Реплика без текста, но с ImageIds — полноценная (картинки без вопроса).
     /// Отсутствует в старых файлах → null.</summary>
     [JsonPropertyName("imgs")] public string[]? ImageIds { get; set; }
+    /// <summary>Источник реплики: «omni» — голосовая сессия Omni, «main» —
+    /// основной LLM-агент. Отсутствует в старых файлах → null (метка «ИИ»).</summary>
+    [JsonPropertyName("src")] public string? Source { get; set; }
 }
 
 /// <summary>Метаданные встречи (sidecar &lt;id&gt;.meta.json) + производные для списка в UI.</summary>
@@ -33,7 +37,11 @@ public sealed class MeetingInfo
     public int LineCount { get; set; }
     public string FirstLine { get; set; } = "";
     public string Summary { get; set; } = "";
-    /// <summary>Завершённые части и незавершённый ответ AI-резюме для продолжения после ошибки.</summary>
+    /// <summary>Осмысленное название встречи: мгновенный фолбэк из первой
+    /// содержательной реплики, позже переписывается авто-титулом LLM
+    /// (MemoryJobHandlers.PushJournalTitle → SetTitle). Пусто = голая дата.
+    /// Отсутствует в старых sidecar → пустая строка.</summary>
+    public string Title { get; set; } = "";
     public string? SummaryCheckpointJson { get; set; }
     /// <summary>Сериализованный MeetingContextState (BrainstormBuddy.Context):
     /// накопительная сводка + прогресс фоновой сводки встречи. Переживает
@@ -50,17 +58,55 @@ public sealed class MeetingInfo
     /// <summary>Бейдж «📎 N» — устаревший текстовый вариант; UI рисует векторную
     /// скрепку (GeoPaperclip) + AttachmentCount. Оставлен как источник числа.</summary>
     [JsonIgnore] public string ListAttachments => AttachmentCount > 0 ? $"📎 {AttachmentCount}" : "";
+
+    /// <summary>Строка 1 списка: осмысленный титул, иначе дата (старое поведение).</summary>
+    [JsonIgnore] public string DisplayTitle =>
+        !string.IsNullOrWhiteSpace(Title) ? Title : ListTitle;
+
+    /// <summary>Строка 2 списка: дата · длительность · реплик · вложения.</summary>
+    [JsonIgnore] public string MetaLine
+    {
+        get
+        {
+            var clip = AttachmentCount > 0 ? $" · 📎 {AttachmentCount}" : "";
+            return $"{ListTitle} · {DurationText} · {UiText.Tr("реплик", "lines")}: {LineCount}{clip}";
+        }
+    }
+
+    /// <summary>Строка 3 списка: превью первой реплики — только если отличается
+    /// от титула (иначе дубль одной и той же строки подряд).</summary>
+    [JsonIgnore] public string PreviewLine
+    {
+        get
+        {
+            if (string.IsNullOrWhiteSpace(FirstLine)) return "";
+            var fl = FirstLine.Length > 120 ? FirstLine[..120] + "…" : FirstLine;
+            return !string.IsNullOrWhiteSpace(Title)
+                && fl.StartsWith(Title, StringComparison.OrdinalIgnoreCase) ? "" : fl;
+        }
+    }
+
+    /// <summary>Есть ли отдельная строка превью (привязка видимости в XAML).</summary>
+    [JsonIgnore] public bool HasPreview => PreviewLine.Length > 0;
+
+    [JsonIgnore] public string DurationText
+    {
+        get
+        {
+            var d = LastLineAt - StartedAt;
+            return d.TotalHours >= 1
+                ? UiText.Tr($"{(int)d.TotalHours} ч {d.Minutes} мин", $"{(int)d.TotalHours} h {d.Minutes} min")
+                : UiText.Tr($"{Math.Max(0, (int)d.TotalMinutes)} мин", $"{Math.Max(0, (int)d.TotalMinutes)} min");
+        }
+    }
+
     [JsonIgnore] public string ListTitle => StartedAt.ToString("dd.MM.yyyy HH:mm");
     [JsonIgnore] public string ListSubtitle
     {
         get
         {
-            var d = LastLineAt - StartedAt;
-            var dur = d.TotalHours >= 1
-                ? UiText.Tr($"{(int)d.TotalHours} ч {d.Minutes} мин", $"{(int)d.TotalHours} h {d.Minutes} min")
-                : UiText.Tr($"{Math.Max(0, (int)d.TotalMinutes)} мин", $"{Math.Max(0, (int)d.TotalMinutes)} min");
             var tail = string.IsNullOrEmpty(FirstLine) ? "" : $" · {FirstLine}";
-            return $"{dur} · {UiText.Tr("реплик", "lines")}: {LineCount}{tail}";
+            return $"{DurationText} · {UiText.Tr("реплик", "lines")}: {LineCount}{tail}";
         }
     }
 }
@@ -142,7 +188,7 @@ public sealed class MeetingTranscriptStore
     /// пустой text без imageIds по-прежнему пропускается. messageId — стабильный id
     /// сообщения для image_links и восстановления прерванной отправки.</summary>
     public void Append(string role, string text, string? speaker = null,
-        string? messageId = null, string[]? imageIds = null)
+        string? messageId = null, string[]? imageIds = null, string? source = null)
     {
         if (string.IsNullOrWhiteSpace(text) && (imageIds == null || imageIds.Length == 0)) return;
         try
@@ -158,6 +204,7 @@ public sealed class MeetingTranscriptStore
                     Ts = now.ToString("HH:mm:ss"),
                     Role = role,
                     Text = trimmed,
+                    Source = source,
                     Speaker = speaker,
                     MessageId = messageId,
                     ImageIds = imageIds is { Length: > 0 } ? imageIds : null
@@ -175,6 +222,16 @@ public sealed class MeetingTranscriptStore
                 info.LineCount++;
                 if (info.FirstLine.Length == 0 && trimmed.Length > 0)
                     info.FirstLine = trimmed.Replace("\r", " ").Replace('\n', ' ');
+                // Мгновенный фолбэк-титул из первой содержательной пользовательской
+                // реплики: встреча в истории сразу названа по теме, а не голой датой,
+                // ещё до ответа LLM. Не затирает ни ручной, ни LLM-титул и не
+                // placeholder, уже проставленный другим путём.
+                if (info.Title.Length == 0 && trimmed.Length > 0
+                    && (role == "user" || role == "question"))
+                {
+                    var t = FallbackTitle(trimmed);
+                    if (t.Length > 0) info.Title = t;
+                }
                 WriteMetaLocked(info);
             }
         }
@@ -190,7 +247,12 @@ public sealed class MeetingTranscriptStore
     {
         if (_currentPath != null)
             return _currentId!;
+        return CreateNewFileLocked();
+    }
 
+    /// <summary>Создание файла новой встречи. Вызывается строго под _lock.</summary>
+    private string CreateNewFileLocked()
+    {
         // Первая запись встречи — создаём файл, имя = момент старта.
         _currentStart = DateTime.Now;
         _lastLineAt = _currentStart;
@@ -218,6 +280,72 @@ public sealed class MeetingTranscriptStore
         return id;
     }
 
+    /// <summary>
+    /// BB-083 «возврат к прошлому треду»: переключить live-журнал на существующий
+    /// файл. Следующие Append допишутся в конец ТОГО ЖЕ .jsonl (не перезаписывают
+    /// и не создают файл-сироту); sidecar продолжает счётчики с накопленных.
+    /// Возвращает id возобновлённой встречи или null — путь вне папки meetings/
+    /// либо не .jsonl (файл ещё не созданный Append пойдёт обычным путём, стор
+    /// его НЕ привяжет — сироты не рождаются, файл создаётся на месте старого).
+    /// </summary>
+    public string? ResumeJournal(string journalPath)
+    {
+        if (string.IsNullOrWhiteSpace(journalPath)) return null;
+        try
+        {
+            lock (_lock)
+            {
+                var full = Path.GetFullPath(journalPath);
+                var dir = Path.GetDirectoryName(full);
+                // Принимаем только журналы своей папки: чужой путь — это не
+                // встреча этого стора, привязывать его как «текущую» нельзя.
+                if (!string.Equals(dir?.TrimEnd(Path.DirectorySeparatorChar,
+                        Path.AltDirectorySeparatorChar), _dir, StringComparison.OrdinalIgnoreCase))
+                    return null;
+                if (!full.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase))
+                    return null;
+
+                var id = Path.GetFileNameWithoutExtension(full);
+                if (!File.Exists(full))
+                {
+                    // Журнал ещё не существует (тред только создан): создаём
+                    // пустой файл + sidecar, чтобы встреча не висела сиротой.
+                    _currentStart = DateTime.Now;
+                    _lastLineAt = _currentStart;
+                    _currentId = id;
+                    _currentPath = full;
+                    _currentInfo = new MeetingInfo
+                    {
+                        Id = id, JournalPath = full,
+                        StartedAt = _currentStart, LastLineAt = _currentStart
+                    };
+                    File.WriteAllText(full, "", new UTF8Encoding(true));
+                    WriteMetaLocked(_currentInfo);
+                    return id;
+                }
+
+                // Восстанавливаем meta: sidecar есть → берём его счётчики/титул,
+                // нет → сканируем журнал (LineCount/FirstLine/LastLineAt).
+                var info = LoadInfo(id) ?? ScanJournal(full) ?? new MeetingInfo
+                {
+                    Id = id, JournalPath = full,
+                    StartedAt = File.GetCreationTime(full),
+                    LastLineAt = File.GetLastWriteTime(full)
+                };
+                info.Id = id;
+                info.JournalPath = full;
+
+                _currentId = id;
+                _currentPath = full;
+                _currentInfo = info;
+                _currentStart = info.StartedAt;
+                _lastLineAt = info.LastLineAt;
+                return id;
+            }
+        }
+        catch { return null; }
+    }
+
     /// <summary>Сохранить резюме и его прогресс, не откатывая состояние живой встречи.</summary>
     public void SaveInfo(MeetingInfo info)
     {
@@ -230,15 +358,148 @@ public sealed class MeetingTranscriptStore
                 info.LastLineAt = live.LastLineAt;
                 info.FirstLine = live.FirstLine;
                 info.ContextStateJson = live.ContextStateJson;
+                // Титул: старые данные вызывающего не должны затереть уже
+                if (string.IsNullOrWhiteSpace(info.Title)
+                    || MemoryMeetingTitleHelper.IsPlaceholderTitle(info.Title)
+                    || MemoryMeetingTitleHelper.IsGenericThreadTitle(info.Title))
+                    info.Title = live.Title;
             }
             WriteMeta(info);
             if (live != null)
             {
                 live.Summary = info.Summary;
+                live.Title = info.Title;
                 live.SummaryCheckpointJson = info.SummaryCheckpointJson;
             }
         }
     }
+
+    /// <summary>Проставить осмысленный титул встрече в sidecar. Тихий no-op для
+    /// пустого/placeholder-титула и неизвестной встречи. Живой встрече пишет в
+    /// _currentInfo (SaveInfo его не перетрёт — Title копируется из live).</summary>
+    public void SetTitle(string meetingId, string? title)
+    {
+        if (string.IsNullOrWhiteSpace(meetingId)) return;
+        var t = title?.Trim() ?? "";
+        if (t.Length == 0) return;
+        // Мусорный автотитул («Тред 2026-...», «Новый тред») не пишем в sidecar —
+        // иначе он навсегда перекроет умный титул (2.61.0, §4.4).
+        if (MemoryMeetingTitleHelper.IsPlaceholderTitle(t)
+            || MemoryMeetingTitleHelper.IsGenericThreadTitle(t)) return;
+        try
+        {
+            lock (_lock)
+            {
+                MeetingInfo? info;
+                if (_currentInfo != null && _currentInfo.Id == meetingId)
+                    info = _currentInfo;
+                else
+                {
+                    info = LoadInfo(meetingId);
+                    if (info == null) return;
+                }
+                info.Title = t;
+                WriteMetaLocked(info);
+            }
+        }
+        catch { /* sidecar best-effort */ }
+    }
+
+    /// <summary>Sidecar одной встречи; при отсутствии/битом meta — скан журнала.</summary>
+    public MeetingInfo? LoadInfo(string meetingId)
+    {
+        try
+        {
+            var meta = Path.Combine(_dir, meetingId + ".meta.json");
+            if (File.Exists(meta))
+            {
+                var info = JsonSerializer.Deserialize<MeetingInfo>(File.ReadAllText(meta));
+                if (info != null)
+                {
+                    info.Id = meetingId;
+                    if (string.IsNullOrEmpty(info.JournalPath))
+                        info.JournalPath = Path.Combine(_dir, meetingId + ".jsonl");
+                    return info;
+                }
+            }
+            var journal = Path.Combine(_dir, meetingId + ".jsonl");
+            return File.Exists(journal) ? ScanJournal(journal) : null;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// Быстрый локальный заголовок из первой реплики: срезаем служебные
+    /// префиксы ([tg], [secret]…), приветствия/пустяки и многоточие; режем по
+    /// первой точке/переводу строки и по словам (≤7 слов, ≤90 символов).
+    /// Пусто = осмысленной темы нет.
+    /// </summary>
+    public static string FallbackTitle(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        var s = text.Trim();
+        // Служебные теги-префиксы: [tg] [img] [secret] (в начале, может быть несколько).
+        while (s.Length > 0 && s[0] == '[')
+        {
+            var close = s.IndexOf(']');
+            if (close <= 0 || close > 24) break;
+            s = s[(close + 1)..].TrimStart();
+        }
+        // Типовые «пустые» вступления — не тема встречи. Цикл: «привет, как
+        // дела? Тема» — каждый проход снимает один префикс-пустяк.
+        for (var pass = 0; pass < 3 && s.Length > 0; pass++)
+        {
+            var low = s.ToLowerInvariant();
+            var stripped = false;
+            foreach (var g in _greetingPrefixes)
+                if (low.StartsWith(g, StringComparison.Ordinal))
+                {
+                    s = s[g.Length..].TrimStart(' ', ',', '.', '!', '?', '—', '-', ':', '¿');
+                    stripped = true;
+                    break;
+                }
+            if (stripped) continue;
+            // «как дела?» / «how are you?» — вопрос-пустяк после приветствия.
+            if (low.StartsWith("как дела", StringComparison.Ordinal)
+                || low.StartsWith("как ты", StringComparison.Ordinal)
+                || low.StartsWith("how are you", StringComparison.Ordinal)
+                || low.StartsWith("how's it", StringComparison.Ordinal))
+            {
+                var cut = s.IndexOfAny(_sentenceBreaks);
+                if (cut < 0) return "";
+                s = s[(cut + 1)..].TrimStart(' ', ',', '.', '!', '?', '—', '-', ':');
+                continue;
+            }
+            break;
+        }
+        if (s.Length == 0) return "";
+        // Первая осмысленная «фраза» (до точки/восклицания/вопроса/новой строки).
+        var end = s.IndexOfAny(_sentenceBreaks);
+        var head = end > 0 && end < 90 ? s[..end] : s;
+        head = head.Trim().TrimEnd(',', ';', ':');
+        if (head.Length == 0) return "";
+        // Режем по словам (≤7) и символам (≤90), без обрыва слова с «…».
+        var words = head.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length == 0) return "";
+        var joined = string.Join(' ', words.Take(7));
+        if (joined.Length > 90)
+        {
+            joined = joined[..90];
+            var sp = joined.LastIndexOf(' ');
+            if (sp > 30) joined = joined[..sp];
+            joined = joined.TrimEnd(' ', ',', ';', ':', '.') + "…";
+        }
+        // Мусор-фильтр: титул из 1-2 букв или сплошной пунктуации не титул.
+        return joined.Any(char.IsLetterOrDigit) && joined.Count(char.IsLetterOrDigit) >= 3
+            ? joined : "";
+    }
+
+    private static readonly char[] _sentenceBreaks = { '.', '!', '?', '\n', '\r' };
+    private static readonly string[] _greetingPrefixes =
+    {
+        "привет", "здравствуй", "добрый день", "добрый вечер", "доброе утро",
+        "как дела", "hello", "hi ", "hey ", "good morning", "good evening",
+    };
 
     /// <summary>Сохранить состояние контекста встречи (сводка+прогресс) в sidecar
     /// текущей встречи. Best-effort: ошибка диска не должна ронять пайплайн.</summary>
@@ -303,11 +564,24 @@ public sealed class MeetingTranscriptStore
             {
                 try
                 {
-                    var info = JsonSerializer.Deserialize<MeetingInfo>(File.ReadAllText(f));
+                    var raw = File.ReadAllText(f);
+                    var info = JsonSerializer.Deserialize<MeetingInfo>(raw);
                     if (info == null) continue;
                     info.Id = Path.GetFileName(f)[..^".meta.json".Length];
                     if (string.IsNullOrEmpty(info.JournalPath) || !File.Exists(info.JournalPath))
                         info.JournalPath = Path.Combine(_dir, info.Id + ".jsonl");
+                    // Backfill ТОЛЬКО для legacy-sidecar (формат до поля Title):
+                    // заголовок из первой осмысленной реплики user/question —
+                    // answer-реплики титулом не становятся. Sidecar текущего
+                    // формата с пустым Title пропускаем: живой Append уже
+                    // попробовал каждую реплику и осознанно оставил титул пустым
+                    // (answer-only встреча) — иначе FirstLine ответа модели
+                    // превратился бы в фальшивый заголовок. Файл не перезаписываем.
+                    if (string.IsNullOrWhiteSpace(info.Title) && IsLegacySidecar(raw))
+                    {
+                        var ft = TitleSeedFromJournal(info.JournalPath);
+                        if (ft.Length > 0) info.Title = ft;
+                    }
                     list.Add(info);
                     known.Add(info.Id);
                 }
@@ -372,6 +646,18 @@ public sealed class MeetingTranscriptStore
         return lines;
     }
 
+    /// <summary>BB-083: синоним ReadLines для кода тредов — прочитать реплики
+    /// существующего журнала (битые строки пропускаются, файл-в-работе читается
+    /// без блокировки writer'а).</summary>
+    public List<MeetingJournalLine> ReadEntries(string journalPath)
+        => ReadLines(journalPath);
+
+    /// <summary>BB-083: асинхронное чтение реплик журнала для LoadThread —
+    /// то же построчное чтение, что ReadLinesAsync, под именем контракта тредов.</summary>
+    public Task<List<MeetingJournalLine>> ReadEntriesAsync(string journalPath,
+        CancellationToken ct = default)
+        => ReadLinesAsync(journalPath, ct);
+
     /// <summary>Асинхронный список встреч: тот же LoadAll, но на пуле потоков —
     /// перечисление каталога и парсинг sidecar'ов не держат UI-поток.</summary>
     public Task<List<MeetingInfo>> LoadAllAsync(CancellationToken ct = default) =>
@@ -412,9 +698,11 @@ public sealed class MeetingTranscriptStore
         var sb = new StringBuilder();
         foreach (var l in lines)
         {
+            // Источник уточняет автора: «omni»/«main» → «Omni»/«Основной LLM»,
+            // старые строки без src → прежняя метка роли («ИИ»/«Вы»/…).
             var label = l.Role == "question" && !string.IsNullOrEmpty(l.Speaker)
                 ? l.Speaker
-                : RoleLabel(l.Role);
+                : RoleLabel(l.Role, l.Source);
             sb.Append('[').Append(l.Ts).Append("] ").Append(label).Append(": ");
             if (!string.IsNullOrEmpty(l.Text))
                 sb.Append(l.Text);
@@ -435,11 +723,16 @@ public sealed class MeetingTranscriptStore
     private static string ShortImageId(string imageId) =>
         imageId.Length <= 12 ? imageId : imageId[..12] + "…";
 
-    public static string RoleLabel(string role) => role switch
+    public static string RoleLabel(string role, string? source = null) => role switch
     {
         "question" => UiText.Tr("Собеседник", "Interviewer"),
         "user" => UiText.Tr("Вы", "You"),
-        "answer" => UiText.Tr("ИИ", "AI"),
+        "answer" => source switch
+        {
+            "omni" => "Omni",
+            "main" => UiText.Tr("Основной LLM", "Main LLM"),
+            _ => UiText.Tr("ИИ", "AI"),
+        },
         _ => role
     };
 
@@ -454,6 +747,7 @@ public sealed class MeetingTranscriptStore
                 System.Globalization.DateTimeStyles.None, out var p) ? p : File.GetCreationTime(path);
             var info = new MeetingInfo { Id = id, JournalPath = path, StartedAt = started, LastLineAt = started };
             string? lastTs = null;
+            var titleSeed = "";
             foreach (var raw in File.ReadLines(path))
             {
                 try
@@ -464,15 +758,70 @@ public sealed class MeetingTranscriptStore
                     if (info.FirstLine.Length == 0 && !string.IsNullOrEmpty(l.Text))
                         info.FirstLine = l.Text.Replace("\r", " ").Replace('\n', ' ');
                     if (!string.IsNullOrEmpty(l.Ts)) lastTs = l.Ts;
+                    // Зачаток титула — только из реплик user/question, как в
+                    // живом Append: ответы модели заголовком не становятся.
+                    if (titleSeed.Length == 0
+                        && (l.Role == "user" || l.Role == "question"))
+                    {
+                        var ft = FallbackTitle(l.Text);
+                        if (ft.Length > 0) titleSeed = ft;
+                    }
                 }
                 catch { }
             }
             if (lastTs != null && DateTime.TryParseExact(lastTs, "HH:mm:ss", null,
                     System.Globalization.DateTimeStyles.None, out var t))
                 info.LastLineAt = started.Date + t.TimeOfDay;
+            // Старый журнал без sidecar: фолбэк-титул из первой осмысленной
+            // реплики user/question — чтобы список истории показывал тему,
+            // а не голую дату; answer-only журнал титула не получает.
+            if (info.Title.Length == 0)
+                info.Title = titleSeed;
             return info;
         }
+
         catch { return null; }
+    }
+
+    /// <summary>Sidecar формата ДО поля Title (2.8–2.55): в JSON нет ключа
+    /// "Title". Только таким файлам разрешён backfill заголовка — sidecar
+    /// текущего формата с пустым Title уже прошёл живую попытку Append
+    /// (user/question → FallbackTitle) и пуст он осознанно.</summary>
+    private static bool IsLegacySidecar(string rawJson)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(rawJson);
+            return !doc.RootElement.TryGetProperty("Title", out _);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>Первая осмысленная реплика user/question журнала как заголовок
+    /// (FallbackTitle уже внутри). answer-реплики и реплики без темы
+    /// (приветствия, мусор) пропускаются. Пусто = титула в журнале нет.
+    /// Используется только для backfill'а legacy-sidecar'ов: читает файл до
+    /// первой подходящей строки, обычно несколько строк.</summary>
+    private static string TitleSeedFromJournal(string journalPath)
+    {
+        try
+        {
+            if (!File.Exists(journalPath)) return "";
+            foreach (var raw in File.ReadLines(journalPath))
+            {
+                try
+                {
+                    var l = JsonSerializer.Deserialize<MeetingJournalLine>(raw);
+                    if (l == null || (l.Role != "user" && l.Role != "question"))
+                        continue;
+                    var ft = FallbackTitle(l.Text);
+                    if (ft.Length > 0) return ft;
+                }
+                catch { /* битая строка — идём дальше */ }
+            }
+        }
+        catch { /* файл недоступен — титула нет */ }
+        return "";
     }
 
     private void WriteMetaLocked(MeetingInfo info)

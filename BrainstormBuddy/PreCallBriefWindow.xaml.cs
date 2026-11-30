@@ -1,3 +1,5 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using BrainstormBuddy.Memory;
@@ -33,6 +35,12 @@ public partial class PreCallBriefWindow : Window
     private long? _projectId;
     private CancellationTokenSource? _cts;
     private bool _loaded;
+    // BB-083: чипы пространств («Общий чат» + сферы + проекты) — 1 клик переключает встречу.
+    private readonly ObservableCollection<SpaceChip> _spaceChips = new();
+    private ObservableCollection<DeltaLine>? _deltaLines;
+    /// <summary>Коллбэк «→ В чат»: текст вопроса в композер оверлея (W1).</summary>
+    private Action<string>? _sendToChat;
+
 
     public PreCallBriefWindow()
     {
@@ -43,12 +51,33 @@ public partial class PreCallBriefWindow : Window
     /// Подключить сервисы и загрузить бриф. <paramref name="projectId"/> —
     /// выбранный проект встречи (null → только Global scope). Вызывать ДО Show/ShowDialog.
     /// </summary>
-    public void Initialize(IMemoryStore store, IMemoryRecallService recall, long? projectId)
+    public void Initialize(IMemoryStore store, IMemoryRecallService recall, long? projectId,
+        Action<string>? sendToChat = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _recall = recall ?? throw new ArgumentNullException(nameof(recall));
         _projectId = projectId;
+        _sendToChat = sendToChat;
     }
+    // MarkdownView в шаблонах строк: подписка на клик по ссылке при появлении
+    // контейнера (как OverlayWindow.OnMarkdownViewLoaded) — buddy://settings/*
+    // и http/https/mailto через общий MarkdownLinkOpener.
+    private readonly HashSet<Controls.MarkdownView> _linkedViews = new();
+
+    private void OnMarkdownViewLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Controls.MarkdownView mv) return;
+        if (!_linkedViews.Add(mv)) return;
+        mv.LinkClicked += (_, args) => MarkdownLinkOpener.Open(args.Url);
+    }
+
+
+    /// <summary>
+    /// BB-083: пространство, выбранное пользователем чипом (null → «Общий чат»).
+    /// Инициализируется аргументом <see cref="Initialize"/>, меняется чипами —
+    /// вызывающий читает его вместо исходного projectId после «Начать встречу».
+    /// </summary>
+    public long? SelectedProjectId => _projectId;
 
     /// <summary>
     /// true, если окно закрыто кнопкой «Начать встречу». Немодальный Show() не даёт
@@ -73,12 +102,123 @@ public partial class PreCallBriefWindow : Window
         set => WriteMemoryCheck.IsChecked = value;
     }
 
+    /// <summary>Галочка «не показывать перед новым текстовым чатом» (→ Config.Memory).</summary>
+    public bool SkipForTextChat => SkipForTextChatCheck?.IsChecked == true;
+
     protected override async void OnContentRendered(EventArgs e)
     {
         base.OnContentRendered(e);
+        // 2.58.0: галочка «не показывать перед новым текстовым чатом» — из конфига.
+        try { SkipForTextChatCheck.IsChecked = App.Current?.Config?.Memory?.SkipPreCallBriefForTextChat == true; }
+        catch { /* конфиг недоступен — остаётся выключенной */ }
         if (_loaded) return;
         _loaded = true;
         await LoadBriefAsync();
+    }
+
+    /// <summary>
+    /// BB-083: клик по чипу пространства — переключает пространство встречи и
+    /// перезагружает бриф (факты/открытые пункты/дельта) под новый scope.
+    /// </summary>
+    private async void OnSpaceChip(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.DataContext is not SpaceChip chip) return;
+        e.Handled = true;
+        if (_projectId == chip.ProjectId) return;
+        _projectId = chip.ProjectId;
+        BuildSpaceChips();
+        await LoadBriefAsync();
+    }
+
+    /// <summary>Чипы «Общий чат» + неархивные пространства (системные сферы и проекты).</summary>
+    private void BuildSpaceChips()
+    {
+        _spaceChips.Clear();
+        _spaceChips.Add(new SpaceChip(null, T("L_PB_GeneralChat"), _projectId is null));
+        if (_store is null) { SpaceChips.ItemsSource = _spaceChips; return; }
+        try
+        {
+            foreach (var p in _store.ListProjects(includeArchived: false)
+                         .OrderByDescending(p => p.IsSystemArea)
+                         .ThenBy(p => p.IsSystemArea ? AreaIndex(p.Name) : int.MaxValue)
+                         .ThenBy(p => p.Name))
+            {
+                var name = p.IsIsolated ? $"{p.Name} 🔒" : p.Name;
+                _spaceChips.Add(new SpaceChip(p.Id, name, _projectId == p.Id));
+            }
+        }
+        catch { /* список недоступен — остаётся только «Общий чат» */ }
+        SpaceChips.ItemsSource = _spaceChips;
+    }
+
+    /// <summary>Индекс имени в каноническом списке сфер жизни; не сфера → MaxValue.</summary>
+    private static int AreaIndex(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return int.MaxValue;
+        for (var i = 0; i < BrainstormBuddy.Memory.Spaces.SystemLifeAreas.All.Count; i++)
+            if (string.Equals(BrainstormBuddy.Memory.Spaces.SystemLifeAreas.All[i],
+                              name.Trim(), StringComparison.OrdinalIgnoreCase))
+                return i;
+        return int.MaxValue;
+    }
+
+    /// <summary>
+    /// BB-083 §3.2 «Что изменилось с прошлого раза»: по последней завершённой встрече
+    /// этого пространства — (a) новые факты/решения после неё, (b) открытые пункты,
+    /// не закрытые на ту дату и всё ещё Active, (c) саммари. Без прошлых встреч —
+    /// аккуратное «Первая встреча в этом пространстве».
+    /// </summary>
+    private void LoadDelta()
+    {
+        if (_store is null) { DeltaPanel.Visibility = Visibility.Collapsed; return; }
+        try
+        {
+            var last = _store.ListMeetings(500)
+                .Where(m => m.ProjectId == _projectId && m.EndedAtUtc is not null)
+                .OrderByDescending(m => m.StartedAtUtc)
+                .FirstOrDefault();
+
+            _deltaLines = new ObservableCollection<DeltaLine>();
+            DeltaLines.ItemsSource = _deltaLines;
+
+            if (last is null)
+            {
+                DeltaTitle.Text = T("L_PB_DeltaTitle");
+                _deltaLines.Add(new DeltaLine("•", T("L_PB_DeltaFirst"), "AccentSoftBrush"));
+                DeltaSummary.Text = "";
+                DeltaPanel.Visibility = Visibility.Visible;
+                return;
+            }
+
+            var since = last.EndedAtUtc ?? last.StartedAtUtc;
+            var scoped = _store.ListItems(status: null, limit: 4000)
+                .Where(i => _projectId is null
+                    ? i.ScopeType == MemoryScopeType.Global
+                    : i.ScopeType == MemoryScopeType.Project && i.ScopeId == _projectId)
+                .ToList();
+
+            var newFacts = scoped.Count(i => i.CreatedAtUtc > since && i.Type is not MemoryItemType.Deadline and not MemoryItemType.OpenQuestion);
+            var newOpen = scoped.Count(i => i.CreatedAtUtc > since && i.Type is MemoryItemType.Deadline or MemoryItemType.OpenQuestion);
+            var carried = scoped.Count(i => i.CreatedAtUtc <= since
+                && i.Type is MemoryItemType.Deadline or MemoryItemType.OpenQuestion
+                && i.Status == MemoryItemStatus.Active);
+
+            var lastLabel = last.EndedAtUtc!.Value.ToLocalTime().ToString("d MMM yyyy", System.Globalization.CultureInfo.CurrentUICulture);
+            DeltaTitle.Text = Lf("L_PB_DeltaSinceFmt", lastLabel, last.Title);
+            _deltaLines.Add(new DeltaLine("＋", Lf("L_PB_DeltaNewFactsFmt", newFacts), "AccentSoftBrush"));
+            if (newOpen > 0)
+                _deltaLines.Add(new DeltaLine("＋", Lf("L_PB_DeltaNewOpenFmt", newOpen), "WarnBrush"));
+            _deltaLines.Add(new DeltaLine("⟳", Lf("L_PB_DeltaCarriedFmt", carried), "WarnBrush"));
+
+            DeltaSummary.Text = last.Summary.Length > 0
+                ? (last.Summary.Length > 220 ? last.Summary[..220] + "…" : last.Summary)
+                : "";
+            DeltaPanel.Visibility = Visibility.Visible;
+        }
+        catch
+        {
+            DeltaPanel.Visibility = Visibility.Collapsed;
+        }
     }
 
     // ---------------- загрузка брифа ----------------
@@ -89,6 +229,7 @@ public partial class PreCallBriefWindow : Window
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
 
+        BuildSpaceChips();
         SubTitle.Text = T("L_PB_Loading");
         try
         {
@@ -104,6 +245,7 @@ public partial class PreCallBriefWindow : Window
             var open = LoadOpenItems();
             OpenList.ItemsSource = open.Select(it => ToRow(it, "WarnBrush")).ToList();
             OpenEmpty.Visibility = open.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            LoadDelta();
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -161,16 +303,23 @@ public partial class PreCallBriefWindow : Window
             .Take(OpenLimit)
             .ToList();
 
-    /// <summary>Active items в scope встречи: Global + (если задан) активный проект.</summary>
+    /// <summary>
+    /// Active items в scope встречи — СТРОГО: при выбранном пространстве только
+    /// его элементы (scope_type=Project AND scope_id=pid), без Global и без
+    /// чужих проектов; при «Общем чате» — только Global. 2.58.0.
+    /// </summary>
     private IEnumerable<MemoryItem> ScopedActiveItems()
     {
+        if (_projectId is { } pid)
+        {
+            foreach (var it in _store!.ListItems(MemoryScopeType.Project, pid,
+                         MemoryItemStatus.Active))
+                yield return it;
+            yield break;
+        }
         foreach (var it in _store!.ListItems(MemoryScopeType.Global, null,
                      MemoryItemStatus.Active))
             yield return it;
-        if (_projectId is { } pid)
-            foreach (var it in _store.ListItems(MemoryScopeType.Project, pid,
-                         MemoryItemStatus.Active))
-                yield return it;
     }
 
     private MemoryMeeting? LastMeeting()
@@ -229,6 +378,9 @@ public partial class PreCallBriefWindow : Window
     };
 
     private string T(string key) => App.Current?.T(key) ?? key;
+    /// <summary>Форматированная локализация: шаблон из ресурсов + аргументы.</summary>
+    private string Lf(string key, params object[] args)
+        => string.Format(System.Globalization.CultureInfo.CurrentUICulture, T(key), args);
 
     private void OnWindowKeyDown(object sender, KeyEventArgs e)
     {
@@ -254,6 +406,45 @@ public partial class PreCallBriefWindow : Window
         Close();
     }
 
+    // ---------------- действия открытых вопросов (2.58.0) ----------------
+
+    /// <summary>Перечитать список открытых пунктов после закрытия/скрытия.</summary>
+    private void RefreshOpenItems()
+    {
+        var open = LoadOpenItems();
+        OpenList.ItemsSource = open.Select(it => ToRow(it, "WarnBrush")).ToList();
+        OpenEmpty.Visibility = open.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private static MemoryItem? OpenItemOf(object sender)
+        => ((sender as FrameworkElement)?.Tag ?? (sender as FrameworkElement)?.DataContext) as MemoryItem;
+
+    /// <summary>«✓ Закрыть»: вопрос решён — Superseded, исчезает из активных.</summary>
+    private void OnOpenResolve(object sender, RoutedEventArgs e)
+    {
+        if (_store == null || OpenItemOf(sender) is not { } it) return;
+        try { _store.SetStatus(it.Id, MemoryItemStatus.Superseded); }
+        catch (Exception ex) { App.Current?.Logger?.Warn($"PreCallBrief resolve failed: {ex.Message}", LogCategory); }
+        RefreshOpenItems();
+    }
+
+    /// <summary>«→ В чат»: текст пункта уходит в композер оверлея.</summary>
+    private void OnOpenToChat(object sender, RoutedEventArgs e)
+    {
+        if (OpenItemOf(sender) is not { } it) return;
+        try { _sendToChat?.Invoke(it.Content); }
+        catch (Exception ex) { App.Current?.Logger?.Warn($"PreCallBrief to-chat failed: {ex.Message}", LogCategory); }
+    }
+
+    /// <summary>«✕»: скрыть без ответа — Invalidated, исчезает из активных.</summary>
+    private void OnOpenDismiss(object sender, RoutedEventArgs e)
+    {
+        if (_store == null || OpenItemOf(sender) is not { } it) return;
+        try { _store.SetStatus(it.Id, MemoryItemStatus.Invalidated); }
+        catch (Exception ex) { App.Current?.Logger?.Warn($"PreCallBrief dismiss failed: {ex.Message}", LogCategory); }
+        RefreshOpenItems();
+    }
+
     protected override void OnClosed(EventArgs e)
     {
         _cts?.Cancel();
@@ -267,6 +458,7 @@ public partial class PreCallBriefWindow : Window
     {
         public BriefRow(PreCallBriefWindow w, MemoryItem it, string badgeBrushKey)
         {
+            Item = it;
             TypeLabel = w.TypeLabel(it.Type);
             Content = it.Content;
             BadgeForeground = w.TryFindResource(badgeBrushKey) as Brush
@@ -276,6 +468,38 @@ public partial class PreCallBriefWindow : Window
         public string TypeLabel { get; }
         public string Content { get; }
         public Brush BadgeForeground { get; }
+        /// <summary>Исходный пункт (для действий «Закрыть/В чат/✕» строки открытых).</summary>
+        public MemoryItem Item { get; }
+    }
+
+    /// <summary>BB-083: чип пространства над списком фактов (клик = выбор пространства встречи).</summary>
+    private sealed class SpaceChip
+    {
+        public SpaceChip(long? projectId, string name, bool isSelected)
+        {
+            ProjectId = projectId;
+            Name = name;
+            IsSelected = isSelected;
+        }
+        public long? ProjectId { get; }
+        public string Name { get; }
+        public bool IsSelected { get; }
+    }
+
+    /// <summary>BB-083: строка дельт-панели — маркер + текст; MarkBrush — кисть маркера.</summary>
+    private sealed class DeltaLine
+    {
+        public DeltaLine(string mark, string text, string markBrushKey)
+        {
+            Mark = mark;
+            Text = text;
+            MarkBrush = App.Current?.TryFindResource(markBrushKey) as Brush
+                        ?? App.Current?.TryFindResource("TextBrush") as Brush
+                        ?? Brushes.LightGray;
+        }
+        public string Mark { get; }
+        public string Text { get; }
+        public Brush MarkBrush { get; }
     }
 
     // ---------------- адаптивная раскладка (спека 05 §B01) ----------------

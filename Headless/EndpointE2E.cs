@@ -36,8 +36,8 @@ public static class EndpointE2E
         int maxSec = ArgInt(rest, "--maxsec", 360);
         string engineArg = (ArgStr(rest, "--engine", "gigaam")).ToLowerInvariant();
         var modeArg = ArgStr(rest, "--modes", "fixed:1.8,adaptive");
-        string onnx = ArgStr(rest, "--onnx", "artifacts/gigaam/v2_ctc.onnx");
-        string labels = ArgStr(rest, "--labels", "tools/gigaam_export/labels.json");
+        string onnx = ArgStr(rest, "--onnx", "artifacts/gigaam-v3/" + GigaamV3CtcDecoder.ModelFileName);
+        string vocab = ArgStr(rest, "--vocab", "artifacts/gigaam-v3/" + GigaamV3CtcDecoder.VocabFileName);
         string whisperModel = ArgStr(rest, "--whisper-model",
             Path.Combine(appDataDir, "models", "ggml-large-v3-turbo-q5_0.bin"));
         string whisperAccel = ArgStr(rest, "--whisper-accel", "gpu");   // gpu (Vulkan) | cpu
@@ -83,7 +83,7 @@ public static class EndpointE2E
                 Console.WriteLine($"\n[e2e] гружу движок {eng}{(eng == "whisper" ? $" (accel={whisperAccel}, vk={vk})" : "")}…");
                 engine = eng == "whisper"
                     ? new WhisperSttEngine(whisperModel, "auto", whisperAccel, vk)
-                    : new NativeGigaamSttService(onnx, labels, SttAccel.Cpu);
+                    : new NativeGigaamV3SttService(onnx, vocab, SttAccel.Cpu);
             }
             catch (Exception ex) { Console.WriteLine($"[e2e] движок {eng} не поднялся: {ex.Message}"); continue; }
 

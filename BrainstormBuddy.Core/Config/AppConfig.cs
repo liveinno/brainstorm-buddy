@@ -54,6 +54,15 @@ public class AppConfig
 
     [JsonPropertyName("Attachments")]
     public AttachmentsConfig Attachments { get; set; } = new();
+
+    [JsonPropertyName("Voice")]
+    public VoiceConfig Voice { get; set; } = new();
+
+    [JsonPropertyName("BuddyTools")]
+    public BuddyToolsConfig BuddyTools { get; set; } = new();
+
+    [JsonPropertyName("Telegram")]
+    public TelegramConfig Telegram { get; set; } = new();
 }
 
 /// <summary>Пределы и кэш для «изображений в чате» (ТЗ .work/feature-chat-images §§5-8).</summary>
@@ -95,28 +104,32 @@ public class MultiAgentConfig
     // По умолчанию мульти-агент (ТехЛид/HR) ВЫКЛЮЧЕН — работает одиночный ассистент
     // по активному пресету (напр. «Собеседование: шпаргалка»). Включается в настройках.
     public bool Enabled { get; set; } = false;
-    public string ActiveScenarioId { get; set; } = "interview";
-    public List<ScenarioConfig> Scenarios { get; set; } = new();
-    public UserProfile UserProfile { get; set; } = new();
+    // Дефолт новых профилей (BB-081) — «ai_assistant»; явный выбор пользователя
+    // приезжает из JSON и перезатирает инициализатор при десериализации.
+    public string ActiveScenarioId { get; set; } = "ai_assistant";
+    // Встроенные сценарии сидированы в инициализаторе (AGENTS.md: дефолты в
+    // property-initializers) — new AppConfig() даёт те же 7 сценариев, что и
+    // загруженный конфиг. Явный "Scenarios" в JSON ЗАМЕНЯЕТ список целиком.
+    public List<ScenarioConfig> Scenarios { get; set; } = BuiltinScenarios();
+    // Демо-резюме по умолчанию — как у загруженного конфига (Validate подставляет
+    // то же самое при пустом Summary); явный JSON-объект заменяет его целиком.
+    public UserProfile UserProfile { get; set; } = UserProfile.CreateDefault();
 
-    public static MultiAgentConfig CreateDefaults()
+    // Канонический список встроенных сценариев (BB-081): «ai_assistant» первым —
+    // дефолт новых профилей. Используется инициализатором и ConfigLoader.Validate
+    // при досеве отсутствующих сценариев в старые конфиги.
+    internal static List<ScenarioConfig> BuiltinScenarios() => new()
     {
-        return new MultiAgentConfig
-        {
-            Enabled = false,
-            ActiveScenarioId = "interview",
-            UserProfile = UserProfile.CreateDefault(),
-            Scenarios = new List<ScenarioConfig>
-            {
-                ScenarioConfig.CreateInterview(),
-                ScenarioConfig.CreateBrainstorm(),
-                ScenarioConfig.CreateCustomerCall(),
-                ScenarioConfig.CreateCareerConsult(),
-                ScenarioConfig.CreateOneOnOne(),
-                ScenarioConfig.CreateTraining()
-            }
-        };
-    }
+        ScenarioConfig.CreateAiAssistant(),
+        ScenarioConfig.CreateInterview(),
+        ScenarioConfig.CreateBrainstorm(),
+        ScenarioConfig.CreateCustomerCall(),
+        ScenarioConfig.CreateCareerConsult(),
+        ScenarioConfig.CreateOneOnOne(),
+        ScenarioConfig.CreateTraining()
+    };
+
+    public static MultiAgentConfig CreateDefaults() => new();
 }
 
 public class ApiConfig
@@ -214,11 +227,10 @@ public class AudioConfig
     public string LoopbackDeviceId { get; set; } = string.Empty;
     public bool MicOnly { get; set; } = false;
     public bool CaptureMic { get; set; } = true;
-    // Движок распознавания: "native3" (встроенный GigaAM v3 INT8, BPE-CTC) | "native"
-    // (встроенный GigaAM v2) | "whisper" | "remote" (внешний сервер/Docker).
-    // Дефолт "native3" для чистых конфигов: модель v3 ищется в тех же местах, что v2.
-    // Существующие конфиги с "native" продолжают работать на v2 — принудительно не мигрируем.
-    // Если моделей нет (компактная установка), CreateSttEngine сам откатится на "remote".
+    // Движок распознавания: "native3" (встроенный GigaAM v3 INT8, BPE-CTC) |
+    // "whisper" | "remote" (внешний сервер/Docker). Легаси "native" (GigaAM v2)
+    // удалён: ConfigLoader при загрузке прозрачно мигрирует его в "native3".
+    // Если модели нет (компактная установка), CreateSttEngine сам откатится на Whisper/"remote".
     public string SttEngine { get; set; } = "native3";
     // Ускорение нативного движка: "cpu" (везде, дефолт) | "directml" (GPU) | "auto".
     // ВАЖНО: на слабых iGPU (Intel UHD) DirectML часто медленнее CPU — дефолт CPU.
@@ -290,6 +302,7 @@ public class UiConfig
     public bool TimelineCollapsed { get; set; } = true; // эквалайзер по умолчанию свёрнут
     public bool ShowTimingLine { get; set; } = false;         // тех-строка rec/STT/LLM у ответа
     public bool ShowQuestionTimingLine { get; set; } = false; // тех-метки STT/OCR/аудио у вопроса (точка-статус + mono-строка)
+    public bool ShowVoiceStageTimings { get; set; } = true; // строка таймингов стадий (STT/LLM/TTS, сек) в главном окне
     public bool ShowSessionStats { get; set; } = true; // строка «Токены за встречу / Контекст / часы» в футере оверлея
     public bool OnboardingDone { get; set; } = false;   // визард первого старта показан
     public string Language { get; set; } = "ru";
@@ -394,17 +407,24 @@ public class HotkeysConfig
     public string AskMemory { get; set; } = "Ctrl+Shift+M";
     // Memory ON/OFF: быстрый тогл UseMemory для текущей встречи + дефолт для новых.
     public string MemoryToggle { get; set; } = "Ctrl+Shift+G";
+    // Голосовой режим (Cloud Omni / VoiceWindow): открыть или скрыть компактное голосовое окно.
+    public string ToggleVoiceWindow { get; set; } = "Ctrl+Shift+V";
 }
 
 public class AdvancedConfig
 {
-    public string SystemPrompt { get; set; } =
+    // Текст промпта «из коробки» до появления пресетов (BB-081): выделен в константу,
+    // чтобы загрузчик/SettingsViewModel могли отличить НЕТРОНУТЫЙ дефолт нового
+    // профиля (тогда активируем пресет «ИИ-ассистент») от осознанного текста
+    // пользователя (никогда не перезаписываем).
+    public const string DefaultSystemPrompt =
         "Ты — скрытый ассистент кандидата на техническом собеседовании. " +
         "Отвечай СРАЗУ и КОРОТКО (1-3 предложения) готовым текстом, который кандидат может произнести. " +
         "ЗАПРЕЩЕНО: рассуждать вслух, описывать свой анализ, упоминать теги [Динамик]/[Микрофон]/[secret], задавать вопросы, писать мета-комментарии. " +
         "Теги — только метка источника: [Динамик]=вопрос интервьюера, [Микрофон]=реплика кандидата, [secret]=личное указание. " +
         "На любой вопрос давай прямой ответ на русском. " +
         "Если решил молчать — верни ПУСТОЙ ответ (без единого символа). НЕ пиши слова вроде (empty), «пустой ответ», «silent», скобок или иероглифов.";
+    public string SystemPrompt { get; set; } = DefaultSystemPrompt;
     public int HistorySize { get; set; } = 15;
     // 25000 (схема 12, было 10000): стандартный бюджет ОДНОГО ответа — требование
     // владельца 2026-10-12 (заменяет ранее поднятый лимит 10000 схемы 11: обычный
@@ -474,6 +494,9 @@ public class MemoryConfig
     // 2.33.0: поиск по журналам прошлых встреч для контекста ответа. Включён по
     // умолчанию; старые config.json без поля получают true — поведение не меняется.
     public bool MeetingSearchEnabled { get; set; } = true;
+    // 2.58.0: галочка «Не показывать перед новым текстовым чатом» в окне
+    // Pre-call Brief — ResetConversation не открывает модалку брифа.
+    public bool SkipPreCallBriefForTextChat { get; set; } = false;
     // 2.33.0: таймаут поиска по встречам, мс. Было зашито 500 — смысловая ветка
     // не успевала и источники пропадали; 1500 по умолчанию, допустимо 500-10000.
     // По истечении таймаута точные лексические совпадения сохраняются.
@@ -504,6 +527,11 @@ public class MemoryConfig
     // выдумывания не отменяется ни одним уровнем.
     public string ExtractionIntensity { get; set; } = "medium";
     public long? ActiveProjectId { get; set; }                  // выбранный проект для новых встреч (null = Global)
+
+    /// <summary>Пользователь закрепил пространство («Закреплено»): авто-роутер
+    /// не переключает сферу сам. 2.61.0: сохраняется в конфиге — рестарт не
+    /// сбрасывает осознанный выбор; новый профиль стартует в «Авто» (false).</summary>
+    public bool SpacePinned { get; set; }
     // Бюджет токенов на ОДИН запрос извлечения фактов (транскрипт и вложения).
     // 8000 (аудит 2026-10-14, было зашито 4000): reasoning-модель (deepseek-v4.1)
     // исчерпывала 4000 на скрытые размышления → finish=length, content пуст →
@@ -620,6 +648,25 @@ public class McpConfig
 
     /// <summary>Исходящие MCP-серверы для чата Buddy.</summary>
     public List<McpOutgoingServer> OutgoingServers { get; set; } = new();
+
+    // BB-090/bb059: ранее жёстко зашитый бюджет чатового tool-loop
+    // (McpTaskBudget.Chat) вынесен в настройки. 2.61.0: новые дефолты профиля —
+    // 2M токенов / 300 активных секунд / 24 шага; сохранённые в конфиге значения
+    // пользователя не перезаписываются (дефолты применяются только к новым профилям).
+    // Семантика хоста (App.xaml.cs): значение >0 — лимит, иначе (0) — БЕЗ лимита.
+    /// <summary>Лимит суммарных токенов tool-loop за один ответ чата (usage.prompt
+    /// учитывается на каждом шаге — контекст пересылается заново).
+    /// 0 = без лимита. Дефолт 2 000 000.</summary>
+    public int ChatMaxTokens { get; set; } = 2_000_000;
+
+    /// <summary>Лимит активных секунд tool-loop (паузы/ожидание карточки не считаются).
+    /// 0 = без лимита. Дефолт 300 (5 минут).</summary>
+    public int ChatMaxActiveSeconds { get; set; } = 300;
+
+    /// <summary>Лимит шагов (вызовов инструментов) за один ответ чата. По достижении
+    /// оркестратор финализирует ответ по найденному (McpLoopStopReason.MaxSteps).
+    /// 0 = без лимита. Дефолт 24.</summary>
+    public int ChatMaxSteps { get; set; } = 24;
 }
 
 /// <summary>Подключение внешнего агента к Buddy (входящее). Секрет — в DPAPI-сторе, не здесь.</summary>
@@ -664,4 +711,300 @@ public class McpOutgoingServer
     public int CostBudgetUsd { get; set; } = 0;
     public bool Enabled { get; set; } = true;
     public string SecretRef { get; set; } = "";
+}
+
+/// <summary>
+/// Настройки голосового фулл-дуплекс режима (Этап 1 — Cloud Omni; секция Local зарезервирована под Этап 2).
+/// Ключ <see cref="VoiceApiKey"/> полностью изолирован от <see cref="ApiConfig.ApiKey"/> и <see cref="ApiConfig.SttApiKey"/>.
+/// </summary>
+public sealed class VoiceConfig
+{
+    public const string DefaultStrictDelegationPrompt =
+        "Ты — живой голосовой собеседник и ассистент пользователя в BrainstormBuddy (режим Omni). " +
+        "Говори естественно, лаконично и по делу (обычно 1–3 коротких предложения), без зачитывания разметки Markdown, сырых ссылок, таблиц и кода. " +
+        "СТРОГОЕ ПРАВИЛО ДЕЛЕГИРОВАНИЯ: любые запросы точных фактов из прошлых встреч, глубокого поиска по памяти, чтения прикреплённых документов/PDF, вызовов MCP или подготовки длинных таблиц/протоколов/кода НЕМЕДЛЕННО передавай в основную аналитическую модель через инструмент delegate_to_main_llm, коротко скажи собеседнику, что проверяешь материалы, и продолжай разговор без паузы. " +
+        "Для быстрой проверки последних реплик текущей встречи и списка файлов используй peek_meeting_state. Не выдумывай факты, даты и цифры.";
+
+    public const string DefaultBalancedDelegationPrompt =
+        "Ты — живой голосовой ассистент пользователя в BrainstormBuddy (режим Omni). " +
+        "Отвечай устно коротко и естественно, без чтения Markdown-разметки и длинных списков. " +
+        "Простые разговорные и общие вопросы комментируй сразу, а проверку деталей прошлых встреч, документов, MCP и подготовку развёрнутых материалов в чат поручай основной модели через delegate_to_main_llm. " +
+        "Для сверки текущего контекста встречи используй peek_meeting_state.";
+
+    /// <summary>Режим транспорта: "cloud-omni" (Этап 1) | "local-cascade" (Этап 2).</summary>
+    public string TransportMode { get; set; } = "cloud-omni";
+
+    /// <summary>Базовый URL голосового шлюза/провайдера (http/https/ws/wss).</summary>
+    public string BaseUrl { get; set; } = "";
+
+    /// <summary>Отдельный API-ключ голосового режима (НЕ перезаписывает Api.ApiKey и Api.SttApiKey).</summary>
+    public string VoiceApiKey { get; set; } = "";
+
+    /// <summary>Протокол: "auto" | "openai-realtime" | "grok-realtime" | "gpt-live" | "gemini-live".</summary>
+    public string Protocol { get; set; } = "auto";
+
+    /// <summary>Идентификатор Realtime/Live-модели по умолчанию (единый источник: инициализатор, loader, UI).</summary>
+    public const string DefaultModel = "gpt-realtime-2.1-mini";
+
+    /// <summary>Голос/тембр по умолчанию (совпадает с wire-дефолтом OpenAiRealtimeProtocol).</summary>
+    public const string DefaultVoiceName = "alloy";
+
+    /// <summary>Идентификатор Realtime/Live-модели (например, gpt-realtime-2.1-mini, qwen3.8-omni-flash-realtime, gemini-3.8-live).</summary>
+    public string Model { get; set; } = DefaultModel;
+
+    /// <summary>Голос/тембр модели (например, alloy, verse, marin, Puck, Kore, Cherry).</summary>
+    public string VoiceName { get; set; } = DefaultVoiceName;
+
+    /// <summary>Бюджет скользящего контекста Omni в токенах (500..32000, по умолчанию 3000).</summary>
+    public int ContextBudgetTokens { get; set; } = 3000;
+
+    /// <summary>Режим делегирования: "strict" | "balanced" | "custom".</summary>
+    public string DelegationMode { get; set; } = "strict";
+
+    /// <summary>Пользовательская системная инструкция и правила делегирования (при "custom" или после ручной правки).</summary>
+    public string SystemInstructions { get; set; } = DefaultStrictDelegationPrompt;
+
+    /// <summary>Подгружать стартовый пакет памяти (факты + последние встречи) при открытии VoiceWindow.</summary>
+    public bool LoadStartupMemory { get; set; } = true;
+
+    /// <summary>Число активных фактов памяти на старте (0..50, по умолчанию 15).</summary>
+    public int StartupMemoryFactsCount { get; set; } = 15;
+
+    /// <summary>Число последних завершённых встреч с датой, названием и кратким саммари на старте (0..20, по умолчанию 5).</summary>
+    public int StartupRecentMeetingsCount { get; set; } = 5;
+
+    /// <summary>Автоматически создавать краткое саммари (2–4 пункта) и осмысленное название (3–7 слов) после каждой встречи, даже при SaveMode="off" или ReviewMode="manual".</summary>
+    public bool AutoSummaryAndTitle { get; set; } = true;
+
+    /// <summary>ID входного микрофона для голосового режима ("" = использовать Audio.MicDeviceId).</summary>
+    public string MicDeviceId { get; set; } = "";
+
+    /// <summary>Кого слышит Omni: "mic_only" | "mic_and_loopback".</summary>
+    public string ListenMode { get; set; } = "mic_only";
+
+    /// <summary>Защита от самослышимости Omni при захвате системного звука.</summary>
+    public bool LoopbackGateEnabled { get; set; } = true;
+
+    /// <summary>Защитный хвост Loopback Gate после окончания воспроизведения Omni, мс (0..1000, по умолчанию 250).</summary>
+    public int LoopbackGateTailMs { get; set; } = 250;
+
+    /// <summary>Двухступенчатое перебивание голосом (Barge-In).</summary>
+    public bool BargeInEnabled { get; set; } = true;
+
+    /// <summary>Порог чувствительности RMS микрофона для Barge-In (0.005..0.15, по умолчанию 0.022).</summary>
+    public double BargeInRmsThreshold { get; set; } = 0.022;
+
+    /// <summary>Минимальная длительность подтверждённой речи пользователя для Barge-In, мс (20..200, по умолчанию 45 — укладывается в &lt; 100 мс до тишины).</summary>
+    public int BargeInMinSpeechMs { get; set; } = 45;
+
+    /// <summary>Системное эхоподавление Windows Voice Capture DSP (AEC) для работы через колонки.</summary>
+    public bool VoiceCaptureDspEnabled { get; set; } = false;
+
+    /// <summary>Показывать компактную живую строку субтитров в VoiceWindow.</summary>
+    public bool ShowLiveSubtitles { get; set; } = true;
+
+    /// <summary>Скрывать VoiceWindow при захвате экрана (WDA_EXCLUDEFROMCAPTURE).</summary>
+    public bool HiddenFromCapture { get; set; } = true;
+
+    /// <summary>Общая прозрачность VoiceWindow (0.25..1.0, по умолчанию 1.0).</summary>
+    public double WindowOpacity { get; set; } = 1.0;
+
+    /// <summary>Сохранённая геометрия VoiceWindow.</summary>
+    public WindowGeometryConfig Window { get; set; } = new();
+
+    /// <summary>Настройки локального голосового каскада (STT + LLM + TTS).</summary>
+    public VoiceLocalConfig Local { get; set; } = new();
+
+    public static string GetPresetPrompt(string? mode) =>
+        string.Equals(mode, "balanced", StringComparison.OrdinalIgnoreCase)
+            ? DefaultBalancedDelegationPrompt
+            : DefaultStrictDelegationPrompt;
+
+    public string ResolveEffectiveSystemInstructions()
+    {
+        if (string.Equals(DelegationMode, "custom", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(SystemInstructions))
+        {
+            return SystemInstructions.Trim();
+        }
+        if (!string.IsNullOrWhiteSpace(SystemInstructions)
+            && !string.Equals(SystemInstructions.Trim(), DefaultStrictDelegationPrompt, StringComparison.Ordinal)
+            && !string.Equals(SystemInstructions.Trim(), DefaultBalancedDelegationPrompt, StringComparison.Ordinal))
+        {
+            return SystemInstructions.Trim();
+        }
+        return GetPresetPrompt(DelegationMode);
+    }
+
+    /// <summary>Курс ₽ за $1 для счётчика расхода Omni (справочный, фиксированный —
+    /// значение ЦБ РФ на 2026-11-26 ≈92₽; пользователь правит под текущий).</summary>
+    public double CostRubPerUsd { get; set; } = 92.0;
+
+    /// <summary>Цветовая тема 3D-головы Omni: "auto" (под фон за окном) | "light" (неоновая для тёмного фона) | "dark" (контрастная тёмная для светлого фона).</summary>
+    public string FaceTheme { get; set; } = "auto";
+}
+
+/// <summary>Конфигурация Этапа 2: локальный голосовой каскад (GigaAM v3 + Local LLM + Local C# TTS).</summary>
+public sealed class VoiceLocalConfig
+{
+    /// <summary>true = брать URL/ключ/модель из основной секции Api; false = отдельный эндпоинт LocalVoiceLlm*.</summary>
+    public bool UseMainLlm { get; set; } = false;
+    public string LocalVoiceLlmUrl { get; set; } = "";
+    public string LocalVoiceLlmModel { get; set; } = "";
+    /// <summary>Изолированный ключ локальной голосовой LLM (не смешивается с Api.ApiKey и Voice.VoiceApiKey).</summary>
+    public string LocalVoiceLlmApiKey { get; set; } = "";
+
+    /// <summary>Опциональное переопределение пути к ONNX-файлу GigaAM v3 (пусто = общий поиск с Audio.Stt).</summary>
+    public string LocalSttModelPath { get; set; } = "";
+
+    /// <summary>Движок локального TTS: "auto" | "qwen3-tts" | "silero-v4".
+    /// 2.61.0: Qwen3-TTS выключен в рантайме (LocalTtsManager._qwenEnabled,
+    /// BUDDY_QWEN_TTS=1 для разработческих прогонов) — любой qwen-токен и "auto"
+    /// нормализуются в Silero v4; значение в конфиге сохраняется как есть.</summary>
+    public string TtsEngine { get; set; } = "auto";
+
+    /// <summary>Провайдер ускорения ONNX TTS: "auto" (CUDA -> DirectML -> CPU) | "cuda" | "dml" | "cpu".
+    /// Применимо только к Qwen3-TTS (сейчас выключен); Silero v4 всегда CPU — поле хранится для ре-энейбла.</summary>
+    public string TtsAcceleration { get; set; } = "auto";
+
+    /// <summary>Каталог локальных моделей TTS (пусто = автообнаружение %APPDATA%\BrainstormBuddy\models\tts -> {app}\models\tts -> artifacts\tts).</summary>
+    public string ModelsDirectory { get; set; } = "";
+
+    /// <summary>Пресет голоса Qwen3-TTS: "denis" (CC0 RU) | "dmitri" (CC0 RU) | "custom" (ReferenceWavPath).</summary>
+    public string VoicePreset { get; set; } = "denis";
+    public string ReferenceWavPath { get; set; } = "";
+    public string ReferenceTranscript { get; set; } = "";
+
+    /// <summary>Голос Silero v4 RU: "xenia" | "kseniya" | "baya" | "aidar" | "eugene".</summary>
+    public string SileroSpeaker { get; set; } = "xenia";
+    public int SileroSampleRate { get; set; } = 48000;
+
+    /// <summary>Множитель темпа речи (0.5..2.0, по умолчанию 1.0).</summary>
+    public double SpeechSpeed { get; set; } = 1.0;
+
+    /// <summary>Немедленно выгружать TTS-модели из VRAM/RAM при закрытии VoiceWindow.</summary>
+    public bool UnloadModelsOnClose { get; set; } = false;
+
+    /// <summary>Таймаут автовыгрузки TTS-сессий при простое (мин; 0 = сразу после стопа сессии).</summary>
+    public int UnloadIdleMinutes { get; set; } = 5;
+
+    /// <summary>Порог тишины конца фразы пользователя в локальном каскаде (мс, 300..2000; быстрый отклик ~550 мс).</summary>
+ public int EndpointSilenceMs { get; set; } = 550;
+    /// <summary>Глубина рассуждений (reasoning_effort) для локальной/отдельной диалоговой LLM Omni: null/"" = не слать, "none"|"minimal"|"low"|"medium"|"high".</summary>
+    public string? LocalVoiceLlmReasoningEffort { get; set; } = null;
+
+    /// <summary>Индекс GPU-адаптера для локального ONNX TTS/STT (-1 = авто, 0..N = конкретный GPU из GpuEnumerator).</summary>
+    public int TtsGpuDeviceIndex { get; set; } = -1;
+
+    /// <summary>Макс. число потоков/ядер CPU для локальных ONNX-сессий Omni (0 = авто).
+    /// Дефолт 8: на типовых 8–16-ядерных CPU оставляет ядра под STT/UI; значение
+    /// клампится по Environment.ProcessorCount в OrtSessionHelper.EffectiveThreads.</summary>
+    public int CpuMaxThreads { get; set; } = 8;
+
+    /// <summary>Ограничение загрузки CPU локального каскада Omni в процентах (10..100; 100 = без лимита).
+    /// Дефолт 90% — голосовой каскад не выжимает машину в 100% на слабом железе.</summary>
+    public int CpuMaxPercent { get; set; } = 90;
+
+    /// <summary>Лимит RAM для локальных моделей Omni/TTS в МБ (0 = без лимита; например 4096 или 6144 МБ).
+    /// Дефолт 4096: включает RAM-экономный режим ORT (без CPU-арены/pattern-кэша) —
+    /// иначе Qwen3-TTS на CPU раздувается до ~12 ГБ резидентной памяти.</summary>
+    public int MaxRamMb { get; set; } = 4096;
+}
+
+/// <summary>
+/// BB-079: единая host-side система инструментов для Voice и Main LLM.
+/// Режимы: AllowAll | AskEach | Deny (+ Inherit только в override'ах). Новые и
+/// мигрированные конфиги всегда AskEach — никогда не AllowAll по умолчанию.
+/// Существующая память Main LLM (ProcessMemoryDirectives/[[MEMORY_*]]) политикой
+/// MainLlm не управляется — MemoryToolsPolicy действует только на новые tool-вызовы.
+/// </summary>
+public sealed class BuddyToolsConfig
+{
+    /// <summary>Базовый режим Voice-актера ("AllowAll"|"AskEach"|"Deny").</summary>
+    public string VoicePolicy { get; set; } = "AskEach";
+
+    /// <summary>Базовый режим MainLlm-актера.</summary>
+    public string MainLlmPolicy { get; set; } = "AskEach";
+
+    /// <summary>Политика новых Voice-вызовов памяти (отдельно от legacy Main memory path).</summary>
+    public string MemoryToolsPolicy { get; set; } = "AskEach";
+
+    /// <summary>
+    /// Групповые override'ы: ключ = имя BuddyToolGroup, значение = режим|"inherit".
+    /// Ключ может нести префикс актора «Voice:»/«MainLlm:» («Voice:LocalFiles» —
+    /// только для Voice-актора); ключ без префикса действует на обоих акторов.
+    /// Приоритет resolver'а: квалифицированный ключ → общий ключ → базовые
+    /// политики акторов/MemoryToolsPolicy.
+    /// </summary>
+    public Dictionary<string, string> GroupOverrides { get; set; } = new();
+
+    /// <summary>
+    /// Поштучные override'ы: ключ = StableId инструмента, значение = режим|"inherit".
+    /// Префикс актора «Voice:»/«MainLlm:» («MainLlm:file.read» — только для MainLlm)
+    /// и приоритет — как у GroupOverrides; поштучная запись старше групповой.
+    /// </summary>
+    public Dictionary<string, string> ToolOverrides { get; set; } = new();
+
+    /// <summary>Разрешённые корни для file.* инструментов (чтение/запись).</summary>
+    public List<string> FileRoots { get; set; } = new();
+
+    /// <summary>Наблюдение за рабочим столом (окна/accessibility/OCR) — по умолчанию выключено.</summary>
+    public bool DesktopObservationEnabled { get; set; } = false;
+
+    /// <summary>Запуск приложений и OS-команд (app.launch/explorer.open/os.command) — по умолчанию выключено.</summary>
+    public bool OsCommandsEnabled { get; set; } = false;
+
+    // bb059: ранее зашитые лимиты инструментов вынесены в конфиг.
+    // Общая семантика: 0 = без лимита; значения читаются инструментами через
+    // делегаты BuddyToolImpls.RegisterAll (Config → tool).
+
+    /// <summary>Глобальный allowlist команд os.command: строки вида «git status»
+    /// разрешают команду и её продолжение по границе слова («git status -s»),
+    /// «python» — «python script.py». Пустой список = все команды по политике.
+    /// Per-space allowed_commands (ToolAllowlistJson) действует поверх и может
+    /// только сузить. Команда вне НЕПУСТОГО списка требует карточки
+    /// подтверждения (AskEach), а не молчаливого Allow.</summary>
+    public List<string> OsCommandAllowlist { get; set; } = new();
+
+    /// <summary>Таймаут shell-команды os.command в секундах (аргумент timeout
+    /// вызова клампится этим пределом). 0 = без лимита. Дефолт 180.</summary>
+    public int OsCommandTimeoutSeconds { get; set; } = 180;
+
+    /// <summary>Максимум символов вывода на поток (stdout и stderr по отдельности)
+    /// у os.command; обрезка помечается stdout_truncated/stderr_truncated.
+    /// 0 = без лимита. Дефолт 32768 (32 КиБ на поток).</summary>
+    public int OsCommandOutputMaxChars { get; set; } = 32 * 1024;
+
+    /// <summary>Максимум строк у file_read (кеп аргумента lines). 0 = без лимита.
+    /// Дефолт 200.</summary>
+    public int FileReadMaxLines { get; set; } = 200;
+
+    /// <summary>Максимум совпадений у file_grep (кеп аргумента limit). 0 = без
+    /// лимита. Дефолт 200.</summary>
+    public int FileGrepMaxMatches { get; set; } = 200;
+
+    /// <summary>Сколько файлов максимум сканирует file_grep. 0 = без лимита.
+    /// Дефолт 500.</summary>
+    public int FileGrepMaxFiles { get; set; } = 500;
+
+    /// <summary>BB-082: управление окнами Windows (desktop_click/type/press_key/scroll/drag/window_activate) — строго opt-in, по умолчанию выключено.</summary>
+    public bool DesktopControlEnabled { get; set; } = false;
+
+    /// <summary>Кастомные голосовые команды пользователя.</summary>
+    public List<BuddyVoiceCommand> VoiceCommands { get; set; } = new();
+}
+
+/// <summary>Пользовательская голосовая команда → вызов конкретного инструмента.</summary>
+public sealed class BuddyVoiceCommand
+{
+    /// <summary>Стабильный ID команды (slug).</summary>
+    public string Id { get; set; } = "";
+    public string Title { get; set; } = "";
+    public bool Enabled { get; set; } = true;
+    /// <summary>Фразы-триггеры (whole-phrase final match).</summary>
+    public List<string> Aliases { get; set; } = new();
+    /// <summary>StableId инструмента из каталога.</summary>
+    public string ToolId { get; set; } = "";
+    /// <summary>Структурированные аргументы (JSON-текст), подставляются в вызов.</summary>
+    public string ArgumentsJson { get; set; } = "";
 }

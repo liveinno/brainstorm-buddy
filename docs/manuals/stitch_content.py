@@ -22,6 +22,8 @@ USER_FRAGS = [
     "a10_images.py",
     "a6_summary_agents_diag.py",
     "a11_backup_search.py",
+    "a13_voice.py",
+    "a14_tools.py",
 ]
 ADMIN_FRAGS = [
     "a7_admin.py",

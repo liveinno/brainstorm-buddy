@@ -1,0 +1,85 @@
+<Window x:Class="BrainstormBuddy.McpInstallConfirmDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="MCP" Width="640" MinWidth="520" MaxHeight="720" SizeToContent="Height"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        Background="{DynamicResource BgBrush}" Foreground="{DynamicResource TextBrush}"
+        AutomationProperties.AutomationId="McpInstallConfirmDialog">
+    <Grid Margin="24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock Grid.Row="0" x:Name="TitleText" Style="{DynamicResource DialogTitleText}"
+                   Foreground="{DynamicResource TextBrightBrush}" Margin="0,0,0,20"
+                   AutomationProperties.AutomationId="McpInstallTitle"/>
+
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" MaxHeight="480">
+            <StackPanel>
+                <TextBlock Text="{DynamicResource L_McpO_Name}" Style="{DynamicResource LabelText}"
+                           Foreground="{DynamicResource TextBrush}" Margin="0,0,0,6"/>
+                <TextBox x:Name="NameBox" Height="36" Margin="0,0,0,12" TextChanged="OnFieldChanged"
+                         AutomationProperties.AutomationId="McpInstallNameBox"/>
+
+                <TextBlock x:Name="DescriptionText" Style="{DynamicResource BodyText}"
+                           Foreground="{DynamicResource TextBrush}" TextWrapping="Wrap" Margin="0,0,0,8"
+                           AutomationProperties.AutomationId="McpInstallDescription"/>
+
+                <TextBlock x:Name="SourceText" Style="{DynamicResource HelperText}"
+                           Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" Margin="0,0,0,12"
+                           AutomationProperties.AutomationId="McpInstallSource"/>
+
+<TextBlock x:Name="CommandLabel" Style="{DynamicResource LabelText}"
+           Foreground="{DynamicResource TextBrush}" Margin="0,0,0,6"/>
+                <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                        BorderThickness="1" CornerRadius="8" Padding="10,8" Margin="0,0,0,12">
+                    <TextBlock x:Name="CommandText" TextWrapping="Wrap"
+                               FontFamily="{DynamicResource MonoFont}" FontSize="12"
+                               Foreground="{DynamicResource TextMutedBrush}"
+                               AutomationProperties.AutomationId="McpInstallCommand"/>
+                </Border>
+
+                <TextBlock Text="{DynamicResource L_McpO_Trust}" Style="{DynamicResource LabelText}"
+                           Foreground="{DynamicResource TextBrush}" Margin="0,0,0,6"/>
+                <ComboBox x:Name="TrustCombo" Height="36" Margin="0,0,0,12"
+                          AutomationProperties.AutomationId="McpInstallTrustCombo">
+                    <ComboBoxItem Content="{DynamicResource L_McpO_TrustOwn}" Tag="own"/>
+                    <ComboBoxItem Content="{DynamicResource L_McpO_TrustTrusted}" Tag="trusted"/>
+                    <ComboBoxItem Content="{DynamicResource L_McpO_TrustUntrusted}" Tag="untrusted" IsSelected="True"/>
+                </ComboBox>
+
+                <CheckBox x:Name="EnabledCheck" Content="{DynamicResource L_McpO_Enabled}"
+                          IsChecked="True" Margin="0,0,0,12"
+                          AutomationProperties.AutomationId="McpInstallEnabledCheck"/>
+
+                <!-- Секреты: по PasswordBox на каждый ключ; вводит только пользователь,
+                     модель значений не видит. Строки строятся в code-behind. -->
+                <StackPanel x:Name="SecretsPanel"
+                            AutomationProperties.AutomationId="McpInstallSecretsPanel"/>
+
+                <TextBlock x:Name="StatusText" Style="{DynamicResource MetaText}"
+                           Foreground="{DynamicResource TextMutedBrush}" Margin="0,8,0,0" TextWrapping="Wrap"
+                           AutomationProperties.AutomationId="McpInstallStatus"/>
+            </StackPanel>
+        </ScrollViewer>
+
+        <Grid Grid.Row="2" Margin="0,8,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <Button Grid.Column="1" x:Name="CancelBtn" Content="{DynamicResource L_McpO_Cancel}"
+                    Padding="12,0" Height="36" MinWidth="110" Margin="0,0,8,0"
+                    VerticalContentAlignment="Center" Click="OnCancel"
+                    AutomationProperties.AutomationId="McpInstallCancelBtn"/>
+            <Button Grid.Column="2" x:Name="InstallBtn"
+                    Padding="12,0" Height="36" MinWidth="170"
+                    VerticalContentAlignment="Center"
+                    Style="{StaticResource PrimaryButton}" Click="OnInstall"
+                    AutomationProperties.AutomationId="McpInstallSaveBtn"/>
+        </Grid>
+    </Grid>
+</Window>

@@ -4,14 +4,20 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Data;
+using System.Windows.Media;
+using System.Text.Json.Nodes;
 using BrainstormBuddy.Core.Attachments;
 using BrainstormBuddy.Memory;
+using BrainstormBuddy.Memory.Spaces;
+using BrainstormBuddy.Tools;
 using BrainstormBuddy.Services;
 using BrainstormBuddy.Transcription;
+using BrainstormBuddy.Ai;
 using Application = System.Windows.Application;
 using Button = System.Windows.Controls.Button;
 using CheckBox = System.Windows.Controls.CheckBox;
@@ -55,6 +61,18 @@ public partial class MemoryCenterWindow : Window
     /// <summary>Режим «создание проекта» (волна 05): редактор виден при SelectedItem==null; в базу не пишется.</summary>
     private bool _creatingProject;
     private MemoryPerson _editingPerson = new();
+    /// <summary>BB-083: снимок карточек пространств (Kind/IsIsolated/LastActivityUtc) — бейджи и сортировка.</summary>
+    private Dictionary<long, MemoryProject> _projectInfos = new();
+    /// <summary>BB-083: привязанные к редактируемому пространству люди (ItemsSource чипов).</summary>
+    private readonly ObservableCollection<MemoryPerson> _linkedPeople = new();
+    /// <summary>Подавление реакции комбо на программную смену выделения.</summary>
+    private bool _suppressComboEvents;
+    /// <summary>«Авто-разложить всю память» уже бежит — блокируем повторный клик.</summary>
+    private bool _autoOrganizing;
+    /// <summary>Локализованный текст статус-бара на время авто-разложения (для сравнения в finally).</summary>
+    private string _autoOrgStatusText = "";
+    /// <summary>Ленивый journal-sidecar стор: титулы встреч для вкладки «Встречи» (BB-060).</summary>
+    private MeetingTranscriptStore? _meetingTitlesStore;
 
     /// <summary>
     /// Callback «открыть журнал встречи» — подключает App (W1): обычно
@@ -72,6 +90,7 @@ public partial class MemoryCenterWindow : Window
         ProjectsList.ItemsSource = _projects;
         PeopleList.ItemsSource = _people;
         JobsList.ItemsSource = _jobs;
+        LinkedPeopleList.ItemsSource = _linkedPeople;
         _searchDebounce.Tick += (_, _) => { _searchDebounce.Stop(); RefreshFacts(); };
         // Адаптивная панель фильтров (волна 05): SizeChanged подписан здесь — элемент существует
         // после InitializeComponent (статическая разметка), к обработчику SizeChanged XAML не привязан.
@@ -101,6 +120,10 @@ public partial class MemoryCenterWindow : Window
         _log = log;
         _ = recall; // recall резервируется под будущий hybrid-поиск; сейчас поиск — SearchFts (спека §4.5)
         DbPathText.Text = store.DbPath;
+        // BB-083: идемпотентный сид 6 системных сфер жизни до первого чтения списков.
+        try { _store.EnsureSystemLifeAreasAsync().GetAwaiter().GetResult(); }
+        catch (Exception ex) { Warn($"EnsureSystemLifeAreas failed: {ex.Message}"); }
+        PopulateScenarioCombo();
         RefreshCurrentTab();
     }
     private static string Lf(string key, params object[] args)
@@ -169,12 +192,15 @@ public partial class MemoryCenterWindow : Window
         _personNames = _store.ListPeople().ToDictionary(p => p.Id, p => p.Name);
         _meetingTitles = _store.ListMeetings(500).ToDictionary(m => m.Id, m => m.Title);
         _activeProjectId = (Application.Current as App)?.Config?.Memory?.ActiveProjectId;
+        _projectInfos = _store.ListProjects(includeArchived: true).ToDictionary(p => p.Id);
+        PopulateSpaceFilter(SpaceFilter);
+        PopulatePersonFilter();
     }
 
     private string ScopeBadge(MemoryItem it) => it.ScopeType switch
     {
         MemoryScopeType.Global => L("L_MC_Scope_Global"),
-        MemoryScopeType.Project => $"{L("L_MC_Scope_Project")}: {Lookup(_projectNames, it.ScopeId)}",
+        MemoryScopeType.Project => $"{L("L_MC_Scope_Project")}: {ProjectBadge(it.ScopeId)}",
         MemoryScopeType.Person => $"{L("L_MC_Scope_Person")}: {Lookup(_personNames, it.ScopeId)}",
         MemoryScopeType.Meeting => $"{L("L_MC_Scope_Meeting")}: {Lookup(_meetingTitles, it.ScopeId)}",
         _ => it.ScopeType.ToString(),
@@ -182,6 +208,128 @@ public partial class MemoryCenterWindow : Window
 
     private static string Lookup(Dictionary<long, string> map, long? id)
         => id.HasValue && map.TryGetValue(id.Value, out var n) ? n : $"#{id}";
+
+    /// <summary>BB-083: имя пространства + маркер изоляции (NDA-замок на бейдже).</summary>
+    private string ProjectBadge(long? id)
+        => id.HasValue && _projectInfos.TryGetValue(id.Value, out var p) && p.IsIsolated
+            ? $"{Lookup(_projectNames, id)} 🔒"
+            : Lookup(_projectNames, id);
+
+    /// <summary>BB-083: подпись пространства встречи для карточки на вкладке «Встречи».</summary>
+    private string SpaceBadgeFor(MemoryMeeting m)
+        => m.ProjectId is { } pid ? ProjectBadge(pid) : L("L_MCS_CommonChat");
+
+    /// <summary>
+    /// BB-083: наполняет комбо фильтра пространств: «Все» / «Общий чат» /
+    /// сферы жизни (канонический порядок) / пользовательские проекты.
+    /// Tag: "all" | "general" | "p:&lt;id&gt;".
+    /// </summary>
+    private void PopulateSpaceFilter(ComboBox box)
+    {
+        var prev = (box.SelectedItem as ComboBoxItem)?.Tag as string;
+        _suppressComboEvents = true;
+        box.Items.Clear();
+        box.Items.Add(new ComboBoxItem { Content = L("L_MCS_AllSpaces"), Tag = "all" });
+        box.Items.Add(new ComboBoxItem { Content = L("L_MCS_CommonChat"), Tag = "general" });
+        foreach (var p in _projectInfos.Values
+                     .Where(p => !p.Archived)
+                     .OrderByDescending(p => p.IsSystemArea)
+                     .ThenBy(p => LifeAreaOrder(p))
+                     .ThenBy(p => p.Name))
+        {
+            var mark = p.IsIsolated ? " 🔒" : "";
+            var kind = p.IsSystemArea ? L("L_MCS_AreaPrefix") : "";
+            box.Items.Add(new ComboBoxItem { Content = $"{kind}{p.Name}{mark}", Tag = $"p:{p.Id}" });
+        }
+        var restore = box.Items.Cast<ComboBoxItem>()
+            .FirstOrDefault(i => Equals(i.Tag as string, prev));
+        box.SelectedItem = restore ?? box.Items.Cast<ComboBoxItem>().FirstOrDefault(i => Equals(i.Tag as string, "all"));
+        _suppressComboEvents = false;
+    }
+
+    /// <summary>Индекс имени в каноническом списке сфер; null — не сфера.</summary>
+    private static int? AreaIndexOf(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        for (var i = 0; i < SystemLifeAreas.All.Count; i++)
+            if (string.Equals(SystemLifeAreas.All[i], name.Trim(), StringComparison.OrdinalIgnoreCase))
+                return i;
+        return null;
+    }
+
+    /// <summary>Канонический порядок сферы жизни (0..5); прочее — после сфер.</summary>
+    private static int LifeAreaOrder(MemoryProject p)
+        => p.IsSystemArea ? AreaIndexOf(p.Name) ?? int.MaxValue : int.MaxValue;
+
+    /// <summary>BB-059 #18: наполняет комбо людей («Все» + список людей).
+    /// Tag: "all" | "&lt;personId&gt;". Выбор сохраняется при перенаполнении.</summary>
+    private void PopulatePersonFilter()
+    {
+        if (PersonFilter == null) return;
+        var prev = (PersonFilter.SelectedItem as ComboBoxItem)?.Tag as string;
+        _suppressComboEvents = true;
+        PersonFilter.Items.Clear();
+        PersonFilter.Items.Add(new ComboBoxItem { Content = L("L_MC_Filter_All"), Tag = "all" });
+        foreach (var p in _personNames.OrderBy(kv => kv.Value, StringComparer.CurrentCultureIgnoreCase))
+            PersonFilter.Items.Add(new ComboBoxItem { Content = p.Value, Tag = p.Key.ToString(CultureInfo.InvariantCulture) });
+        var restore = PersonFilter.Items.Cast<ComboBoxItem>()
+            .FirstOrDefault(i => Equals(i.Tag as string, prev));
+        PersonFilter.SelectedItem = restore ?? PersonFilter.Items.Cast<ComboBoxItem>().FirstOrDefault(i => Equals(i.Tag as string, "all"));
+        _suppressComboEvents = false;
+    }
+
+    /// <summary>Выбранный personId фильтра; null — без фильтра по человеку.</summary>
+    private long? SelectedPersonFilterId()
+    {
+        var tag = (PersonFilter?.SelectedItem as ComboBoxItem)?.Tag as string;
+        return tag is not (null or "all") && long.TryParse(tag, out var pid) ? pid : null;
+    }
+
+    private void OnPersonFilterChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressComboEvents) return;
+        OnFactFilterChanged(sender, e);
+    }
+
+    /// <summary>Фильтр фактов по пространству: null — все, "general" — ScopeType.Global, иначе ScopeId.</summary>
+    private bool MatchSpaceFilter(MemoryItem i)
+    {
+        var tag = (SpaceFilter?.SelectedItem as ComboBoxItem)?.Tag as string;
+        return tag switch
+        {
+            null or "all" => true,
+            "general" => i.ScopeType == MemoryScopeType.Global,
+            _ when tag.StartsWith("p:", StringComparison.Ordinal) && long.TryParse(tag.Substring(2), out var pid)
+                => i.ScopeType == MemoryScopeType.Project && i.ScopeId == pid,
+            _ => true,
+        };
+    }
+
+    /// <summary>Фильтр встреч по пространству (встреча знает только ProjectId).</summary>
+    private bool MatchMeetingSpace(MemoryMeeting m)
+    {
+        var tag = (MeetingSpaceFilter?.SelectedItem as ComboBoxItem)?.Tag as string;
+        return tag switch
+        {
+            null or "all" => true,
+            "general" => m.ProjectId == null,
+            _ when tag.StartsWith("p:", StringComparison.Ordinal) && long.TryParse(tag.Substring(2), out var pid)
+                => m.ProjectId == pid,
+            _ => true,
+        };
+    }
+
+    private void OnSpaceFilterChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressComboEvents) return;
+        OnFactFilterChanged(sender, e);
+    }
+
+    private void OnMeetingSpaceFilterChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressComboEvents || _store == null) return;
+        RefreshMeetings();
+    }
 
     private string MetaText(MemoryItem it)
     {
@@ -218,13 +366,14 @@ public partial class MemoryCenterWindow : Window
     /// </summary>
     private void OnFiltersPanelSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (FiltersPanel is null || ScopeFilterCol is null || TypeFilterCol is null || StatusFilterCol is null)
+        if (FiltersPanel is null || ScopeFilterCol is null || TypeFilterCol is null || StatusFilterCol is null || SpaceFilterCol is null)
             return;                                     // разметка могла ещё не собраться — выходим тихо
         var narrow = FiltersPanel.ActualWidth < 600;
         var width = narrow ? FiltersPanel.ActualWidth : 160;
         ScopeFilterCol.Width = width;
         TypeFilterCol.Width = width;
         StatusFilterCol.Width = width;
+        SpaceFilterCol.Width = width;
     }
 
     // Delete в списке = тот же путь, что кнопка «Удалить выбранные».
@@ -267,6 +416,7 @@ public partial class MemoryCenterWindow : Window
             var scope = TagEnum<MemoryScopeType>(ScopeFilter);
             var type = TagEnum<MemoryItemType>(TypeFilter);
             var status = TagEnum<MemoryItemStatus>(StatusFilter);
+            var personId = SelectedPersonFilterId();
             var query = SearchBox.Text.Trim();
 
             List<MemoryItem> items;
@@ -276,13 +426,17 @@ public partial class MemoryCenterWindow : Window
                     .Select(h => h.Item)
                     .Where(i => (!scope.HasValue || i.ScopeType == scope)
                              && (!status.HasValue || i.Status == status)
-                             && (!type.HasValue || i.Type == type))
+                             && (!type.HasValue || i.Type == type)
+                             && (!personId.HasValue || i.PersonId == personId)
+                             && MatchSpaceFilter(i))
                     .ToList();
             }
             else
             {
-                items = _store.ListItems(scope, null, status, 500)
-                    .Where(i => !type.HasValue || i.Type == type)
+                // personId — ортогональный фильтр (BB-059 #18): привязанные факты
+                // ищутся по колонке PersonId вне зависимости от скоупа/сферы.
+                items = _store.ListItems(scope, null, status, 500, personId)
+                    .Where(i => (!type.HasValue || i.Type == type) && MatchSpaceFilter(i))
                     .ToList();
             }
 
@@ -449,6 +603,17 @@ public partial class MemoryCenterWindow : Window
         menu.Items.Add(MItem(L("L_MCA_Edit"), (_, _) => DoEditFact(row)));
         if (it.Status == MemoryItemStatus.Pending)
             menu.Items.Add(MItem(L("L_MCA_Activate"), (_, _) => DoReactivate(row)));
+        // 2.58.0: открытые вопросы/дедлайны — те же действия, что в брифе:
+        // «✓ Закрыть» (Superseded), «→ В чат» (текст в композер оверлея),
+        // «✕ Скрыть» (Invalidated). Только для активных пунктов NonFactTypes.
+        if (it.Status == MemoryItemStatus.Active &&
+            it.Type is MemoryItemType.OpenQuestion or MemoryItemType.Deadline or MemoryItemType.Idea)
+        {
+            menu.Items.Add(new Separator());
+            menu.Items.Add(MItem(L("L_MCS_CloseItem"), (_, _) => DoResolveOpen(row)));
+            menu.Items.Add(MItem(L("L_MCS_ToChat"), (_, _) => DoOpenToChat(row)));
+            menu.Items.Add(MItem(L("L_MCS_HideItem"), (_, _) => DoInvalidate(row)));
+        }
         if (it.Status == MemoryItemStatus.Invalidated)
             menu.Items.Add(MItem(L("L_MCA_Reactivate"), (_, _) => DoReactivate(row)));
         else
@@ -580,6 +745,24 @@ public partial class MemoryCenterWindow : Window
                 if (meeting != null)
                     body.AppendLine(meeting.Summary.Length > 0 ? meeting.Summary : meeting.Title ?? "");
             }
+
+            // ── SourceQuote: сообщение-источник + структурированные метаданные
+            // (Агент-4 контракт): Файл/Путь/Отправитель/Переслано от/Дата/Размер/
+            // Длительность — показываем как есть; «Путь:» → кнопки ниже. ──
+            string? srcQuote = TryGetSourceQuote(it);
+            string? srcPath = null;
+            if (!string.IsNullOrWhiteSpace(srcQuote))
+            {
+                body.AppendLine();
+                foreach (var rawLine in srcQuote.Replace("\r", "").Split('\n'))
+                {
+                    var ln = rawLine.Trim();
+                    if (ln.Length == 0) continue;
+                    body.AppendLine(ln);
+                    var p = ExtractLocalPath(ln);
+                    if (p != null && srcPath == null) srcPath = p;
+                }
+            }
             // Кнопки реальной навигации: файл документа и реплика во встрече.
             var actions = new List<(string Label, Action OnClick)>();
             if (doc != null && App.Current?.Attachments != null)
@@ -589,6 +772,13 @@ public partial class MemoryCenterWindow : Window
                 catch { path = ""; }
                 if (path.Length > 0 && File.Exists(path))
                     actions.Add((L("L_MCA_SrcOpenDoc"), () => OpenExternalFile(path)));
+            }
+            // Локальный путь из SourceQuote («Путь: C:\…») — проводник и копия.
+            if (srcPath != null)
+            {
+                var p = srcPath;
+                actions.Add((L("L_MCA_SrcOpenFolder"), () => OpenInExplorer(p)));
+                actions.Add((L("L_MCA_SrcCopyPath"), () => CopyText(p)));
             }
             if (meeting != null && seg != null && segIndex >= 0 && meeting.JournalPath.Length > 0)
                 actions.Add((L("L_MCA_SrcJumpMeeting"), () => JumpToMeetingUtterance(meeting, seg, segIndex)));
@@ -633,6 +823,80 @@ public partial class MemoryCenterWindow : Window
     private static string FmtMs(long? ms)
         => ms == null ? "—" : TimeSpan.FromMilliseconds(ms.Value).ToString(@"mm\:ss", CultureInfo.InvariantCulture);
 
+    /// <summary>SourceQuote факта (поле добавляет миграция Агента 4; читаем
+    /// рефлексией — до её появления диалог работает как раньше).</summary>
+    private static string? TryGetSourceQuote(MemoryItem it)
+        => it.GetType().GetProperty("SourceQuote")?.GetValue(it) as string;
+
+    /// <summary>Локальный путь из строки метаданных SourceQuote:
+    /// «Путь: C:\…» / «Path: …» / «Файл: …» (имя берём как путь, если файл
+    /// существует), либо голый путь «C:\…»/«\\server\…». Пробелы допускаются —
+    /// берём строку после двоеточия целиком. null = пути нет/не существует.</summary>
+    private static string? ExtractLocalPath(string line)
+    {
+        string? cand = null;
+        var colon = line.IndexOf(':');
+        // Ключ «Путь:»/«Path:»/«Файл:»/«File:» — но не «C:\» (ключ из одной буквы
+        // + ':' + '\' не является меткой).
+        if (colon > 1 && colon < line.Length - 1
+            && !(colon == 1 && (line[2] == '\\' || line[2] == '/')))
+        {
+            var key = line[..colon].Trim().TrimStart('#', '*', '-', '·', ' ');
+            if (key.Equals("путь", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("path", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("файл", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("file", StringComparison.OrdinalIgnoreCase))
+                cand = line[(colon + 1)..].Trim().Trim('"', '\'');
+        }
+        if (cand == null
+            && ((line.Length > 3 && char.IsLetter(line[0]) && line[1] == ':'
+                 && (line[2] == '\\' || line[2] == '/'))
+                || line.StartsWith("\\\\", StringComparison.Ordinal)))
+            cand = line.Trim().Trim('"', '\'');
+        if (string.IsNullOrEmpty(cand) || cand.Length < 4) return null;
+        try
+        {
+            // Отдаём путь, даже если его сейчас нет на диске (файл мог быть на
+            // другой машине/съёмном диске) — кнопки обработают ошибку сами.
+            return File.Exists(cand) || Directory.Exists(cand)
+                || cand.IndexOfAny(Path.GetInvalidPathChars()) < 0 ? cand : null;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>Открыть проводник с выделением файла (explorer /select); для
+    /// папки/несуществующего пути — просто explorer на ближайший родитель.</summary>
+    private static void OpenInExplorer(string path)
+    {
+        try
+        {
+            string arg;
+            if (File.Exists(path)) arg = $"/select,\"{path}\"";
+            else if (Directory.Exists(path)) arg = $"\"{path}\"";
+            else
+            {
+                var parent = Path.GetDirectoryName(path);
+                arg = !string.IsNullOrEmpty(parent) && Directory.Exists(parent)
+                    ? $"\"{parent}\"" : $"\"{path}\"";
+            }
+            Process.Start(new ProcessStartInfo("explorer.exe", arg) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            App.Current?.Logger?.Warn($"OpenInExplorer failed for {path}: {ex.Message}", "UI");
+        }
+    }
+
+    /// <summary>Скопировать текст в буфер обмена (Clipboard из System.Windows).</summary>
+    private static void CopyText(string text)
+    {
+        try { Clipboard.SetText(text); }
+        catch (Exception ex)
+        {
+            App.Current?.Logger?.Warn($"Clipboard copy failed: {ex.Message}", "UI");
+        }
+    }
+
     /// <summary>Правка текста + важности в диалоге; правка помечается user-edited, provenance сохраняется.</summary>
     private void DoEditFact(FactRow row)
     {
@@ -669,6 +933,27 @@ public partial class MemoryCenterWindow : Window
             RefreshStatusBar();
         }
         catch (Exception ex) { ShowError($"Invalidate item #{row.Item.Id} failed", ex); }
+    }
+
+    /// <summary>«✓ Закрыть» открытый пункт — решён (Superseded), из активных исчезает.</summary>
+    private void DoResolveOpen(FactRow row)
+    {
+        if (_store == null) return;
+        try
+        {
+            _store.SetStatus(row.Item.Id, MemoryItemStatus.Superseded);
+            _log?.Info($"Open item #{row.Item.Id} resolved from Memory Center", LogCategory);
+            RefreshFacts();
+            RefreshStatusBar();
+        }
+        catch (Exception ex) { ShowError($"Resolve item #{row.Item.Id} failed", ex); }
+    }
+
+    /// <summary>«→ В чат»: текст пункта уходит в композер главного оверлея.</summary>
+    private void DoOpenToChat(FactRow row)
+    {
+        try { (Application.Current as App)?.SendTextToComposer(row.Item.Content); }
+        catch (Exception ex) { ShowError($"Send to chat failed", ex); }
     }
 
     private void DoReactivate(FactRow row)
@@ -1013,9 +1298,15 @@ public partial class MemoryCenterWindow : Window
         if (_store == null) return;
         try
         {
+            RefreshLookups();                            // бейджи/фильтр пространств нуждаются в именах
+            PopulateSpaceFilter(MeetingSpaceFilter);
             var items = _store.ListItems(status: null, limit: 2000);
+            // BB-060: осмысленный титул живёт в journal-sidecar (MeetingTranscriptStore,
+            // LLM-титул → фолбэк «первая реплика»). mem_meetings.title бывает
+            // плейсхолдером («Встреча 27.11 …») — journal считаем ровно по JournalPath.
+            var infos = LoadMeetingInfos();
             _meetings.Clear();
-            foreach (var m in _store.ListMeetings(500))
+            foreach (var m in _store.ListMeetings(500).Where(MatchMeetingSpace))
             {
                 var count = items.Count(i => i.SourceMeetingId == m.Id);
                 var dur = m.EndedAtUtc is { } end && end > m.StartedAtUtc
@@ -1024,11 +1315,39 @@ public partial class MemoryCenterWindow : Window
                 var meta = Lf("L_MC_Meeting_MetaFmt",
                     m.StartedAtUtc.ToLocalTime().ToString("d MMM yyyy HH:mm", CultureInfo.CurrentUICulture),
                     dur, m.MemoryMode, count);
-                _meetings.Add(new MeetingRow(m, meta));
+                _meetings.Add(new MeetingRow(m, MeetingDisplayTitle(m, infos), meta, SpaceBadgeFor(m)));
             }
+
+
             MeetingsEmpty.Visibility = _meetings.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
         catch (Exception ex) { Error("RefreshMeetings failed", ex); }
+    }
+
+    /// <summary>journal-sidecar'ы (имя jsonl → MeetingInfo); пусто при недоступном каталоге.</summary>
+    private Dictionary<string, MeetingInfo> LoadMeetingInfos()
+    {
+        try
+        {
+            _meetingTitlesStore ??= new MeetingTranscriptStore(DataDir());
+            return _meetingTitlesStore.LoadAll()
+                .Where(i => i.JournalPath.Length > 0)
+                .GroupBy(i => Path.GetFileName(i.JournalPath), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.Last(), StringComparer.OrdinalIgnoreCase);
+        }
+        catch { return new Dictionary<string, MeetingInfo>(StringComparer.OrdinalIgnoreCase); }
+    }
+
+    /// <summary>Титул строки: journal-sidecar → mem_meetings (не-плейсхолдер) → дата старта.</summary>
+    private static string MeetingDisplayTitle(MemoryMeeting m, IReadOnlyDictionary<string, MeetingInfo> infos)
+    {
+        if (m.JournalPath.Length > 0
+            && infos.TryGetValue(Path.GetFileName(m.JournalPath), out var info)
+            && !string.IsNullOrWhiteSpace(info.Title))
+            return info.Title;
+        return !string.IsNullOrWhiteSpace(m.Title)
+            ? m.Title
+            : m.StartedAtUtc.ToLocalTime().ToString("d MMM yyyy HH:mm", CultureInfo.CurrentUICulture);
     }
 
     private async void OnMeetingOpen(object sender, System.Windows.Input.MouseButtonEventArgs e)
@@ -1056,10 +1375,23 @@ public partial class MemoryCenterWindow : Window
         if (_store == null) return;
         try
         {
+            RefreshLookups();                            // _activeProjectId + _projectInfos свежие
             var includeArchived = ShowArchivedCheck.IsChecked == true;
+            var items = _store.ListItems(status: null, limit: 2000);
+            var threads = _store.ListMeetings(500).GroupBy(m => m.ProjectId ?? 0)
+                .ToDictionary(g => g.Key, g => g.Count());
             _projects.Clear();
-            foreach (var p in _store.ListProjects(includeArchived))
-                _projects.Add(new ProjectRow(p, p.Id == _activeProjectId));
+            foreach (var p in _store.ListProjects(includeArchived)
+                         .OrderByDescending(p => p.IsSystemArea)
+                         .ThenBy(LifeAreaOrder)
+                         .ThenBy(p => p.Name))
+            {
+                var facts = items.Count(i => i.ScopeType == MemoryScopeType.Project && i.ScopeId == p.Id);
+                threads.TryGetValue(p.Id, out var tc);
+                var last = p.LastActivityUtc?.ToLocalTime().ToString("dd.MM.yyyy", CultureInfo.CurrentUICulture) ?? "—";
+                var meta = Lf("L_MCS_RowMetaFmt", facts, tc, last);
+                _projects.Add(new ProjectRow(p, p.Id == _activeProjectId, meta));
+            }
             UpdateProjectPanelState();      // refresh вкладки мог снять выделение (Clear → событие)
         }
         catch (Exception ex) { Error("RefreshProjects failed", ex); }
@@ -1073,13 +1405,78 @@ public partial class MemoryCenterWindow : Window
         {
             _creatingProject = false;                                  // выбор существующего проекта завершает режим «создание»
             _editingProject = row.Project;
-            ProjectNameBox.Text = row.Project.Name;
-            ProjectDescBox.Text = row.Project.Description;
-            ProjectArchiveBtn.Content = L(row.Project.Archived ? "L_MC_Unarchive" : "L_MC_Archive");
-            ProjectActiveBtn.IsEnabled = !row.Project.Archived && !row.IsActive;
-            ProjectDeleteBtn.IsEnabled = true;
+            LoadProjectEditor(row.Project);
         }
         UpdateProjectPanelState();          // и на выборе, и на снятии выделения
+    }
+
+    /// <summary>BB-083: наполнение карточки пространства; у системной сферы — readonly-поля и отключённые Archive/Delete.</summary>
+    private void LoadProjectEditor(MemoryProject p)
+    {
+        var isSystem = p.IsSystemArea;
+        _suppressComboEvents = true;
+        ProjectNameBox.Text = p.Name;
+        ProjectNameBox.IsReadOnly = isSystem;
+        SelectComboByTag(ProjectKindCombo, p.Kind);
+        ProjectKindCombo.IsEnabled = !isSystem;
+        ProjectDescBox.Text = p.Description;
+        // 2.58.0: пустой путь → показываем дефолтную автопапку пространства
+        // (&lt;DataDir&gt;\spaces\&lt;slug&gt;) — поле никогда не «слепое».
+        WorkspacePathBox.Text = EffectiveWorkspacePath(p);
+        IsolatedCheck.IsChecked = p.IsIsolated;
+        PlaybookBox.Text = p.PlaybookMarkdown ?? "";
+        ToolAllowlistBox.Text = p.ToolAllowlistJson ?? "";
+        var spec = SpaceToolPolicy.Parse(p.ToolAllowlistJson);
+        var hasCustom = spec.AllowedTools.Count > 0 || spec.DeniedTools.Count > 0
+                        || spec.ConfirmTools.Count > 0 || spec.AllowedCommands.Count > 0;
+        ToolPresetCombo.SelectedIndex = spec.Preset switch
+        {
+            SpaceToolPreset.InterviewSafe => 1,
+            SpaceToolPreset.WorkMeeting => 2,
+            SpaceToolPreset.PersonalCopilot => hasCustom ? 4 : 3,
+            _ => hasCustom ? 4 : 0,
+        };
+        SelectComboByTag(ScenarioCombo, p.DefaultScenarioId ?? "");
+        ProjectArchiveBtn.Content = L(p.Archived ? "L_MC_Unarchive" : "L_MC_Archive");
+        ProjectActiveBtn.IsEnabled = !p.Archived;
+        ProjectArchiveBtn.IsEnabled = !isSystem;
+        ProjectArchiveBtn.ToolTip = isSystem ? L("L_MCS_NoArchiveArea") : null;
+        ProjectDeleteBtn.IsEnabled = !isSystem;
+        ProjectDeleteBtn.ToolTip = isSystem ? L("L_MCS_NoDeleteArea") : null;
+        _suppressComboEvents = false;
+        RefreshLinkedPeople();
+    }
+
+    private static void SelectComboByTag(ComboBox box, string? tag)
+    {
+        var t = tag ?? "";
+        foreach (var it in box.Items)
+        {
+            if (it is ComboBoxItem ci && string.Equals(ci.Tag as string ?? "", t, StringComparison.Ordinal))
+            {
+                box.SelectedItem = ci;
+                return;
+            }
+            if (it is BrainstormBuddy.Config.NamedPrompt np && np.Name == t)
+            {
+                box.SelectedItem = np;
+                return;
+            }
+        }
+        if (box.Items.Count > 0) box.SelectedIndex = 0;
+    }
+
+    /// <summary>«Не менять сценарий» + пресеты из App.Config.Advanced.SystemPromptPresets.</summary>
+    private void PopulateScenarioCombo()
+    {
+        ScenarioCombo.Items.Clear();
+        ScenarioCombo.Items.Add(new ComboBoxItem { Content = L("L_MCS_ScenarioDefault"), Tag = "" });
+        var presets = (Application.Current as App)?.Config?.Advanced?.SystemPromptPresets;
+        if (presets != null)
+            foreach (var p in presets)
+                if (p != null && !string.IsNullOrWhiteSpace(p.Name))
+                    ScenarioCombo.Items.Add(p);
+        ScenarioCombo.SelectedIndex = 0;
     }
 
     /// <summary>Сброс редактора под «новый проект». Только поля UI — записи в базе нет (спека B23).</summary>
@@ -1087,12 +1484,28 @@ public partial class MemoryCenterWindow : Window
     {
         _editingProject = new MemoryProject();
         ProjectsList.SelectedItem = null;
+        _suppressComboEvents = true;
         ProjectNameBox.Text = "";
+        ProjectNameBox.IsReadOnly = false;
+        SelectComboByTag(ProjectKindCombo, "project");
+        ProjectKindCombo.IsEnabled = true;
         ProjectDescBox.Text = "";
+        WorkspacePathBox.Text = "";
+        IsolatedCheck.IsChecked = false;
+        PlaybookBox.Text = "";
+        ToolAllowlistBox.Text = "";
+        ToolPresetCombo.SelectedIndex = 0;
+        SelectComboByTag(ScenarioCombo, "");
         ProjectArchiveBtn.Content = L("L_MC_Archive");
+        ProjectArchiveBtn.IsEnabled = true;
+        ProjectArchiveBtn.ToolTip = null;
         ProjectActiveBtn.IsEnabled = false;
         ProjectDeleteBtn.IsEnabled = false;
+        ProjectDeleteBtn.ToolTip = null;
+        _suppressComboEvents = false;
+        RefreshLinkedPeople();
     }
+
 
     /// <summary>
     /// Три состояния правой панели (волна 05): пустая подсказка ↔ редактор.
@@ -1119,16 +1532,269 @@ public partial class MemoryCenterWindow : Window
         if (_store == null) return;
         var name = ProjectNameBox.Text.Trim();
         if (name.Length == 0) return;
+        // BB-083: валидация политики инструментов до записи — битый JSON отклоняем без записи.
+        var toolJson = ToolAllowlistBox.Text.Trim();
+        SpaceToolPolicySpec? spec = null;
+        if (toolJson.Length > 0)
+        {
+            spec = SpaceToolPolicy.Parse(toolJson);
+            if (spec.ParseError != null)
+            {
+                ShowInfo(Lf("L_MCS_AllowlistErrFmt", spec.ParseError));
+                return;
+            }
+        }
         try
         {
             _editingProject.Name = name;
             _editingProject.Description = ProjectDescBox.Text.Trim();
+            if (!_editingProject.IsSystemArea)
+                _editingProject.Kind = (ProjectKindCombo.SelectedItem as ComboBoxItem)?.Tag as string is "life_area"
+                    ? "life_area" : "project";
+            var ws = WorkspacePathBox.Text.Trim();
+            _editingProject.WorkspacePath = ws.Length > 0 ? ws : null;
+            _editingProject.DefaultScenarioId =
+                (ScenarioCombo.SelectedItem as ComboBoxItem)?.Tag as string is { Length: > 0 } s ? s
+                : ScenarioCombo.SelectedItem is BrainstormBuddy.Config.NamedPrompt np ? np.Name
+                : null;
+            _editingProject.IsIsolated = IsolatedCheck.IsChecked == true;
+            _editingProject.ToolAllowlistJson = spec?.ToJson();
+            _editingProject.PlaybookMarkdown = PlaybookBox.Text ?? "";
+            _editingProject.LastActivityUtc = DateTime.UtcNow;
             _store.UpsertProject(_editingProject);
             _creatingProject = false;           // запись появилась только здесь — по команде сохранения
             RefreshProjects();
             UpdateProjectPanelState();
         }
         catch (Exception ex) { Error("UpsertProject failed", ex); }
+    }
+
+    private void OnOpenImportWizard(object sender, RoutedEventArgs e)
+    {
+        App.Current.OpenImportWizard(this);
+        RefreshProjects();
+        RefreshFacts();
+    }
+
+    /// <summary>BB-083 §2.3: фоновой авто-роутер раскладывает Global-факты по сферам/проектам.</summary>
+    private async void OnAutoOrganize(object sender, RoutedEventArgs e)
+    {
+        if (_store == null || _autoOrganizing) return;
+        _autoOrganizing = true;
+        AutoOrganizeBtn.IsEnabled = false;
+        var prev = StatusBar.Text;
+        _autoOrgStatusText = L("L_MCS_AutoOrgRunning");
+        StatusBar.Text = _autoOrgStatusText;
+        try
+        {
+            var embedder = (Application.Current as App)?.MemoryEmbedder;
+            var router = new MemoryAutoRouterService(_store, embedder, _log);
+            var res = await router.AutoOrganizeGlobalMemoryAsync(500, CancellationToken.None);
+            StatusBar.Text = Lf("L_MCS_AutoOrgDoneFmt", res.Assigned, res.Skipped)
+                             + (res.PerSpaceCounts.Count > 0
+                                ? " · " + string.Join(", ", res.PerSpaceCounts
+                                    .Select(kv => $"{Lookup(_projectNames, kv.Key)}: {kv.Value}"))
+                                : "");
+            RefreshLookups();
+            RefreshCurrentTab();
+        }
+        catch (Exception ex)
+        {
+            Error("AutoOrganizeGlobalMemory failed", ex);
+            StatusBar.Text = L("L_MCS_AutoOrgFailed");
+        }
+        finally
+        {
+            _autoOrganizing = false;
+            AutoOrganizeBtn.IsEnabled = true;
+            if (StatusBar.Text == _autoOrgStatusText)
+                StatusBar.Text = prev;
+        }
+    }
+
+    private void OnWorkspaceBrowse(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Microsoft.Win32.OpenFolderDialog
+        {
+            Title = L("L_MCS_WorkspacePickTitle"),
+            Multiselect = false,
+        };
+        var dir = WorkspacePathBox.Text.Trim();
+        if (dir.Length == 0) dir = _editingProject.WorkspacePath?.Trim() ?? "";
+        if (dir.Length > 0 && Directory.Exists(dir)) dlg.InitialDirectory = dir;
+        if (dlg.ShowDialog() == true && !string.IsNullOrWhiteSpace(dlg.FolderName))
+            WorkspacePathBox.Text = dlg.FolderName;
+    }
+
+    /// <summary>DataDir приложения — каталог файла SQLite памяти.</summary>
+    private string DataDir()
+        => Path.GetDirectoryName(_store?.DbPath)
+           ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                           "BrainstormBuddy");
+
+    /// <summary>Путь, который реально будет использоваться (пользовательский либо дефолт).</summary>
+    private string EffectiveWorkspacePath(MemoryProject p)
+    {
+        try
+        {
+            return SpaceWorkspaceResolver.EffectiveWorkspacePath(DataDir(), p,
+                _store?.ListProjects(includeArchived: true));
+        }
+        catch { return p.WorkspacePath ?? ""; }
+    }
+
+    /// <summary>«Открыть папку»: создаёт при отсутствии и показывает в Проводнике.</summary>
+    private void OnWorkspaceOpen(object sender, RoutedEventArgs e)
+    {
+        var dir = WorkspacePathBox.Text.Trim();
+        if (dir.Length == 0) dir = EffectiveWorkspacePath(_editingProject);
+        if (dir.Length == 0) return;
+        try
+        {
+            if (SpaceWorkspaceResolver.EnsureDirectory(dir) && Directory.Exists(dir))
+                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"")
+                { UseShellExecute = true });
+        }
+        catch (Exception ex) { Error($"Open workspace failed: {dir}", ex); }
+    }
+
+    /// <summary>«Сбросить на стандартную» — возвращает &lt;DataDir&gt;\spaces\&lt;slug&gt;.</summary>
+    private void OnWorkspaceReset(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            WorkspacePathBox.Text = SpaceWorkspaceResolver.DefaultWorkspacePath(
+                DataDir(), _editingProject, _store?.ListProjects(includeArchived: true));
+        }
+        catch { /* резолвер не смог — оставляем как есть */ }
+    }
+
+    /// <summary>Импорт AGENTS.md / любого .md в playbook (UTF-8, дефолтная папка = WorkspacePath).</summary>
+    private void OnPlaybookImport(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = L("L_MCS_PlaybookImportTitle"),
+            Filter = L("L_MCS_MdFileFilter"),
+            FileName = "AGENTS.md",
+        };
+        var ws = WorkspacePathBox.Text.Trim();
+        if (ws.Length > 0 && Directory.Exists(ws)) dlg.InitialDirectory = ws;
+        if (dlg.ShowDialog() != true) return;
+        try
+        {
+            var text = File.ReadAllText(dlg.FileName);
+            if (text.Length > SpacePromptBuilder.MaxPlaybookChars)
+                text = text[..SpacePromptBuilder.MaxPlaybookChars];
+            PlaybookBox.Text = text;
+        }
+        catch (Exception ex) { Error($"Playbook import '{dlg.FileName}' failed", ex); }
+    }
+
+    /// <summary>Экспорт playbook в AGENTS.md (UTF-8, дефолтная папка = WorkspacePath).</summary>
+    private void OnPlaybookExport(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = L("L_MCS_PlaybookExportTitle"),
+            Filter = L("L_MCS_MdFileFilter"),
+            FileName = "AGENTS.md",
+        };
+        var ws = WorkspacePathBox.Text.Trim();
+        if (ws.Length > 0 && Directory.Exists(ws)) dlg.InitialDirectory = ws;
+        if (dlg.ShowDialog() != true) return;
+        try { File.WriteAllText(dlg.FileName, PlaybookBox.Text ?? ""); }
+        catch (Exception ex) { Error($"Playbook export '{dlg.FileName}' failed", ex); }
+    }
+
+    /// <summary>Пресет политики: 0-3 — чистый ToJson пресета; 4 — полный (patched preset в текущем JSON).</summary>
+    private void OnToolPresetChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressComboEvents || ToolPresetCombo == null || ToolAllowlistBox == null) return;
+        var tag = (ToolPresetCombo.SelectedItem as ComboBoxItem)?.Tag as string;
+        var preset = tag switch
+        {
+            "interview_safe" => SpaceToolPreset.InterviewSafe,
+            "work_meeting" => SpaceToolPreset.WorkMeeting,
+            "personal_copilot" or "personal_copilot_custom" => SpaceToolPreset.PersonalCopilot,
+            _ => SpaceToolPreset.Inherit,
+        };
+        if (tag == "personal_copilot_custom")
+        {
+            // «Полный + свои разрешения»: сохраняем уже вписанные allow/deny-списки, меняем только preset.
+            try
+            {
+                var obj = JsonNode.Parse(ToolAllowlistBox.Text) as JsonObject ?? new JsonObject();
+                obj["preset"] = SpaceToolPolicy.PresetName(preset);
+                ToolAllowlistBox.Text = obj.ToJsonString();
+            }
+            catch { ToolAllowlistBox.Text = new SpaceToolPolicySpec { Preset = preset }.ToJson(); }
+        }
+        else
+        {
+            ToolAllowlistBox.Text = new SpaceToolPolicySpec { Preset = preset }.ToJson();
+        }
+    }
+
+    // -------- Связанные люди: person_ids/people_names в AutoMatchRulesJson --------
+
+    private void RefreshLinkedPeople()
+    {
+        _linkedPeople.Clear();
+        LinkPersonCombo.Items.Clear();
+        if (_store == null) { LinkedPeopleEmpty.Visibility = Visibility.Visible; return; }
+        var ids = new List<long>();
+        var names = new List<string>();
+        try
+        {
+            if (JsonNode.Parse(_editingProject.AutoMatchRulesJson ?? "") is JsonObject obj)
+            {
+                if (obj["person_ids"] is JsonArray idsArr)
+                    ids = idsArr.Select(n => (int?)n is { } v ? (long)v : 0).Where(v => v > 0).ToList();
+                if (obj["people_names"] is JsonArray namesArr)
+                    names = namesArr.Select(n => (string?)n ?? "").Where(s => s.Length > 0).ToList();
+            }
+        }
+        catch { /* битый JSON — трактуем как «нет связей» */ }
+        var all = _store.ListPeople();
+        foreach (var p in all.Where(p => ids.Contains(p.Id) || names.Contains(p.Name, StringComparer.OrdinalIgnoreCase)))
+            _linkedPeople.Add(p);
+        LinkedPeopleEmpty.Visibility = _linkedPeople.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var p in all.Where(p => _linkedPeople.All(l => l.Id != p.Id)).OrderBy(p => p.Name))
+            LinkPersonCombo.Items.Add(p);
+        LinkPersonCombo.DisplayMemberPath = "Name";
+        if (LinkPersonCombo.Items.Count > 0) LinkPersonCombo.SelectedIndex = 0;
+    }
+
+    /// <summary>Пишет _linkedPeople обратно в AutoMatchRulesJson редактируемого проекта (в памяти, до «Сохранить»).</summary>
+    private void SaveLinkedPeople()
+    {
+        try
+        {
+            var obj = JsonNode.Parse(_editingProject.AutoMatchRulesJson ?? "") as JsonObject ?? new JsonObject();
+            obj["person_ids"] = new JsonArray(_linkedPeople.Select(p => JsonValue.Create(p.Id)).ToArray<JsonNode?>());
+            obj["people_names"] = new JsonArray(_linkedPeople.Select(p => JsonValue.Create(p.Name)).ToArray<JsonNode?>());
+            _editingProject.AutoMatchRulesJson = obj.ToJsonString();
+        }
+        catch (Exception ex) { Warn($"AutoMatchRulesJson update failed: {ex.Message}"); }
+    }
+
+    private void OnLinkPerson(object sender, RoutedEventArgs e)
+    {
+        if (LinkPersonCombo.SelectedItem is not MemoryPerson p) return;
+        _linkedPeople.Add(p);
+        SaveLinkedPeople();
+        RefreshLinkedPeople();
+    }
+
+    private void OnLinkedPersonRemove(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement fe || fe.DataContext is not MemoryPerson p) return;
+        var row = _linkedPeople.FirstOrDefault(x => x.Id == p.Id);
+        if (row == null) return;
+        _linkedPeople.Remove(row);
+        SaveLinkedPeople();
+        RefreshLinkedPeople();
     }
 
     private void OnProjectSetActive(object sender, RoutedEventArgs e)
@@ -1150,7 +1816,7 @@ public partial class MemoryCenterWindow : Window
 
     private void OnProjectArchive(object sender, RoutedEventArgs e)
     {
-        if (_store == null || ProjectsList.SelectedItem is not ProjectRow row) return;
+        if (_store == null || ProjectsList.SelectedItem is not ProjectRow row || row.Project.IsSystemArea) return;
         try
         {
             row.Project.Archived = !row.Project.Archived;
@@ -1163,7 +1829,7 @@ public partial class MemoryCenterWindow : Window
 
     private void OnProjectDelete(object sender, RoutedEventArgs e)
     {
-        if (_store == null || ProjectsList.SelectedItem is not ProjectRow row) return;
+        if (_store == null || ProjectsList.SelectedItem is not ProjectRow row || row.Project.IsSystemArea) return;
         if (AppMessageBox.Show(this, Lf("L_MC_ConfirmDeleteProject", row.Project.Name), L("L_MC_Title"),
                 MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
             return;
@@ -1250,6 +1916,45 @@ public partial class MemoryCenterWindow : Window
         catch (Exception ex) { Error($"Delete person #{p.Id} failed", ex); }
     }
 
+    /// <summary>«Заполнить из памяти»: извлекает людей из активных фактов
+    /// (PeopleAutoSyncService). С LLM — полировка заметок; без API-ключа/сети —
+    /// локальный детерминированный режим. Ручные заметки пользователя не затираются.</summary>
+    private async void OnPersonSync(object sender, RoutedEventArgs e)
+    {
+        if (_store == null || _peopleSyncing) return;
+        _peopleSyncing = true;
+        PersonSyncBtn.IsEnabled = false;
+        PersonSyncProgress.Visibility = Visibility.Visible;
+        StatusBar.Text = L("L_MCP_Syncing");
+        try
+        {
+            IApiClient? api = null;
+            var app = App.Current;
+            if (app?.ApiClient != null && app.Config != null)
+            {
+                try { api = ResolveMemoryApiClient.Resolve(app.Config, app.ApiClient, _log ?? app.Logger); }
+                catch { api = app.ApiClient; }
+            }
+            var svc = new PeopleAutoSyncService(api, _log);
+            var res = await Task.Run(() => svc.SyncFromMemoryWithLlmAsync(_store))
+                .ConfigureAwait(true);
+            RefreshPeople();
+            StatusBar.Text = Lf("L_MCP_SyncDoneFmt", res.Created, res.Updated);
+        }
+        catch (Exception ex)
+        {
+            Error("People sync failed", ex);
+            StatusBar.Text = L("L_MCP_SyncFailed");
+        }
+        finally
+        {
+            _peopleSyncing = false;
+            PersonSyncProgress.Visibility = Visibility.Collapsed;
+            PersonSyncBtn.IsEnabled = true;
+        }
+    }
+    private bool _peopleSyncing;
+
     // ------------------------------------------------ Fact-job карточка -------
 
     /// <summary>App.FactJobChanged прилетает с фон-потока → маршалим на UI.</summary>
@@ -1259,6 +1964,15 @@ public partial class MemoryCenterWindow : Window
         {
             _factJob = job;
             RefreshFactJobCard();
+            // BB-059 #18/#17: после завершения экстракции факты/люди уже в базе —
+            // обновляем вкладку и список людей, чтобы фильтр видел новые связи.
+            if (job.Status is not (FactJobStatus.Queued or FactJobStatus.Running))
+            {
+                if (MainTabs?.SelectedItem is TabItem { } tab && ReferenceEquals(tab, FactsTab))
+                    RefreshFacts();
+                else
+                    RefreshLookups();
+            }
         }));
     }
 
@@ -1475,9 +2189,14 @@ public partial class MemoryCenterWindow : Window
     public sealed class MeetingRow
     {
         public MemoryMeeting Meeting { get; }
+        /// <summary>BB-060: осмысленный титул (journal-sidecar → не-плейсхолдер → дата).</summary>
+        public string Title { get; }
         public string MetaText { get; }
+        /// <summary>BB-083: бейдж пространства встречи («Сфера: Здоровье» / «NDA …»).</summary>
+        public string SpaceBadge { get; }
         public bool HasSummary => Meeting.Summary.Length > 0;
-        public MeetingRow(MemoryMeeting m, string meta) { Meeting = m; MetaText = meta; }
+        public MeetingRow(MemoryMeeting m, string title, string meta, string spaceBadge = "") { Meeting = m; Title = title; MetaText = meta; SpaceBadge = spaceBadge; }
+        public override string ToString() => $"{Title} · {SpaceBadge} · {MetaText}";
     }
 
     public sealed class ProjectRow : INotifyPropertyChanged
@@ -1489,7 +2208,19 @@ public partial class MemoryCenterWindow : Window
             get => _isActive;
             set { _isActive = value; PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsActive))); }
         }
-        public ProjectRow(MemoryProject p, bool isActive) { Project = p; _isActive = isActive; }
+        /// <summary>BB-083: «Сфера жизни» / «Проект» + NDA-маркер; для бейджа под именем в списке.</summary>
+        public string RowMeta
+        {
+            get
+            {
+                var kind = L(Project.IsSystemArea ? "L_MCS_KindArea" : (Project.Kind == "life_area" ? "L_MCS_KindAreaShort" : "L_MCS_KindProject"));
+                return Project.IsIsolated ? $"{kind} · NDA" : kind;
+            }
+        }
+        /// <summary>Строка «Фактов: N · Тредов: M · Активность: дата» под именем.</summary>
+        public string Meta { get; }
+        public ProjectRow(MemoryProject p, bool isActive, string meta = "") { Project = p; _isActive = isActive; Meta = meta; }
+        public override string ToString() => $"{Project.Name} · {RowMeta}";
         public event PropertyChangedEventHandler? PropertyChanged;
     }
 
@@ -1500,6 +2231,7 @@ public partial class MemoryCenterWindow : Window
         public bool HasError => !string.IsNullOrEmpty(Job.Error);
         public bool CanRetry => Job.Status is "failed" or "running" or "pending";
         public JobRow(MemoryJob j, string meta) { Job = j; MetaText = meta; }
+        public override string ToString() => $"{Job.Kind} · {Job.Status} · {MetaText}";
     }
 }
 
@@ -1533,6 +2265,34 @@ public sealed class MemoryTypeBrushConverter : IValueConverter
         [MemoryItemType.PersonFact] = "AccentSoftBrush",
         [MemoryItemType.ProjectFact] = "AccentBrush",
     };
+    /// <summary>Контрастная заливка под белый текст: множительный даунскейл
+    /// цвета к чёрному, пока контраст с белым не достигнет 4.5 (WCAG AA).
+    /// Детерминировано для обеих тем, без пер-брашевых таблиц. Не Solid —
+    /// возвращает нейтральный slate #3a4a68 (белый читается в обеих темах).</summary>
+    private static Brush BadgeFill(Brush src)
+    {
+        if (src is not SolidColorBrush scb)
+            return new SolidColorBrush(Color.FromRgb(0x3a, 0x4a, 0x68));
+        var c = scb.Color;
+        for (var k = 0; k < 24 && ContrastWhite(c) < 4.5; k++)
+            c = Color.FromRgb(
+                (byte)Math.Round(c.R * 0.82, MidpointRounding.AwayFromZero),
+                (byte)Math.Round(c.G * 0.82, MidpointRounding.AwayFromZero),
+                (byte)Math.Round(c.B * 0.82, MidpointRounding.AwayFromZero));
+        return new SolidColorBrush(c);
+    }
+
+    private static double ContrastWhite(Color c)
+    {
+        var l = 0.2126 * Srgb(c.R) + 0.7152 * Srgb(c.G) + 0.0722 * Srgb(c.B);
+        return 1.05 / (l + 0.05);
+    }
+
+    private static double Srgb(byte v)
+    {
+        var s = v / 255.0;
+        return s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+    }
 
     public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
     {
@@ -1540,19 +2300,12 @@ public sealed class MemoryTypeBrushConverter : IValueConverter
         var brush = Application.Current?.TryFindResource(key) as Brush
                     ?? System.Windows.Media.Brushes.Gray;
         var mode = parameter as string;
+        // BB-059 #1: белый текст на 18%-тонировке нечитаем в обеих темах —
+        // подпись белая на контрастно тёмной заливке оттенка типа.
         if (mode == "fg")
-        {
-            // на пастельных warn/bolt-цветах читается тёмный текст, на остальных — белый
-            return key is "WarnBrush" or "BoltBrush"
-                ? Application.Current?.TryFindResource("BgBrush") as Brush ?? System.Windows.Media.Brushes.Black
-                : System.Windows.Media.Brushes.White;
-        }
+            return System.Windows.Media.Brushes.White;
         if (mode == "bg")
-        {
-            var clone = brush.Clone();
-            clone.Opacity = 0.18;
-            return clone;
-        }
+            return BadgeFill(brush);
         return brush;
     }
 
@@ -1576,10 +2329,10 @@ public sealed class MemoryJobStatusBrushConverter : IValueConverter
         var brush = Application.Current?.TryFindResource(key) as Brush
                     ?? System.Windows.Media.Brushes.Gray;
         var mode = parameter as string;
+        // BB-059 #1: белый текст на 18%-подложке нечитаем (особенно в Light);
+        // чип-конвенция центра памяти — насыщенный цвет статуса на той же тонировке.
         if (mode == "fg")
-            return key == "WarnBrush"
-                ? Application.Current?.TryFindResource("BgBrush") as Brush ?? System.Windows.Media.Brushes.Black
-                : System.Windows.Media.Brushes.White;
+            return brush;
         if (mode == "bg")
         {
             var clone = brush.Clone();

@@ -4,8 +4,8 @@ namespace BrainstormBuddy.Stt;
 
 /// <summary>
 /// Встроенный STT: GigaAM v3 e2e CTC (INT8 ONNX, BPE-словарь 257) через ONNX Runtime.
-/// Отличия от v2 (NativeGigaamSttService): фронтенд n_fft=win=320 без center-паддинга
-/// и BPE-декодер. Входная труба та же: WAV → 16кГц mono → лог-мел → ONNX → CTC → текст.
+/// Единственная версия встроенного GigaAM (v2 удалена в 2.52.0): фронтенд n_fft=win=320
+/// без center-паддинга и BPE-декодер. Входная труба: WAV → 16кГц mono → лог-мел → ONNX → CTC → текст.
 /// </summary>
 public sealed class NativeGigaamV3SttService : IGigaamSttEngine
 {

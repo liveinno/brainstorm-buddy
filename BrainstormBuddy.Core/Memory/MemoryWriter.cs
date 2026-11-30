@@ -1,3 +1,5 @@
+using System.Text;
+using System.Threading;
 using BrainstormBuddy.Services;
 
 namespace BrainstormBuddy.Memory;
@@ -15,11 +17,65 @@ public sealed record AttachmentApplyOptions(
     bool ForcePending = false);
 
 /// <summary>
+/// Контекст входящего источника текущего хода LLM (входящее Telegram-медиа,
+/// прикреплённый файл и т.п.). Выставляется слоем канала (App.Telegram) через
+/// <see cref="MemoryWriter.CurrentSourceContext"/> до запуска ask-цепочки:
+/// <see cref="Format"/> — человекочитаемый блок, одинаково идёт и в контекст
+/// LLM (чтобы модель видела файл/отправителя/путь), и в
+/// <see cref="MemoryItem.SourceQuote"/> каждого факта, созданного в этом ходе.
+/// Метки полей («Файл:», «Путь:»…) — стабильный контракт: их парсит
+/// диалог источника в MemoryCenterWindow.
+/// </summary>
+public sealed record MemorySourceContext(
+    /// <summary>«Telegram голосовое» / «Telegram файл» / «Вложение» и т.п.</summary>
+    string Kind,
+    string? FileName,
+    /// <summary>Полный путь сохранённого файла на диске (должен пережить сессию).</summary>
+    string? FullPath,
+    string? Sender = null,
+    string? ForwardedFrom = null,
+    DateTime? MessageDate = null,
+    long? SizeBytes = null,
+    TimeSpan? Duration = null)
+{
+    /// <summary>Структурированный блок метаданных (построчный «Метка: значение»).</summary>
+    public string Format()
+    {
+        var sb = new StringBuilder(160);
+        sb.Append("Тип: ").AppendLine(Kind);
+        if (!string.IsNullOrWhiteSpace(FileName)) sb.Append("Файл: ").AppendLine(FileName.Trim());
+        if (!string.IsNullOrWhiteSpace(FullPath)) sb.Append("Путь: ").AppendLine(FullPath.Trim());
+        if (!string.IsNullOrWhiteSpace(Sender)) sb.Append("Отправитель: ").AppendLine(Sender.Trim());
+        if (!string.IsNullOrWhiteSpace(ForwardedFrom))
+            sb.Append("Переслано от: ").AppendLine(ForwardedFrom.Trim());
+        if (MessageDate is { } d)
+            sb.Append("Дата: ").AppendLine(d.ToString("dd.MM.yyyy HH:mm"));
+        if (SizeBytes is { } sz) sb.Append("Размер: ").AppendLine(FormatSize(sz));
+        if (Duration is { } dur && dur > TimeSpan.Zero)
+            sb.Append("Длительность: ").AppendLine($"{(int)dur.TotalMinutes:d2}:{dur.Seconds:d2}");
+        return sb.ToString().TrimEnd();
+    }
+
+    /// <summary>Компактный размер файла («812 КБ» / «3.4 МБ» / «1.2 ГБ»).</summary>
+    public static string FormatSize(long bytes)
+        => bytes switch
+        {
+            >= 1L << 30 => $"{bytes / (double)(1L << 30):0.#} ГБ",
+            >= 1L << 20 => $"{bytes / (double)(1L << 20):0.#} МБ",
+            >= 1L << 10 => $"{bytes / (double)(1L << 10):0.#} КБ",
+            _ => $"{bytes} Б"
+        };
+}
+
+/// <summary>
 /// Применяет memory-директивы из ответа LLM (<see cref="MemoryDirectiveParser"/>)
-/// к <see cref="IMemoryStore"/>. Add → вставка fact-item'а (scope Meeting при
-/// наличии meetingId, иначе Global); Update → supersession-цепочка (старый item →
-/// Superseded, новый → Active); Forget → Invalidate ближайшего активного item'а.
-/// Ошибки одной директивы не роняют остальные; не-применённые уходят в Warn-лог.
+/// к <see cref="IMemoryStore"/>. Add → вставка fact-item'а: type из атрибута
+/// type="..." (<see cref="Extraction.MemoryExtractor.MapType"/>, по умолчанию Fact),
+/// scope — <see cref="MemoryScopeResolver"/>: space="..." → Project, иначе сфера
+/// встречи или Global. person="..." задаёт независимую связь PersonId;
+/// неизвестное имя создаёт карточку. Update →
+/// supersession-цепочка (старый item → Superseded, новый → Active);
+/// Forget → Invalidate ближайшего активного item'а.
 ///
 /// Дедупликация: все Add-директивы батча прогоняются через
 /// <see cref="IMemoryConsolidator"/> (если передан — обычно из App), который
@@ -35,18 +91,33 @@ public sealed class MemoryWriter
     private const string AttachmentSourceTag = "attachment-directive";
     private const int MatchLimit = 5;
 
+    /// <summary>
+    /// Контекст входящего источника текущего хода (AsyncLocal — течёт по цепочке
+    /// await внутри одного ask). Канал (App.Telegram) ставит его до запуска движка
+    /// и снимает в finally; директивы, применённые в этом ходе, получают его блок
+    /// в <see cref="MemoryItem.SourceQuote"/> — независимо от того, указала ли
+    /// модель источник сама (её source="..." дописывается рядом через
+    /// <see cref="ComposeSourceQuote"/>).
+    /// </summary>
+    public static readonly AsyncLocal<MemorySourceContext?> CurrentSourceContext = new();
+
     private readonly IMemoryStore _store;
     private readonly LoggingService? _logger;
     private readonly MemoryConsolidator? _consolidator;
+    private readonly Func<long?>? _activeProjectId;
 
     /// <param name="consolidator">Конкретный консолидатор (не интерфейс —
     /// нужен ApplyAsync для самой вставки; IMemoryConsolidator его не гарантирует).</param>
+    /// <param name="activeProjectSource">Пространство активного треда
+    /// (MemoryConfig.ActiveProjectId): фолбэк сферы #20, когда атрибут space,
+    /// проект встречи и смысловая инференция не дали результата.</param>
     public MemoryWriter(IMemoryStore store, LoggingService? logger = null,
-        MemoryConsolidator? consolidator = null)
+        MemoryConsolidator? consolidator = null, Func<long?>? activeProjectSource = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _logger = logger;
         _consolidator = consolidator;
+        _activeProjectId = activeProjectSource;
     }
 
     /// <summary>
@@ -80,7 +151,7 @@ public sealed class MemoryWriter
         {
             var d = dirs[i];
             if (d.Kind == MemoryDirectiveKind.Add && !string.IsNullOrWhiteSpace(d.Old))
-                addCandidates.Add((i, NewFactItem(d.Old.Trim(), meetingId, opts)));
+                addCandidates.Add((i, NewFactItem(d, meetingId, opts)));
             else
                 nonAdd.Add(d);
         }
@@ -152,6 +223,11 @@ public sealed class MemoryWriter
         {
             _logger?.Error("MemoryWriter.ApplyAsync: ошибка применения директив", ex, LogCategory);
         }
+        if (applied.Count > 0)
+        {
+            await new PeopleAutoSyncService(log: _logger).SyncFromMemoryAsync(_store, ct)
+                .ConfigureAwait(false);
+        }
         return applied;
     }
 
@@ -164,17 +240,19 @@ public sealed class MemoryWriter
         var seen = new HashSet<string>(StringComparer.Ordinal);
         try
         {
+            // Дедуп в пределах сферы: одинаковые факты в разных сферах — легальные
+            // разные записи (#20); источник-нейтральная нормализация текста та же.
             foreach (var it in _store.ListItems(status: MemoryItemStatus.Active, limit: 5000))
-                seen.Add(TextNormalizer.Normalize(it.Content));
+                seen.Add(FactKey(it));
             foreach (var it in _store.ListItems(status: MemoryItemStatus.Pending, limit: 5000))
-                seen.Add(TextNormalizer.Normalize(it.Content));
+                seen.Add(FactKey(it));
         }
         catch { /* стор без выборки — дедупим только внутри батча */ }
 
         var batch = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (idx, item) in candidates)
         {
-            var norm = TextNormalizer.Normalize(item.Content);
+            var norm = FactKey(item);
             if (norm.Length == 0 || !batch.Add(norm) || seen.Contains(norm))
             {
                 _logger?.Debug($"MemoryWriter: Add-дубликат (fallback), пропуск: '{Trunc(item.Content)}'", LogCategory);
@@ -186,6 +264,10 @@ public sealed class MemoryWriter
         }
         return inserted;
     }
+
+    private static string FactKey(MemoryItem it)
+        => $"{it.ScopeType}:{it.ScopeId?.ToString() ?? "-"}:{TextNormalizer.Normalize(it.Content)}";
+
 
     private string? ApplyOne(MemoryDirective d, long? meetingId, AttachmentApplyOptions? opts)
     {
@@ -205,7 +287,7 @@ public sealed class MemoryWriter
                         return null;
                     }
                 }
-                var item = NewFactItem(d.Old, meetingId, opts);
+                var item = NewFactItem(d, meetingId, opts);
                 _store.InsertItem(item);
                 return $"добавлено: {d.Old}";
             }
@@ -223,7 +305,8 @@ public sealed class MemoryWriter
                     return null;
                 }
                 // Сначала вставляем новый — получаем id для superseded_by-ссылки.
-                var newItem = NewFactItem(d.New, meetingId ?? oldItem.SourceMeetingId, opts);
+                var newDir = d with { Kind = MemoryDirectiveKind.Add, Old = d.New.Trim(), New = null };
+                var newItem = NewFactItem(newDir, meetingId ?? oldItem.SourceMeetingId, opts);
                 var newId = _store.InsertItem(newItem);
                 _store.SetStatus(oldItem.Id, MemoryItemStatus.Superseded, newId);
                 return $"обновлено: {d.New}";
@@ -244,21 +327,44 @@ public sealed class MemoryWriter
         }
     }
 
-    private static MemoryItem NewFactItem(string content, long? meetingId,
-        AttachmentApplyOptions? opts = null) => new()
+    private MemoryItem NewFactItem(MemoryDirective d, long? meetingId,
+        AttachmentApplyOptions? opts = null)
     {
-        ScopeType = meetingId != null ? MemoryScopeType.Meeting : MemoryScopeType.Global,
-        ScopeId = meetingId,
-        Type = MemoryItemType.Fact,
-        Content = content,
-        Status = opts is { ForcePending: true } ? MemoryItemStatus.Pending : MemoryItemStatus.Active,
-        Source = opts?.DocumentId != null ? AttachmentSourceTag : SourceTag,
-        SourceMeetingId = meetingId,
-        SourceDocumentId = opts?.DocumentId,
-        SourceDocName = opts?.DocName,
-        SourceDocSha256 = opts?.DocSha256,
-        SourceAnchor = opts?.Anchor
-    };
+        var res = MemoryScopeResolver.Resolve(_store, d.Person, d.Space, meetingId,
+            inferText: d.Old, activeProjectId: _activeProjectId?.Invoke());
+        return new MemoryItem
+        {
+            ScopeType = res.Scope.Type,
+            ScopeId = res.Scope.Id,
+            PersonId = res.PersonId,
+            Type = Extraction.MemoryExtractor.MapType(d.Type),
+            Content = d.Old.Trim(),
+            Status = Extraction.MemoryExtractor.MapStatus(d.Status)
+                ?? (opts is { ForcePending: true } ? MemoryItemStatus.Pending : MemoryItemStatus.Active),
+            Source = opts?.DocumentId != null ? AttachmentSourceTag : SourceTag,
+            SourceMeetingId = meetingId,
+            SourceDocumentId = opts?.DocumentId,
+            SourceDocName = opts?.DocName,
+            SourceDocSha256 = opts?.DocSha256,
+            SourceAnchor = opts?.Anchor,
+            SourceQuote = ComposeSourceQuote(d.Source),
+        };
+    }
+
+    /// <summary>
+    /// SourceQuote факта: системный блок метаданных входящего источника
+    /// (<see cref="CurrentSourceContext"/> — файл/путь/отправитель, всегда,
+    /// независимо от LLM) + необязательная подпись source="...", которую модель
+    /// указала в самой директиве (строкой «Источник (LLM): …»). Оба null → null.
+    /// </summary>
+    private static string? ComposeSourceQuote(string? llmSource)
+    {
+        var sys = CurrentSourceContext.Value?.Format();
+        var llm = string.IsNullOrWhiteSpace(llmSource) ? null : llmSource.Trim();
+        if (sys == null && llm == null) return null;
+        if (llm == null) return sys;
+        return (sys ?? "") + (sys == null ? "" : "\n") + $"Источник (LLM): {llm}";
+    }
 
     /// <summary>
     /// Ближайший активный item по тексту директивы: FTS при доступности,

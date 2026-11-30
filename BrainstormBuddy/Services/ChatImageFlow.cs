@@ -116,7 +116,13 @@ public sealed class ChatImageFlow
     public ChatImageTileVm? GetTile(string imageId)
     {
         var s = _store.Get(imageId);
-        return s == null ? null : TileFromStored(s);
+        if (s == null) return null;
+        var tile = TileFromStored(s);
+        // Тайл пузыря приходит без Thumb (раньше так и оставался → пустой прямоугольник
+        // в пузыре) — превью догружаем фоном, INPC сам обновит Image.
+        if (tile.Thumb == null && tile.State != ChatImageTileState.Error)
+            _ = Task.Run(() => HydrateTileThumbAsync(tile));
+        return tile;
     }
 
     /// <summary>Вернуть тайлы в черновик (отправка не доехала — оверлей закрыт).
@@ -129,6 +135,10 @@ public sealed class ChatImageFlow
         RenumberCaptions();
         if (CurrentMeetingId != null) PersistDraft(CurrentMeetingId);
         DraftChanged?.Invoke();
+        // Тайлы, вернувшиеся без превью (восстановлены по ссылке) — фоновая
+        // догрузка Thumb, иначе в полосе черновика остаются пустые плашки.
+        var missing = _draft.Where(t => t.Thumb == null && t.State != ChatImageTileState.Error).ToList();
+        if (missing.Count > 0) _ = Task.Run(() => HydrateThumbsAsync(missing));
     }
 
     /// <summary>Есть ли в черновике хотя бы одна картинка.</summary>
@@ -201,7 +211,7 @@ public sealed class ChatImageFlow
         PersistDraft(meetingId);
         DraftChanged?.Invoke();
         if (tile.State == ChatImageTileState.Preparing)
-            _ = Task.Run(() => HydrateDraftThumbAsync(tile));
+            _ = Task.Run(() => HydrateTileThumbAsync(tile));
     }
 
     /// <summary>«Убрать из сообщения» у тайла черновика.</summary>
@@ -247,7 +257,11 @@ public sealed class ChatImageFlow
         if (meetingId != null) PersistDraft(meetingId);
         DraftChanged?.Invoke();
         // Превью тайлов грузим фоново — thumb может отсутствовать в первый кадр.
-        _ = Task.Run(LoadMissingThumbsAsync);
+        // Снимок списка берём НА UI-ПОТОКЕ: иначе фоновый Where по _draft гонится
+        // с UI-мутациями черновика (InvalidOperationException) и превью молча не
+        // догружались — пустые плашки в полосе (баг 05/06).
+        var missing = _draft.Where(t => t.Thumb == null && t.State != ChatImageTileState.Error).ToList();
+        if (missing.Count > 0) _ = Task.Run(() => HydrateThumbsAsync(missing));
     }
 
     // ── Отправка ────────────────────────────────────────────────────────────
@@ -464,10 +478,72 @@ public sealed class ChatImageFlow
         }
     }
 
+    /// <summary>
+    /// Тайл из готовых байт картинки (screen.share_to_chat): та же подготовка,
+    /// что для clipboard (декод → оригинал → preview/send-копия → Ready),
+    /// но БЕЗ черновика — тайл сразу уходит в отправку/пост в чат.
+    /// Тяжёлые шаги — фоном; мутаций черновика нет, DraftChanged не трогаем.
+    /// </summary>
+    public async Task<ChatImageTileVm?> PrepareTileFromBytesAsync(
+        byte[] bytes, string fileName, CancellationToken ct = default)
+    {
+        ChatImageTileVm? result = null;
+        await Task.Run(async () =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var decoded = ChatImageCodec.TryDecode(bytes, fileName);
+            if (decoded == null) return;
+            var stored = _store.SaveOriginal(bytes, fileName, decoded.Mime, decoded.W, decoded.H);
+            var imageId = stored.Ref.ImageId;
+            var dir = Path.GetDirectoryName(stored.OriginalPath)!;
+
+            var preview = ChatImageCodec.MakePreviewPng(bytes, decoded.W, decoded.H);
+            var previewPath = Path.Combine(dir, "preview.png");
+            await File.WriteAllBytesAsync(previewPath, preview, ct);
+            _store.RegisterPreview(imageId, previewPath);
+
+            var send = ChatImageCodec.MakeSendCopy(bytes, decoded.Mime, decoded.W, decoded.H);
+            string sendPath;
+            if (!ReferenceEquals(send.Bytes, bytes) && !send.Bytes.AsSpan().SequenceEqual(bytes))
+            {
+                var ext = send.Mime == "image/jpeg" ? ".jpg" : ".png";
+                sendPath = Path.Combine(dir, "send" + ext);
+                await File.WriteAllBytesAsync(sendPath, send.Bytes, ct);
+                _store.RegisterSendCopy(imageId, sendPath, send.Mime, send.W, send.H, send.Bytes.LongLength);
+            }
+            else
+            {
+                sendPath = stored.OriginalPath;
+                _store.RegisterSendCopy(imageId, sendPath, stored.Ref.MimeType,
+                    stored.Ref.Width, stored.Ref.Height, stored.Ref.ByteSize);
+            }
+            var final = _store.Get(imageId)!;
+            var thumb = ChatImageCodec.ToBitmap(preview);
+            result = new ChatImageTileVm
+            {
+                ImageId = imageId,
+                FileName = Path.GetFileName(fileName),
+                OriginalPath = final.OriginalPath,
+                PreviewPath = previewPath,
+                SendPath = sendPath,
+                Mime = final.Ref.MimeType,
+                Width = final.Ref.Width,
+                Height = final.Ref.Height,
+                ByteSize = final.Ref.ByteSize,
+                SendByteSize = final.SendByteSize,
+                Thumb = thumb,
+                State = ChatImageTileState.Ready,
+            };
+        }, ct).ConfigureAwait(false);
+        return result;
+    }
+
     /// <summary>Поднять превью тайла из хранилища: preview.png, иначе декод оригинала
     /// на лету. Файл недоступен → MarkState(Missing) + тайл Error (не молчим).
-    /// Preparing→Ready по факту загрузки; мутации тайла — на UI-потоке.</summary>
-    private async Task HydrateDraftThumbAsync(ChatImageTileVm tile)
+    /// Preparing→Ready по факту загрузки; мутации тайла — на UI-потоке.
+    /// DraftChanged поднимаем только для тайлов черновика — тайлы пузырей (GetTile)
+    /// обновляются собственным INPC без пересборки полосы.</summary>
+    private async Task HydrateTileThumbAsync(ChatImageTileVm tile)
     {
         BitmapSource? bmp = null;
         var gone = false;
@@ -506,13 +582,15 @@ public sealed class ChatImageFlow
             {
                 tile.State = ChatImageTileState.Ready;
             }
-            DraftChanged?.Invoke();
+            if (_draft.Contains(tile)) DraftChanged?.Invoke();
         });
     }
 
-    private async Task LoadMissingThumbsAsync()
+    /// <summary>Догрузить Thumb для уже снятого (UI-потоком) снимка тайлов —
+    /// без чтения _draft на фоне.</summary>
+    private async Task HydrateThumbsAsync(IReadOnlyList<ChatImageTileVm> tiles)
     {
-        foreach (var tile in _draft.Where(t => t.Thumb == null && t.State != ChatImageTileState.Error).ToList())
-            await HydrateDraftThumbAsync(tile);
+        foreach (var tile in tiles)
+            await HydrateTileThumbAsync(tile);
     }
 }

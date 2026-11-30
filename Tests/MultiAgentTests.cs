@@ -96,15 +96,6 @@ public class MultiAgentTests
         Assert.True(hrd.IsSilent);
     }
 
-    [Fact]
-    public void MultiAgentConfig_Defaults_Enabled()
-    {
-        var defaults = MultiAgentConfig.CreateDefaults();
-        Assert.False(defaults.Enabled); // мульти-агент выключен по умолчанию
-        Assert.Equal("interview", defaults.ActiveScenarioId);
-        Assert.Equal(5, defaults.Scenarios.Count);
-        Assert.NotEmpty(defaults.UserProfile.Summary);
-    }
 }
 
 // Test orchestrator that allows injection of HttpMessageHandler

@@ -39,7 +39,7 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
         Enabled = true,
     };
 
-    private readonly Func<string, int, int, CancellationToken, Task<List<MemoryRecallHit>>> _searchMemory;
+    private readonly Func<string, int, int, string?, string?, CancellationToken, Task<List<MemoryRecallHit>>> _searchMemory;
     private readonly Func<string, MeetingSearchOptions?, CancellationToken, Task<MeetingSearchResult>> _searchMeetings;
     private readonly Func<int> _extraBudgetTokens;
     private readonly Func<string?> _scopeLabel;
@@ -50,12 +50,9 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
     private readonly IMcpToolTransport? _fallback;
     private readonly LoggingService? _log;
 
-    /// <summary>Жёсткий предел поисковых вызовов (search/read) в одном ответе:
-    /// каждый шаг заново отправляет накопленный контекст, поэтому «ещё один
-    /// уточняющий запрос» после восьми попыток дороже, чем итог с ограничением.
-    /// Бюджет токенов остаётся основным лимитом; этот предел защищает от
-    /// бесконечного перебора формулировок.</summary>
-    private const int MaxSearchCalls = 8;
+    private readonly Func<int>? _getMaxSearchCalls;
+
+    private int MaxSearchCalls => Math.Max(0, _getMaxSearchCalls?.Invoke() ?? 0);
 
     /// <summary>
     /// Состояние одного ответа: бюджет, счётчики, дедуп, источники и цитаты.
@@ -110,7 +107,7 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
     private static readonly AsyncLocal<RequestState?> _request = new();
 
     public BuiltinMemoryTools(
-        Func<string, int, int, CancellationToken, Task<List<MemoryRecallHit>>> searchMemory,
+        Func<string, int, int, string?, string?, CancellationToken, Task<List<MemoryRecallHit>>> searchMemory,
         Func<string, MeetingSearchOptions?, CancellationToken, Task<MeetingSearchResult>> searchMeetings,
         Func<int> extraBudgetTokens,
         Func<string?> scopeLabel,
@@ -119,7 +116,8 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
         Func<bool>? memoryEnabled = null,
         Func<bool>? meetingsEnabled = null,
         Func<string?>? currentMeetingId = null,
-        Func<DateOnly>? today = null)
+        Func<DateOnly>? today = null,
+        Func<int>? getMaxSearchCalls = null)
     {
         _searchMemory = searchMemory;
         _searchMeetings = searchMeetings;
@@ -131,6 +129,7 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
         _meetingsEnabled = meetingsEnabled;
         _currentMeetingId = currentMeetingId;
         _today = today;
+        _getMaxSearchCalls = getMaxSearchCalls;
     }
 
     /// <summary>Начать запрос: новое состояние для ЭТОГО async-потока;
@@ -186,6 +185,8 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
             JsonDocument.Parse("""
             {"type":"object","properties":{
               "query":{"type":"string","description":"Поисковый запрос словами пользователя"},
+              "scope":{"type":"string","description":"Сфера: 'active' (контекст треда: активный проект + общие факты + люди), 'all' (кросс-поиск по всем пространствам), 'global' (только общая сфера)"},
+              "person":{"type":"string","description":"Имя человека — вопрос про конкретную персону возвращает только факты о ней"},
               "limit":{"type":"integer","minimum":1,"maximum":50,"description":"Максимум фактов (по умолчанию 20)"}
             },"required":["query"]}
             """).RootElement.Clone(), McpActionRisk.ReadOnly),
@@ -249,16 +250,25 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
             return _fallback?.CallToolAsync(server, tool, argsJson, progress, ct)
                 ?? Task.FromResult(new McpToolCallResult(
                     "ERROR: встроенный поиск не настроен, внешний MCP-сервер недоступен", true, 0));
-        return tool.OriginalName switch
+        return ExecuteToolAsync(tool.OriginalName, argsJson, progress, ct);
+    }
+
+    /// <summary>
+    /// Переиспользуемый адаптер: единая точка вызова встроенных инструментов
+    /// по оригинальному имени. IBuddyTool-обёртки (memory_search и др.) зовут
+    /// его же, что и MCP-путь — логика поиска не дублируется (BB-079).
+    /// </summary>
+    public Task<McpToolCallResult> ExecuteToolAsync(
+        string originalName, string argsJson,
+        IProgress<McpToolProgress>? progress, CancellationToken ct)
+        => originalName switch
         {
             OriginalMemorySearch => SearchMemoryAsync(argsJson, progress, ct),
             OriginalMeetingsSearch => SearchMeetingsAsync(argsJson, progress, ct),
             OriginalSourceRead => ReadSourceAsync(argsJson, progress, ct),
             _ => Task.FromResult(new McpToolCallResult(
-                $"ERROR: неизвестный встроенный инструмент «{tool.OriginalName}»", true, 0)),
+                $"ERROR: неизвестный встроенный инструмент «{originalName}»", true, 0)),
         };
-    }
-
     private async Task<McpToolCallResult> SearchMemoryAsync(
         string argsJson, IProgress<McpToolProgress>? progress, CancellationToken ct)
     {
@@ -271,7 +281,8 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
         var limit = Math.Clamp(args.Limit ?? 20, 1, 50);
         // Точный повтор того же запроса в этом ответе не даст новых фрагментов
         // (выданные source уже дедуплицированы) — сразу говорим модели об этом.
-        var signature = "memory|" + query.ToLowerInvariant() + "|" + limit;
+        var signature = "memory|" + query.ToLowerInvariant() + "|" + limit
+            + "|" + (args.Scope ?? "") + "|" + (args.Person ?? "");
         lock (state.Gate)
         {
             if (!state.SearchSeen.Add(signature))
@@ -286,7 +297,8 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
         lock (state.Gate)
         {
             state.Calls++;
-            overLimit = state.Calls > MaxSearchCalls;
+            var callLimit = MaxSearchCalls;
+            overLimit = callLimit > 0 && state.Calls > callLimit;
             remaining = state.Budget - state.Spent;
         }
         if (overLimit)
@@ -296,7 +308,8 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
 
         progress?.Report(new McpToolProgress(null, null,
             UiText.Tr("Ищу в памяти…", "Searching memory…")));
-        var hits = await _searchMemory(query, limit, Math.Min(remaining, 8000), ct)
+        var hits = await _searchMemory(query, limit, Math.Min(remaining, 8000),
+                args.Scope, args.Person, ct)
             .ConfigureAwait(false);
 
         var payload = new StringBuilder();
@@ -415,7 +428,8 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
         lock (state.Gate)
         {
             state.Calls++;
-            overLimit = state.Calls > MaxSearchCalls;
+            var callLimit = MaxSearchCalls;
+            overLimit = callLimit > 0 && state.Calls > callLimit;
             remaining = state.Budget - state.Spent;
         }
         if (overLimit)
@@ -608,7 +622,8 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
         lock (state.Gate)
         {
             state.Calls++;
-            overLimit = state.Calls > MaxSearchCalls;
+            var limit = MaxSearchCalls;
+            overLimit = limit > 0 && state.Calls > limit;
             remaining = state.Budget - state.Spent;
         }
         if (overLimit)
@@ -778,7 +793,7 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
         string? Meeting, string? MeetingDate, string? Time, string? Speaker);
 
     private sealed record ParsedArgs(string? Query, int? Limit, string? Source,
-        string? DateFrom = null, string? DateTo = null);
+        string? DateFrom = null, string? DateTo = null, string? Scope = null, string? Person = null);
 
     private static ParsedArgs ParseArgs(string argsJson)
     {
@@ -792,7 +807,7 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
             int? Int(string name) => root.TryGetProperty(name, out var v) &&
                 v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i) ? i : null;
             return new ParsedArgs(Str("query"), Int("limit"), Str("source"),
-                Str("date_from"), Str("date_to"));
+                Str("date_from"), Str("date_to"), Str("scope"), Str("person"));
         }
         catch (JsonException)
         {

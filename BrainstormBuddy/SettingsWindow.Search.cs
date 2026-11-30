@@ -4,6 +4,7 @@ using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 
 namespace BrainstormBuddy;
@@ -66,104 +67,16 @@ public partial class SettingsWindow
         if (_settingsSearchEntriesInitialized) return;
         _settingsSearchEntriesInitialized = true;
 
-        // API / LLM: targets are named controls so navigation works at both ends of long tabs.
-        AddSettingsSearchEntry("L_SetApi_ProviderLabel", "L_Tab_Api", "L_SetApi_PrivacyHint",
-            () => LlmProviderCombo, "llm", "api", "провайдер", "provider", "подключение", "connection");
-        AddSettingsSearchEntry("L_SetApi_ChatModelLabel", "L_Tab_Api", "L_SetApi_ModelExample",
-            () => ChatModelCombo, "модель", "model", "чат", "chat", "llm");
-        AddSettingsSearchEntry("L_SetApi_BaseUrlLabel", "L_Tab_Api", "L_SetApi_BaseUrlExample",
-            () => ActiveBaseUrlBox, "адрес", "url", "endpoint", "сервер", "server");
-        AddSettingsSearchEntry("L_SetApi_RateLimitLabel", "L_Tab_Api", "L_SetApi_RateLimitLabel",
-            () => RateLimitBox, "rate limit", "задержка", "частота запросов", "requests");
-        AddSettingsSearchEntry("L_SetLlm_PresetsTitle", "L_Tab_Llm", "L_SetLlm_PresetsHint",
-            () => PromptEditor, "промпт", "prompt", "шаблон", "preset", "пресет", "llm");
-        AddSettingsSearchEntry("L_StreamLlm", "L_Tab_Llm", "L_StreamLlmHint",
-            () => StreamLlmCheck, "стриминг", "streaming", "stream", "поток", "llm");
-        AddSettingsSearchEntry("L_SetLlm_HistorySizeLabel", "L_Tab_Llm", "L_SetLlm_HistorySizeNote",
-            () => HistorySizeSlider, "история чата", "chat history", "контекст", "context", "llm");
-        AddSettingsSearchEntry("L_SetLlm_MaxTokensLabel", "L_Tab_Llm", "L_SetLlm_MaxTokensText",
-            () => MaxTokensBox, "токены", "токен", "tokens", "token", "max tokens", "лимит ответа", "длина ответа", "llm");
-
-        // Audio and recognition.
-        AddSettingsSearchEntry("L_SetAudio_EndpointModeLabel", "L_Tab_Audio", "L_SetAudio_EndpointModeHint",
-            () => EndpointModeCombo, "аудио", "audio", "пауза", "тишина", "speech", "голос");
-        AddSettingsSearchEntry("L_SetAudio_MicLabel", "L_Tab_Audio", "L_SetAudio_MicTestHint",
-            () => MicDeviceCombo, "микрофон", "microphone", "mic", "звук", "audio");
-        AddSettingsSearchEntry("L_SetAudio_SpeakerLabel", "L_Tab_Audio", "L_SetAudio_EndpointModeHint",
-            () => SpeakerDeviceCombo, "динамик", "speaker", "loopback", "звук", "audio");
-        AddSettingsSearchEntry("L_SetStt_EngineLabel", "L_Tab_LocalStt", "L_SetStt_EngineApplyNote",
-            () => SttEngineCombo, "stt", "распознавание", "speech recognition", "движок", "engine", "голос");
-
-        // Overlay and visible answer limits. MaxAnswerChars is distinct from max response tokens.
-        AddSettingsSearchEntry("L_SetOvl_OpacityLabel", "L_Tab_Overlay", "L_SetOvl_OpacityLabel",
-            () => OpacitySlider, "оверлей", "overlay", "прозрачность", "opacity");
-        AddSettingsSearchEntry("L_SetOvl_PositionLabel", "L_Tab_Overlay", "L_SetOvl_PositionLabel",
-            () => PositionCombo, "позиция", "position", "расположение", "экран", "screen");
-        AddSettingsSearchEntry("L_SetOvl_FontSizeLabel", "L_Tab_Overlay", "L_SetOvl_FontSizeLabel",
-            () => FontSizeSlider, "шрифт", "font", "размер текста", "font size");
-        AddSettingsSearchEntry("L_Ui_MaxAnswerChars", "L_Tab_Overlay", "L_Ui_MaxAnswerCharsHint",
-            () => MaxAnswerCharsBox, "символы", "символ", "characters", "chars", "лимит", "ответ", "answer length");
-        AddSettingsSearchEntry("L_Theme", "L_Tab_Overlay", "L_Theme",
-            () => ThemeCombo, "тема", "theme", "оформление");
-        AddSettingsSearchEntry("L_Language", "L_Tab_Overlay", "L_Language",
-            () => LanguageCombo, "язык", "language", "локализация", "localization");
-
-        // Karaoke is a deep tab; include controls near its top and bottom.
-        AddSettingsSearchEntry("L_SetKar_Enable", "L_Tab_Karaoke", "L_SetKar_Enable",
-            () => KaraokeEnabledCheck,
-            "караоке", "karaoke", "телесуфлёр", "teleprompter");
-        AddSettingsSearchEntry("L_SetKar_Position", "L_Tab_Karaoke", "L_SetKar_Position",
-            () => KaraokePositionCombo, "полоса", "strip", "позиция", "position");
-        AddSettingsSearchEntry("L_SetKar_FontSize", "L_Tab_Karaoke", "L_SetKar_FontSize",
-            () => KaraokeFontSizeSlider, "караоке шрифт", "karaoke font", "размер шрифта", "font size");
-        AddSettingsSearchEntry("L_SetKar_MaxLines", "L_Tab_Karaoke", "L_SetKar_MaxLines",
-            () => KaraokeMaxLinesSlider, "строки", "lines", "видимых строк", "visible lines");
-        AddSettingsSearchEntry("L_SetKar_Preview", "L_Tab_Karaoke", "L_SetKar_Preview",
-            () => KaraokePreviewButton, "предпросмотр", "preview", "тест");
-
-        // Hotkeys: the dedicated tab has named editors (x:Name) for navigation.
-        // Without these, "горячие клавиши" only matched the OCR-hotkey note on
-        // the ScreenOcr tab and never surfaced the actual Hotkeys tab.
-        AddSettingsSearchEntry("L_SetHK_ToggleOverlay", "L_Tab_Hotkeys", "L_SetHK_Modifiers",
-            () => ToggleVisibilityHotkeyBox,
-            "горячие клавиши", "hotkeys", "hotkey", "клавиши", "клавиша", "сочетание", "shortcut", "бинды", "keys");
-        AddSettingsSearchEntry("L_HK_ShowTray", "L_Tab_Hotkeys", "L_SetHK_Modifiers",
-            () => ShowTrayIconHotkeyBox,
-            "горячие клавиши", "hotkeys", "hotkey", "клавиши", "трей", "tray", "иконка", "keys");
-
-        // OCR preview/action are at the bottom of a long page; use actual named controls.
-        AddSettingsSearchEntry("L_SetOcr_Engine", "L_Tab_ScreenOcr", "L_SetOcr_EngineHint",
-            () => ScreenOcrEngineCombo,
-            "ocr", "экран", "screen", "распознавание экрана", "text recognition");
-        AddSettingsSearchEntry("L_SetOcr_Interval", "L_Tab_ScreenOcr", "L_SetOcr_HotkeyNote",
-            () => ScreenOcrPollSlider, "ocr interval", "интервал", "poll", "опрос");
-        AddSettingsSearchEntry("L_SetOcr_Threshold", "L_Tab_ScreenOcr", "L_SetOcr_Threshold",
-            () => ScreenOcrThresholdSlider, "порог", "threshold", "изменения", "change");
-        AddSettingsSearchEntry("L_SetOcr_OnceLabel", "L_Tab_ScreenOcr", "L_SetOcr_HotkeyNote",
-            () => ScreenOcrOnceBtn, "распознать сейчас", "recognize now", "once", "разово");
-        AddSettingsSearchEntry("L_SetOcr_AutoAnswer", "L_Tab_ScreenOcr", "L_SetOcr_HotkeyNote",
-            () => ScreenOcrAutoAnswerCheck, "ocr answer", "ответ через llm", "автоответ", "auto answer");
-
-        // Memory: include both the first card and the deepest project/retention controls.
-        AddSettingsSearchEntry("L_Mem_Enabled", "L_Tab_Memory", "L_Mem_EnabledHint",
-            () => MemoryEnabledCheck, "память", "memory", "факты", "facts", "buddy memory");
-        AddSettingsSearchEntry("L_Mem_ModelMode", "L_Tab_Memory", "L_Mem_ModelHint",
-            () => MemoryModelModeCombo, "модель памяти", "memory model", "model");
-        AddSettingsSearchEntry("L_Mem_Model", "L_Tab_Memory", "L_Mem_ModelHint",
-            () => MemoryModelCombo, "модель", "model", "память", "memory");
-        AddSettingsSearchEntry("L_Mem_AutoBudget", "L_Tab_Memory", "L_Mem_AutoBudgetHint",
-            () => MemoryAutoBudgetSlider, "токены памяти", "memory tokens", "tokens", "контекст памяти");
-        AddSettingsSearchEntry("L_Mem_ExtraSearchBudget", "L_Tab_Memory", "L_Mem_ExtraSearchBudgetHint",
-            () => MemoryExtraBudgetSlider, "дополнительный поиск", "extra search", "budget", "бюджет поиска");
-        AddSettingsSearchEntry("L_Mem_BuiltinTools", "L_Tab_Memory", "L_Mem_BuiltinToolsHint",
-            () => MemoryBuiltinToolsCheck, "инструменты", "tools", "поиск модели", "self search");
-        AddSettingsSearchEntry("L_Mem_ExtractIntensity", "L_Tab_Memory", "L_Mem_ExtractIntensityHint",
-            () => MemoryIntensityCombo, "интенсивность", "intensity", "извлечение", "extraction");
-        AddSettingsSearchEntry("L_Mem_Retention", "L_Tab_Memory", "L_Mem_RetentionDaysHint",
-            () => MemoryRetentionCombo, "хранение памяти", "memory retention", "retention", "срок");
-        AddSettingsSearchEntry("L_Mem_Project", "L_Tab_Memory", "L_Mem_ProjectAddHint",
-            () => MemoryProjectCombo, "проект", "project", "область", "scope");
-
+        // bb059: единый источник — SettingsCatalog.All (те же записи, что видят
+        // агентские инструменты settings_search/settings_open и deeplink'и
+        // buddy://settings/<id>). Контрол резолвится по x:Name при клике —
+        // содержимое вкладок может отсутствовать в визуальном дереве до их выбора.
+        foreach (var e in SettingsCatalog.All)
+        {
+            var name = e.ControlName;
+            AddSettingsSearchEntry(e.TitleKey, e.SectionKey, e.DescriptionKey,
+                () => FindNamedSettingsElement(name), [e.Id, name, .. e.Aliases]);
+        }
         // The archive/transfer page is added by the data-portability change. Keep its
         // registration optional: absent names are skipped, so this catalog never creates
         // a fake button or assumes a backup UI that is not present yet.
@@ -323,48 +236,9 @@ public partial class SettingsWindow
         var target = result?.ResolveTarget();
         if (target == null) return;
 
-        // Тот же порядок, что в HighlightSection: выбрать вкладку → UpdateLayout
-        // (контент вкладки попадает в визуальное дерево) → на следующем проходе
-        // (Loaded) прокрутить и подсветить. Без UpdateLayout BringIntoView мог
-        // отработать до разворачивания контента только что выбранной вкладки.
-        //
-        // Панель выдачи закрываем до прокрутки: она лежит поверх вкладки и
-        // перекрывала верхние настройки (провайдер, MaxTokens) — вспышка
-        // рисовалась под ней, пользователь не видел, куда его перевели. Запрос
-        // в поле оставляем, чтобы можно было продолжить поиск с того же места.
+        // Закрываем выдачу до прокрутки, чтобы она не перекрывала целевое поле.
         ClearSettingsSearchResults();
-        SelectTabContaining(target);
-        try { UpdateLayout(); } catch { }
-        try
-        {
-            Dispatcher.BeginInvoke(new Action(() =>
-            {
-                try
-                {
-                    target.BringIntoView();
-                    // ScrollViewer обрабатывает RequestBringIntoView в своём
-                    // layout-проходе; вспышку вешаем после него, иначе adorner
-                    // получает старую (докрученную) позицию.
-                    Dispatcher.BeginInvoke(new Action(() =>
-                    {
-                        try
-                        {
-                            target.UpdateLayout();
-                            FlashElement(target);
-                        }
-                        catch (Exception ex)
-                        {
-                            App.Current.Logger?.Warn($"Settings search flash failed: {ex.Message}", "UI");
-                        }
-                    }), DispatcherPriority.Render);
-                }
-                catch (Exception ex)
-                {
-                    App.Current.Logger?.Warn($"Settings search navigation failed: {ex.Message}", "UI");
-                }
-            }), DispatcherPriority.Loaded);
-        }
-        catch { /* окно уже закрывается */ }
+        RevealSetting(target);
     }
 
     private void OnSettingsSearchClose(object sender, RoutedEventArgs e) => CloseSettingsSearch();
@@ -408,18 +282,23 @@ public partial class SettingsWindow
             .Select(NormalizeSearchText)
             .Where(static term => term.Length > 0)
             .ToArray();
-        var results = new List<SettingsSearchResult>();
+        var results = new List<(SettingsSearchResult Result, int Score)>();
         foreach (var entry in _settingsSearchEntries)
         {
             var title = SearchResourceText(entry.TitleKey);
             var section = SearchResourceText(entry.SectionKey);
             var description = SearchResourceText(entry.DescriptionKey);
-            var haystack = NormalizeSearchText(string.Join(" ", title, section, description, string.Join(" ", entry.Aliases)));
+            var aliases = NormalizeSearchText(string.Join(" ", entry.Aliases));
+            var haystack = NormalizeSearchText(string.Join(" ", title, section, description, aliases));
             if (terms.All(haystack.Contains))
-                results.Add(new SettingsSearchResult(entry, title, section, description));
+            {
+                var score = terms.All(aliases.Contains) ? 0
+                    : terms.All(NormalizeSearchText(title).Contains) ? 1 : 2;
+                results.Add((new SettingsSearchResult(entry, title, section, description), score));
+            }
         }
 
-        SettingsSearchResultsList.ItemsSource = results;
+        SettingsSearchResultsList.ItemsSource = results.OrderBy(r => r.Score).Select(r => r.Result).ToList();
         SettingsSearchResultsPanel.Visibility = Visibility.Visible;
         SettingsSearchResultsList.Visibility = results.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         SettingsSearchEmptyText.Visibility = results.Count > 0 ? Visibility.Collapsed : Visibility.Visible;

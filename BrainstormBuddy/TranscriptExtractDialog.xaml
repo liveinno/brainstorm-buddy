@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="{DynamicResource L_Extr_Title}" Height="560" Width="640" MinHeight="420" MinWidth="480"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        AutomationProperties.AutomationId="TranscriptExtractWindow"
         Background="{DynamicResource BgBrush}" Foreground="{DynamicResource TextBrush}"
         FontFamily="{DynamicResource UiFontFamily}" FontSize="13"
         TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="ClearType">
@@ -121,7 +122,7 @@
                        Margin="2,0,0,6" Visibility="Collapsed"/>
 
             <Grid Grid.Row="1">
-                <ListBox x:Name="FactsList" Visibility="Collapsed">
+                <ListBox x:Name="FactsList" AutomationProperties.AutomationId="TranscriptExtractFactsList" Visibility="Collapsed">
                     <ListBox.ItemTemplate>
                         <DataTemplate>
                             <Border Background="{DynamicResource PanelBrush}"
@@ -153,8 +154,10 @@
         <DockPanel Grid.Row="4" Margin="0,10,0,0" LastChildFill="False">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                 <Button x:Name="SaveFactsBtn" Content="{DynamicResource L_Extr_SaveBtn}" Style="{StaticResource PrimaryActionButton}"
+                        AutomationProperties.AutomationId="TranscriptExtractSaveButton"
                         Click="OnSaveFacts" Visibility="Collapsed"/>
                 <Button x:Name="ExtractBtn" Content="{DynamicResource L_Extr_ExtractBtn}" Style="{StaticResource PrimaryActionButton}"
+                        AutomationProperties.AutomationId="TranscriptExtractButton"
                         Click="OnExtract" IsDefault="True" Margin="8,0,0,0"/>
                 <Button x:Name="CancelBtn" Content="{DynamicResource L_Extr_CancelBtn}" Click="OnCancel" IsCancel="True" Margin="8,0,0,0"/>
             </StackPanel>

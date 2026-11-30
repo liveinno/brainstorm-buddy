@@ -209,11 +209,18 @@ public class OpenAiClientTests
 
         Assert.Equal("model", sentModel);
         Assert.Null(result.Content);
-        Assert.Equal(3, result.TotalTokens);
+        // finish_reason отсутствует → TransportOrParse: один ограниченный повтор
+        // тем же запросом; итог тот же пустой ответ (без IsSilent).
+        Assert.False(result.IsSilent);
+        Assert.Equal(EmptyAnswerKind.TransportOrParse, result.EmptyKind);
+        // R4: обе попытки — реальные оплаченные запросы; usage складывается.
+        Assert.Equal(2, result.PromptTokens);
+        Assert.Equal(4, result.CompletionTokens);
+        Assert.Equal(6, result.TotalTokens);
     }
 
     [Fact]
-    public async Task AskAsync_EmptyContentWithReasoning_RetriesBoosted_AndNeverLeaksCoT()
+    public async Task AskAsync_EmptyContent_RetriesOnce_AndNeverLeaksCoT()
     {
         var sentMaxTokens = new List<int>();
         var handler = new Mock<HttpMessageHandler>();
@@ -252,16 +259,19 @@ public class OpenAiClientTests
 
         var result = await client.AskAsync("q", "s", 100, new System.Collections.Generic.List<ChatMessage>());
 
-        // Пустой content (хоть с reasoning, хоть без) → один авто-ретрай с лимитом 1024.
-        Assert.Equal(new[] { 100, 1024 }, sentMaxTokens);
+        // Пустой content (хоть с reasoning, хоть без), finish_reason нет →
+        // TransportOrParse: один авто-ретрай тем же бюджетом (буст отменён §3.2).
+        Assert.Equal(new[] { 100, 100 }, sentMaxTokens);
         // deepseek-v4.1-flash — reasoning-модель, но НЕ из allowlist «ответ в reasoning»:
         // её CoT не должен стать показываемым ответом. Content = null, CoT не утёк.
         Assert.Null(result.Content);
+        Assert.False(result.IsSilent);
+        Assert.Equal(EmptyAnswerKind.TransportOrParse, result.EmptyKind);
         Assert.Equal(9, result.TotalTokens);
     }
 
     [Fact]
-    public async Task AskAsync_EmptyContentFinishStop_IsSilent()
+    public async Task AskAsync_EmptyContentFinishStop_RetriesOnce_StopEmpty()
     {
         // Модель ответила 200 с finish_reason="stop" и пустым content — осознанное
         // молчание (промпт суфлёра требует тишины на small talk). НЕ ретраим,
@@ -301,14 +311,19 @@ public class OpenAiClientTests
 
         var result = await client.AskAsync("q", "s", 100, new System.Collections.Generic.List<ChatMessage>());
 
-        Assert.True(result.IsSilent);
+        // §3.2: прямой запрос + stop + пустой content = StopEmpty, а не молчание:
+        // один повтор тем же бюджетом, IsSilent=false (молчание — только у
+        // фоновой речи с background:true → ExpectedSilence).
+        Assert.False(result.IsSilent);
+        Assert.Equal(EmptyAnswerKind.StopEmpty, result.EmptyKind);
+        Assert.Equal("stop", result.FinishReason);
         Assert.Null(result.Content);
         Assert.Null(result.Error);
-        Assert.Equal(new[] { 100 }, sentMaxTokens); // без ретрая
+        Assert.Equal(new[] { 100, 100 }, sentMaxTokens); // ровно один повтор
     }
 
     [Fact]
-    public async Task AskAsync_EmptyAfterBoostedRetry_FinishStop_IsSilent_NoThirdRequest()
+    public async Task AskAsync_EmptyFinishLength_LowUsage_ProviderCap_NoRetry()
     {
         // Сценарий бага: первая попытка (180) съедена рассуждениями (finish_reason=
         // "length") → авто-ретрай с 1024 → ретрай тоже пуст, но finish_reason="stop"
@@ -350,14 +365,18 @@ public class OpenAiClientTests
 
         var result = await client.AskAsync("q", "s", 180, new System.Collections.Generic.List<ChatMessage>());
 
-        Assert.Equal(new[] { 180, 1024 }, sentMaxTokens); // ровно два запроса
-        Assert.True(result.IsSilent);
+        // §3.2: первая «length» с completion≪80% бюджета — провайдерский кап,
+        // повтор тем же запросом бесполезен → ProviderCap без второго запроса.
+        Assert.Equal(new[] { 180 }, sentMaxTokens);
+        Assert.False(result.IsSilent);
+        Assert.Equal(EmptyAnswerKind.ProviderCap, result.EmptyKind);
+        Assert.Equal("length", result.FinishReason);
         Assert.Null(result.Content);
-        Assert.Null(result.Error);
+        Assert.Null(result.Error); // обрезка по капу провайдера — не провайдер-ошибка
     }
 
     [Fact]
-    public async Task AskAsync_EmptyContentFinishLength_NotSilent_StaysError()
+    public async Task AskAsync_EmptyContentFinishLength_LengthExhausted_NoRetry()
     {
         // finish_reason="length" при пустом content = лимит реально съеден. Ретрай
         // остаётся; если и после буста пусто — это ошибка (НЕ IsSilent), UI клеит
@@ -379,7 +398,7 @@ public class OpenAiClientTests
                     StatusCode = HttpStatusCode.OK,
                     Content = new StringContent(
                         "{\"choices\":[{\"message\":{\"content\":\"\"},\"finish_reason\":\"length\"}]," +
-                        "\"usage\":{\"total_tokens\":1024}}",
+                        "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":180,\"total_tokens\":190}}",
                         Encoding.UTF8, "application/json")
                 };
             });
@@ -397,14 +416,16 @@ public class OpenAiClientTests
 
         var result = await client.AskAsync("q", "s", 180, new System.Collections.Generic.List<ChatMessage>());
 
-        Assert.Equal(new[] { 180, 1024 }, sentMaxTokens);
+        Assert.Equal(new[] { 180 }, sentMaxTokens); // usage≈бюджет → повтор тем же лимитом бесполезен
         Assert.False(result.IsSilent);
+        Assert.Equal(EmptyAnswerKind.LengthExhausted, result.EmptyKind);
+        Assert.Equal("length", result.FinishReason);
         Assert.Null(result.Content);
         Assert.Null(result.Error); // пустой ответ — не провайдер-ошибка; UI маппит в «модель не ответила»
     }
 
     [Fact]
-    public async Task AskAsync_SpaceBunny_EmptyContent_FallsBackToReasoningContent()
+    public async Task AskAsync_UnconfirmedPair_EmptyContent_NoReasoningFallback()
     {
         var sentMaxTokens = new List<int>();
         var handler = new Mock<HttpMessageHandler>();
@@ -421,7 +442,8 @@ public class OpenAiClientTests
                 // space-bunny-free (бэклог A6): ответ живёт в reasoning_content,
                 // content пустой по дизайну — обе попытки.
                 var body = "{\"choices\":[{\"message\":{\"content\":\"\"," +
-                           "\"reasoning_content\":\"Вот прямой ответ на вопрос.\"}}]," +
+                           "\"reasoning_content\":\"Вот прямой ответ на вопрос.\"}," +
+                           "\"finish_reason\":\"stop\"}]," +
                            "\"usage\":{\"total_tokens\":12}}";
                 return new HttpResponseMessage
                 {
@@ -446,8 +468,14 @@ public class OpenAiClientTests
         // Мгновенный фолбэк на reasoning_content — у space-bunny ответ там по дизайну (A6),
         // ретрай бесполезен (content останется пустым): всего один запрос, без двойной
         // латентности.
-        Assert.Equal(new[] { 100 }, sentMaxTokens);
-        Assert.Equal("Вот прямой ответ на вопрос.", result.Content);
+        // Контракт А6 ужат: фолбэк на reasoning_content допускается ТОЛЬКО
+        // подтверждённой парой (провайдер, подстрока модели): opencode-go+deepseek-v,
+        // groq+gpt-oss. «space-bunny-free» — неподтверждённая пара → фолбэка нет:
+        // один повтор тем же бюджетом (StopEmpty), CoT/ответ в reasoning не показываем.
+        Assert.Equal(new[] { 100, 100 }, sentMaxTokens);
+        Assert.Null(result.Content);
+        Assert.False(result.IsSilent);
+        Assert.Equal(EmptyAnswerKind.StopEmpty, result.EmptyKind);
     }
 
     [Fact]

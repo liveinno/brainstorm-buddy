@@ -1,3 +1,4 @@
+using System.Windows.Automation;
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -21,6 +22,8 @@ using Orientation = System.Windows.Controls.Orientation;
 using HorizontalAlignment = System.Windows.HorizontalAlignment;
 using VerticalAlignment = System.Windows.VerticalAlignment;
 using KeyEventHandler = System.Windows.Input.KeyEventHandler;
+using Button = System.Windows.Controls.Button;
+using Cursors = System.Windows.Input.Cursors;
 using BrainstormBuddy.Markdown;
 using Markdig.Helpers;
 using MdBlock = Markdig.Syntax.Block;
@@ -46,6 +49,7 @@ using MdLink = Markdig.Syntax.Inlines.LinkInline;
 using MdLiteral = Markdig.Syntax.Inlines.LiteralInline;
 using MdPipeDelimiter = Markdig.Extensions.Tables.PipeTableDelimiterInline;
 using MdTable = Markdig.Extensions.Tables.Table;
+using MdTableColumnAlign = Markdig.Extensions.Tables.TableColumnAlign;
 using MdTableCell = Markdig.Extensions.Tables.TableCell;
 using MdTableRow = Markdig.Extensions.Tables.TableRow;
 
@@ -89,6 +93,7 @@ public partial class MarkdownView : UserControl
     private const string ResourceQuoteText = "MarkdownQuoteTextBrush";
     private const string ResourceTableBorder = "MarkdownTableBorderBrush";
     private const string ResourceTableHeader = "MarkdownTableHeaderBgBrush";
+    private const string ResourceTableAltRow = "MarkdownTableAltRowBgBrush";
     private const string ResourceLink = "MarkdownLinkBrush";
     private const string ResourceHighlight = "SearchHighlightBrush";
     private const string ResourceMuted = "TextMutedBrush";
@@ -816,25 +821,76 @@ public partial class MarkdownView : UserControl
         parent.Add(rule);
     }
 
+    private const double TableCellMaxWidth = 340;
+
+    /// <summary>
+    /// Markdown-таблица (BB-083 этап C, паритет с Telegram 2.55.0): выравнивание
+    /// колонок из AST Markdig, zebra-строки (<see cref="ResourceTableAltRow"/>),
+    /// жирный заголовок с акцентной нижней линией, перенос длинных ячеек с
+    /// <see cref="TableCellMaxWidth"/> + горизонтальный скролл у широких таблиц,
+    /// мини-панель с кнопкой «Копировать» (Markdown-таблица в буфер обмена).
+    /// Колесо мыши свободно: вертикальная прокрутка ScrollViewer выключена,
+    /// поэтому событие продолжает всплывать к родительскому скроллу страницы.
+    /// </summary>
     private void RenderTable(MdTable table, BlockCollection parent, int indent)
     {
         var border = new Border
         {
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(4),
-            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalAlignment = HorizontalAlignment.Left,
         };
         border.SetResourceReference(Border.BorderBrushProperty, ResourceTableBorder);
+        border.SetValue(AutomationProperties.AutomationIdProperty, "MarkdownTableBorder");
+
+        var dock = new DockPanel();
+        border.Child = dock;
+
+        // Тонкая панель таблицы: подпись слева, «Копировать» — в углу.
+        var headPanel = new Border
+        {
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(8, 3, 4, 3),
+        };
+        headPanel.SetResourceReference(Border.BorderBrushProperty, ResourceTableBorder);
+        headPanel.SetResourceReference(Border.BackgroundProperty, ResourceTableHeader);
+
+        var headDock = new DockPanel();
+        var copyButton = new Button
+        {
+            Content = T("L_Md_Copy", "Копировать"),
+            FontSize = 11,
+            Padding = new Thickness(8, 1, 8, 1),
+            Margin = new Thickness(8, 0, 0, 0),
+            Cursor = Cursors.Hand,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+        DockPanel.SetDock(copyButton, Dock.Right);
+        headDock.Children.Add(copyButton);
+
+        var caption = new TextBlock
+        {
+            Text = T("L_Md_Table", "Таблица"),
+            FontSize = 11,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        caption.SetResourceReference(TextBlock.ForegroundProperty, ResourceMuted);
+        headDock.Children.Add(caption);
+
+        headPanel.Child = headDock;
+        DockPanel.SetDock(headPanel, Dock.Top);
+        dock.Children.Add(headPanel);
 
         var scroller = new ScrollViewer
         {
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
             VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
+            PanningMode = PanningMode.HorizontalOnly,
+            HorizontalAlignment = HorizontalAlignment.Left,
         };
         var grid = new Grid();
         scroller.Content = grid;
-        border.Child = scroller;
+        dock.Children.Add(scroller);
 
         var tableContainer = new BlockUIContainer(border)
         {
@@ -843,13 +899,17 @@ public partial class MarkdownView : UserControl
         parent.Add(tableContainer);
 
         var tableText = new StringBuilder();
+        var mdRows = new List<List<string>>();
+        var dataRowIndex = 0;
+        var headerLineAdded = false;
 
-        int rowIndex = 0;
         foreach (var row in EnumerateBlocks(table))
         {
             if (row is not MdTableRow tableRow)
                 continue;
 
+            var isHeader = tableRow.IsHeader;
+            var rowCells = new List<string>();
             int columnIndex = 0;
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             int gridRowIndex = grid.RowDefinitions.Count - 1;
@@ -862,17 +922,30 @@ public partial class MarkdownView : UserControl
                 while (grid.ColumnDefinitions.Count <= columnIndex)
                     grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-                bool isHeader = tableRow.IsHeader || rowIndex == 0;
+                // Выравнивание колонки из разделителя Markdown («:---», «:-:», «---:»);
+                // без явного маркера — левое (как в Telegram-таблицах).
+                var align = columnIndex < table.ColumnDefinitions.Count
+                    ? table.ColumnDefinitions[columnIndex].Alignment
+                    : null;
+                var textAlignment = align switch
+                {
+                    MdTableColumnAlign.Center => TextAlignment.Center,
+                    MdTableColumnAlign.Right => TextAlignment.Right,
+                    _ => TextAlignment.Left,
+                };
 
                 var cellBorder = new Border
                 {
-                    BorderThickness = new Thickness(1),
-                    Padding = new Thickness(8, 4, 8, 4),
+                    BorderThickness = new Thickness(0, 0, 1, 1),
+                    Padding = new Thickness(10, 6, 10, 6),
                     MinWidth = 40,
+                    MaxWidth = TableCellMaxWidth,
                 };
                 cellBorder.SetResourceReference(Border.BorderBrushProperty, ResourceTableBorder);
                 if (isHeader)
                     cellBorder.SetResourceReference(Border.BackgroundProperty, ResourceTableHeader);
+                else if (dataRowIndex % 2 == 1)
+                    cellBorder.SetResourceReference(Border.BackgroundProperty, ResourceTableAltRow);
 
                 var cellPanel = new StackPanel { Orientation = Orientation.Vertical };
                 cellBorder.Child = cellPanel;
@@ -885,7 +958,7 @@ public partial class MarkdownView : UserControl
 
                 var cellText = new StringBuilder();
                 foreach (var child in EnumerateBlocks(cell))
-                    cellText.Append(RenderCellBlock(child, cellPanel, isHeader));
+                    cellText.Append(RenderCellBlock(child, cellPanel, isHeader, textAlignment));
 
                 if (cellText.Length > 0)
                 {
@@ -893,6 +966,7 @@ public partial class MarkdownView : UserControl
                         tableText.Append('\t');
                     tableText.Append(cellText);
                 }
+                rowCells.Add(cellText.ToString());
 
                 columnIndex++;
             }
@@ -904,19 +978,96 @@ public partial class MarkdownView : UserControl
                 continue;
             }
 
+            mdRows.Add(rowCells);
             tableText.Append('\n');
-            rowIndex++;
             _nextSeparator = "\n";
+
+            // Акцентная линия под заголовком — визуально отделяет шапку от данных.
+            if (isHeader && !headerLineAdded)
+            {
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                var accentLine = new Border
+                {
+                    Height = 1.5,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                };
+                accentLine.SetResourceReference(Border.BackgroundProperty, ResourceAccent);
+                Grid.SetRow(accentLine, grid.RowDefinitions.Count - 1);
+                Grid.SetColumnSpan(accentLine, columnIndex);
+                grid.Children.Add(accentLine);
+                headerLineAdded = true;
+            }
+            else if (!isHeader)
+            {
+                dataRowIndex++;
+            }
         }
 
         _widgetText[tableContainer] = tableText.ToString().TrimEnd('\n');
+
+        var markdownTable = BuildMarkdownTable(table, mdRows);
+        copyButton.Click += (_, _) => OnTableCopyClicked(copyButton, markdownTable);
+    }
+
+    /// <summary>Markdown-представление таблицы для буфера обмена (переносы строк в ячейках → пробелы).</summary>
+    private static string BuildMarkdownTable(MdTable table, List<List<string>> rows)
+    {
+        var sb = new StringBuilder();
+        for (var r = 0; r < rows.Count; r++)
+        {
+            sb.Append("| ");
+            sb.Append(string.Join(" | ", rows[r].Select(EscapeTableCell)));
+            sb.AppendLine(" |");
+            if (r == 0 && rows.Count > 1)
+            {
+                sb.Append('|');
+                for (var c = 0; c < rows[r].Count; c++)
+                {
+                    var align = c < table.ColumnDefinitions.Count
+                        ? table.ColumnDefinitions[c].Alignment
+                        : null;
+                    sb.Append(align switch
+                    {
+                        MdTableColumnAlign.Center => " :-: |",
+                        MdTableColumnAlign.Right => " ---: |",
+                        _ => " --- |",
+                    });
+                }
+                sb.AppendLine();
+            }
+        }
+        return sb.ToString().TrimEnd();
+    }
+
+    private static string EscapeTableCell(string text)
+        => text.Replace('\r', ' ').Replace('\n', ' ').Replace("|", "\\|").Trim();
+
+    /// <summary>«Копировать» у таблицы: Markdown в буфер + короткое подтверждение «Скопировано».</summary>
+    private void OnTableCopyClicked(Button button, string markdownTable)
+    {
+        if (string.IsNullOrWhiteSpace(markdownTable))
+            return;
+        try { Clipboard.SetText(markdownTable); }
+        catch { return; }
+
+        var original = button.Content;
+        button.Content = T("L_Md_Copied", "Скопировано");
+        button.IsEnabled = false;
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1600) };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            button.Content = original;
+            button.IsEnabled = true;
+        };
+        timer.Start();
     }
 
     /// <summary>
     /// Блок внутри ячейки таблицы: ячейка — StackPanel, поэтому markdown разворачивается в
     /// плоский список TextBlock (без вложенных Paragraph: они живут только в FlowDocument).
     /// </summary>
-    private string RenderCellBlock(MdBlock block, Panel parent, bool bold)
+    private string RenderCellBlock(MdBlock block, Panel parent, bool bold, TextAlignment alignment)
     {
         var text = new StringBuilder();
 
@@ -924,11 +1075,11 @@ public partial class MarkdownView : UserControl
         {
             case MdParagraph paragraph:
                 foreach (var line in BuildLines(paragraph.Inline))
-                    text.Append(AddCellLeaf(line, parent, bold, null));
+                    text.Append(AddCellLeaf(line, parent, bold, null, alignment));
                 break;
             case MdHeading heading:
                 foreach (var line in BuildLines(heading.Inline))
-                    text.Append(AddCellLeaf(line, parent, true, null));
+                    text.Append(AddCellLeaf(line, parent, true, null, alignment));
                 break;
             case MdList list:
                 int number = ParseOrderedStart(list);
@@ -946,11 +1097,11 @@ public partial class MarkdownView : UserControl
                         if (child is MdParagraph itemParagraph)
                         {
                             foreach (var line in BuildLines(itemParagraph.Inline))
-                                text.Append(AddCellLeaf(line, parent, bold, marker));
+                                text.Append(AddCellLeaf(line, parent, bold, marker, alignment));
                         }
                         else
                         {
-                            text.Append(RenderCellBlock(child, parent, bold));
+                            text.Append(RenderCellBlock(child, parent, bold, alignment));
                         }
                     }
 
@@ -964,21 +1115,21 @@ public partial class MarkdownView : UserControl
                     var segments = line.Length > 0
                         ? new List<Segment> { new Segment { Text = line } }
                         : new List<Segment>();
-                    text.Append(AddCellLeaf(segments, parent, bold, null));
+                    text.Append(AddCellLeaf(segments, parent, bold, null, alignment));
                 }
 
                 break;
             case MdQuote quote:
                 foreach (var child in EnumerateBlocks(quote))
-                    text.Append(RenderCellBlock(child, parent, bold));
+                    text.Append(RenderCellBlock(child, parent, bold, alignment));
                 break;
             case MdContainerBlock container:
                 foreach (var child in EnumerateBlocks(container))
-                    text.Append(RenderCellBlock(child, parent, bold));
+                    text.Append(RenderCellBlock(child, parent, bold, alignment));
                 break;
             case MdLeafBlock leaf:
                 foreach (var line in BuildLines(leaf.Inline))
-                    text.Append(AddCellLeaf(line, parent, bold, null));
+                    text.Append(AddCellLeaf(line, parent, bold, null, alignment));
                 break;
             default:
                 // Вложенная таблица/HR внутри ячейки не поддерживаются — не рисуем, но не падаем.
@@ -1285,7 +1436,8 @@ public partial class MarkdownView : UserControl
         });
     }
 
-    private string AddCellLeaf(List<Segment> segments, Panel parent, bool bold, string? prefix)
+    private string AddCellLeaf(List<Segment> segments, Panel parent, bool bold, string? prefix,
+        TextAlignment alignment)
     {
         var block = CreateTextBlock(new LeafStyle
         {
@@ -1293,6 +1445,7 @@ public partial class MarkdownView : UserControl
             Weight = bold ? FontWeights.Bold : FontWeights.Normal,
             Margin = new Thickness(0),
         });
+        block.TextAlignment = alignment;
 
         if (!string.IsNullOrEmpty(prefix))
         {
@@ -1429,20 +1582,9 @@ public partial class MarkdownView : UserControl
         OpenInShell(url!);
     }
 
-    private static void OpenInShell(string url)
-    {
-        try
-        {
-            var info = new ProcessStartInfo(url) { UseShellExecute = true };
-            using var process = Process.Start(info);
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine("[MarkdownView] Не удалось открыть ссылку: " + ex.Message);
-        }
-    }
+    private static void OpenInShell(string url) => MarkdownLinkOpener.Open(url);
 
-    /// <summary>Безопасные схемы: только http, https и mailto.</summary>
+    /// <summary>Внешние http/https/mailto и внутренние ссылки настроек Buddy.</summary>
     private static bool IsSafeUrl(string? url)
     {
         if (string.IsNullOrWhiteSpace(url))
@@ -1460,7 +1602,9 @@ public partial class MarkdownView : UserControl
         var scheme = uri.Scheme;
         return scheme == Uri.UriSchemeHttp
             || scheme == Uri.UriSchemeHttps
-            || scheme == Uri.UriSchemeMailto;
+            || scheme == Uri.UriSchemeMailto
+            || (scheme == "buddy" && uri.Host == "settings"
+                && SettingsCatalog.Resolve(Uri.UnescapeDataString(uri.AbsolutePath.Trim('/'))) != null);
     }
 
     private static bool TryCreateUri(string url, out Uri? uri)

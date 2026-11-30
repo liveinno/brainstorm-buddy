@@ -32,6 +32,18 @@ public sealed record McpChatAnswer(
     /// <summary>Источники встроенного поиска, выданные модели именно в этом
     /// ответе (снимок состояния запроса, не общий список транспорта).</summary>
     public IReadOnlyList<string> Citations { get; init; } = Array.Empty<string>();
+    /// <summary>Исходы «инструментальный путь неприменим» (BB-081): ни одного
+    /// включённого сервера (<see cref="McpLoopStopReason.NoServer"/>) либо серверы
+    /// ответили, но не предложили ни одного инструмента (<see cref="McpLoopStopReason.NoTools"/>).
+    /// Ответ типизированный и НЕ null, но осмысленного текста нет — caller
+    /// отвечает обычным AskAsync. Проверять ДО использования Text/Error.
+    /// ServersUnreachable сюда НЕ входит: включённый, но сломанный сервер —
+    /// это сбой настроенного tool-path'а и остаётся явной типизированной
+    /// ошибкой, а не тихим фолбэком в обычный чат.</summary>
+    public bool RequiresFallback => StopReason is McpLoopStopReason.NoServer
+        or McpLoopStopReason.NoTools;
+    /// <summary>Имена серверов, у которых упал tools/list (диагностика для UI).</summary>
+    public IReadOnlyList<string> FailedServers { get; init; } = Array.Empty<string>();
 }
 
 /// <summary>
@@ -42,6 +54,12 @@ public sealed record McpChatAnswer(
 public sealed class McpChatOrchestrator : IAsyncDisposable
 {
     private readonly Func<IReadOnlyList<McpOutgoingServer>> _servers;
+    /// <summary>Все серверы, которые оркестратор видел за время жизни процесса
+    /// (по ServerId). При горячем выключении общего тумблера _servers() отдаёт
+    /// пустой список — RefreshServersAsync всё равно должен оборвать уже
+    /// открытые соединения, а не оставлять их висеть.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, McpOutgoingServer>
+        _seenServers = new(StringComparer.Ordinal);
     private readonly McpClientManager _clients;
     private readonly McpToolLoop _loop;
     private readonly IMcpToolLlm _llm;
@@ -66,15 +84,27 @@ public sealed class McpChatOrchestrator : IAsyncDisposable
     public Func<McpOutgoingServer, McpToolSpec, string, McpActionRisk, Task<bool>>? ApprovalFunc { get; set; }
     /// <summary>Статус-строки для карточки («Ищу по встречам», «Изучено 18/46»).</summary>
     public Action<string?, int?, int?>? Progress { get; set; }
+    /// <summary>BB-081: типизированные события прогресса (ToolInvokeBegin/Terminal).
+    /// Terminal гарантированно приходит по каждому исходу — включая ранние
+    /// no-servers/no-tools и исключения, которые цикл не видел.</summary>
+    public Action<McpToolProgressEvent>? ProgressEvents { get; set; }
     /// <summary>Системный промпт по умолчанию для MCP-запросов чата.</summary>
     public Func<string>? SystemPromptFunc { get; set; }
     /// <summary>Оценка стоимости (prompt, completion) → USD.</summary>
     public Func<int, int, double>? CostPerTokenUsd { get; set; }
     /// <summary>Потолок стоимости одного чат-запроса (0 = без лимита).</summary>
     public double ChatMaxCostUsd { get; set; }
+    /// <summary>Базовый бюджет токенов/времени синхронного чата (BB-080): цепочки
+    /// 25+ вызовов пересылают историю каждый шаг → дефолт «normal» (200К/10 мин)
+    /// заканчивался на ~10 вызовах. Меньший пользовательский Budget по-прежнему выигрывает.</summary>
+    public McpTaskBudget ChatBudget { get; set; } = McpTaskBudget.Chat;
     /// <summary>Входное окно модели в токенах (ContextBudgetResolver.InputBudget) —
     /// зажимает штатный максимум ответа 25 000 под реальное окно.</summary>
     public Func<int>? ContextWindowFunc { get; set; }
+    /// <summary>BB-079: фабрика GateContext для единого gate (актор/scope/handler на вызов).</summary>
+    public Func<BrainstormBuddy.Tools.BuddyToolContext?>? GateContextFunc { get; set; }
+    /// <summary>BB-079: провайдер единой политики; null → gate не сконфигурирован.</summary>
+    public BrainstormBuddy.Tools.IBuddyToolPolicyProvider? PolicyProvider { get; set; }
 
     private readonly PauseTokenSource _chatPause = new();
 
@@ -104,16 +134,21 @@ public sealed class McpChatOrchestrator : IAsyncDisposable
 
     /// <summary>
     /// Вопрос → ответ с инструментами. history — предыдущие user/assistant сообщения
-    /// чата (ChatMessage). Если включённых серверов с инструментами нет — loop не
-    /// нужен: вернётся null, coordinator идёт обычным AskAsync.
+    /// чата (ChatMessage). BB-081: ответ типизированный и не-null для всех исходов;
+    /// при <see cref="McpChatAnswer.RequiresFallback"/> (нет включённых серверов /
+    /// нет инструментов) caller идёт обычным AskAsync; сломанный путь
+    /// (ServersUnreachable, транспортные сбои, отказы) остаётся явным Error.
     /// </summary>
     public async Task<McpChatAnswer?> AskWithToolsAsync(
         string question, IReadOnlyList<ChatMessage>? history = null,
         string? systemPrompt = null, int? maxSteps = null, int maxTokens = 25_000,
-        string mode = "normal",
+        string mode = "normal", McpTaskBudget? baseBudget = null,
         IReadOnlyList<ChatImagePayload>? images = null,
         string? requestId = null,
         Action<string?, int?, int?>? progress = null,
+        Action<McpToolProgressEvent>? progressEvents = null,
+        BrainstormBuddy.Tools.BuddyToolContext? gateContext = null,
+        BrainstormBuddy.Tools.IBuddyToolPolicyProvider? policyProvider = null,
         CancellationToken ct = default)
     {
         var previousRequestId = _journal.CurrentRequestId;
@@ -123,21 +158,46 @@ public sealed class McpChatOrchestrator : IAsyncDisposable
         // счётчики, источники и дедуп не пересекаются у одновременных вопросов.
         // state — единственный источник итоговых цитат именно этого ответа.
         BuiltinMemoryTools.RequestState? builtinState = null;
-        if (BuiltinToolsEnabled?.Invoke() == true && _transport is BuiltinMemoryTools builtin)
+        var builtin = (_transport as BuiltinMemoryTools)
+            ?? (_transport as BrainstormBuddy.Tools.Impl.BuiltinCatalogTools)?.Fallback as BuiltinMemoryTools;
+        if (BuiltinToolsEnabled?.Invoke() == true && builtin != null)
             builtinState = builtin.BeginRequest(requestId, BuiltinExtraBudgetTokens?.Invoke() ?? 32_000);
         var sw = System.Diagnostics.Stopwatch.StartNew();
+        // Серверы, у которых упал tools/list — для различения «все недоступны»
+        // vs «отвечают, но без инструментов». Объявлено до try: catch-ветка
+        // тоже отдаёт список в типизированном ответе (Error, FailedServers).
+        var failedServers = new List<string>();
+        // Цикл сам испускает Terminal через Finish() — catch-блоки ниже
+        // терминал НЕ дублируют: ровно один Terminal на запрос (BB-081).
+        // Объявлено до try: обе catch-ветки проверяют флаг (CS0103-фикс).
+        var loopFinished = false;
         try
         {
             var servers = _servers().Where(s => s.Enabled).ToList();
+            // Запоминаем увиденные конфиги: горячее выключение тумблера
+            // сделает _servers() пустым, а открытые клиенты закрыть надо.
+            foreach (var seen in servers) _seenServers[seen.Id] = seen;
             if (BuiltinToolsEnabled?.Invoke() == true)
                 servers.Add(BuiltinMemoryTools.Server);
+            // BB-079: каталог host-инструментов виден главному чату тем же
+            // маршрутом, что и Voice; сервер добавляется всегда, когда transport
+            // — каталог-адаптер (доступность инструментов — по их гейтам).
+            if (_transport is BrainstormBuddy.Tools.Impl.BuiltinCatalogTools)
+                servers.Add(BrainstormBuddy.Tools.Impl.BuiltinCatalogTools.Server);
+
             if (servers.Count == 0)
             {
                 _journal.AppendEvent("chat", state: "begin", toolCount: 0,
                     detail: "servers=0", durationMs: sw.ElapsedMilliseconds, requestId: requestId);
                 _journal.AppendEvent("chat", state: "end", detail: "stop=no-servers",
                     durationMs: sw.ElapsedMilliseconds, requestId: requestId);
-                return null;
+                // Ранний выход — типизированный (BB-081): caller различает
+                // «нет серверов» от «серверы упали» и «нет инструментов».
+                EmitTerminal(progressEvents ?? ProgressEvents, McpLoopStopReason.NoServer,
+                    McpError.NoServer.Code);
+                return new McpChatAnswer(null, Array.Empty<McpToolCallSummary>(),
+                    Array.Empty<string>(), 0, McpLoopStopReason.NoServer, McpError.NoServer)
+                { RequestId = requestId };
             }
 
             var tools = new List<McpToolSpec>();
@@ -156,17 +216,26 @@ public sealed class McpChatOrchestrator : IAsyncDisposable
                         errorKind: McpOutgoingError.Classify(ex).Kind.ToString(),
                         requestId: requestId);
                     byId.Remove(s.Id);
+                    failedServers.Add(s.Name);
                 }
             }
             if (tools.Count == 0)
             {
-                // нет инструментов — обычный путь
-                _journal.AppendEvent("chat", state: "begin", toolCount: 0,
-                    detail: $"servers={servers.Count}", durationMs: sw.ElapsedMilliseconds,
-                    requestId: requestId);
-                _journal.AppendEvent("chat", state: "end", detail: "stop=no-tools",
+                // Все серверы упали на tools/list → недоступны; хотя бы один
+                // ответил, но без инструментов → NoTools. Разные исходы (BB-081).
+                var unreachable = byId.Count == 0 && failedServers.Count > 0;
+                var earlyReason = unreachable
+                    ? McpLoopStopReason.ServersUnreachable
+                    : McpLoopStopReason.NoTools;
+                var earlyError = unreachable ? McpError.ServersUnreachable : McpError.NoTools;
+                _journal.AppendEvent("chat", state: "end",
+                    detail: unreachable ? "stop=servers-unreachable" : "stop=no-tools"
+                        + (failedServers.Count > 0 ? $" failed=[{string.Join(",", failedServers)}]" : ""),
                     durationMs: sw.ElapsedMilliseconds, requestId: requestId);
-                return null;
+                EmitTerminal(progressEvents ?? ProgressEvents, earlyReason, earlyError.Code);
+                return new McpChatAnswer(null, Array.Empty<McpToolCallSummary>(),
+                    Array.Empty<string>(), 0, earlyReason, earlyError)
+                { RequestId = requestId, FailedServers = failedServers };
             }
 
             _journal.AppendEvent("chat", state: "begin", toolCount: tools.Count,
@@ -200,15 +269,20 @@ public sealed class McpChatOrchestrator : IAsyncDisposable
                 Mode = mode,
                 MaxTokens = maxTokens,
                 MaxCostUsd = ChatMaxCostUsd,
+                BaseBudget = baseBudget ?? ChatBudget,
                 CostPerTokenUsd = CostPerTokenUsd,
                 ApprovalFunc = ApprovalFunc,
+                GateContext = gateContext ?? GateContextFunc?.Invoke(),
+                PolicyProvider = policyProvider ?? PolicyProvider,
                 IsLlmPausedFunc = IsLlmPausedFunc,
                 IsMcpDisabledFunc = IsMcpDisabledFunc,
                 Progress = progress ?? Progress,
+                ProgressEvents = progressEvents ?? ProgressEvents,
                 ContextWindowFunc = ContextWindowFunc,
                 Pause = _chatPause.Token,
                 WaitWhilePaused = true,
             }, ct).ConfigureAwait(false);
+            loopFinished = true;
 
             // Остановка по лимиту/шагам/отсутствию прогресса не должна давать
             // пустую карточку: результаты поиска уже есть, поэтому просим модель
@@ -234,7 +308,7 @@ public sealed class McpChatOrchestrator : IAsyncDisposable
                   $" builtinMemoryTokens={builtinState.MemorySpentTokens}" +
                   $" builtinMeetingTokens={builtinState.MeetingSpentTokens}" +
                   $" builtinReadTokens={builtinState.ReadSpentTokens}" +
-                  $" builtinCalls={builtinState.SearchCallCount}" +
+                  $" builtinMemoryCalls={builtinState.SearchCallCount}" +
                   $" builtinStop={BuiltinStopReason(builtinState, result)}"
                 : "";
             _logger?.Info($"MEMDIAG rid={requestId} toolloop stop={result.StopReason} " +
@@ -252,13 +326,53 @@ public sealed class McpChatOrchestrator : IAsyncDisposable
                 CanContinue = result.CanContinue,
                 RequestId = requestId,
                 Citations = builtinState?.Citations ?? Array.Empty<string>(),
+                FailedServers = failedServers,
             };
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Отмена — тоже типизированный исход: UI получает Terminal и
+            // убирает «Ищу…», а не зависший индикатор/пустую карточку.
+            _journal.AppendEvent("chat", state: "end", detail: "stop=cancelled",
+                durationMs: sw.ElapsedMilliseconds, requestId: requestId);
+            // Отмена после отработанного цикла (например, при лимитной
+            // финализации): его Terminal уже ушёл — второй не испускаем.
+            if (!loopFinished)
+                EmitTerminal(progressEvents ?? ProgressEvents, McpLoopStopReason.Cancelled, "CANCELLED");
+            return new McpChatAnswer(null, Array.Empty<McpToolCallSummary>(),
+                Array.Empty<string>(), 0, McpLoopStopReason.Cancelled, null)
+            { RequestId = requestId };
+        }
+        catch (Exception ex)
+        {
+            // Необработанные сбои оркестрации/цикла → типизированный Error,
+            // а не null-провал в обычный чат (BB-081: без тихих fallback'ов).
+            var info = McpOutgoingError.Classify(ex);
+            _logger?.Warn($"MCP чат: сбой оркестрации: {ex.Message}", "Mcp");
+            _journal.AppendEvent("chat", state: "end",
+                detail: $"stop=error {info.Kind}: {ex.Message}",
+                durationMs: sw.ElapsedMilliseconds, isError: true, requestId: requestId);
+            if (!loopFinished)
+                EmitTerminal(progressEvents ?? ProgressEvents, McpLoopStopReason.Error, info.Kind.ToString());
+            return new McpChatAnswer(null, Array.Empty<McpToolCallSummary>(),
+                Array.Empty<string>(), 0, McpLoopStopReason.Error,
+                new McpError(info.Kind.ToString(),
+                    string.IsNullOrEmpty(info.Detail) ? info.Title : info.Detail))
+            { RequestId = requestId, FailedServers = failedServers };
         }
         finally
         {
             _journal.CurrentRequestId = previousRequestId;
         }
     }
+
+    /// <summary>Терминал для ранних выходов и catch-веток, где цикл не работал
+    /// и его Finish() не вызывался — иначе «Ищу…» остался бы висеть.</summary>
+    private static void EmitTerminal(Action<McpToolProgressEvent>? sink,
+        McpLoopStopReason reason, string? errorCode)
+        => sink?.Invoke(new McpToolProgressEvent(McpProgressKind.Terminal,
+            McpToolLoop.TerminalStage(reason), null, null,
+            Reason: reason, ErrorCode: errorCode));
 
     /// <summary>
     /// Причина останова встроенного поиска: собственная (лимит/бюджет/нет новых
@@ -391,28 +505,39 @@ public sealed class McpChatOrchestrator : IAsyncDisposable
         => Guid.NewGuid().ToString("N")[..12];
 
     /// <summary>Запустить research-job раннер (вызывать один раз при старте приложения).
-    /// executors — исполнители kinds без LLM (transcribe/extract_facts).</summary>
+    /// executors — исполнители kinds без LLM (transcribe/extract_facts).
+    /// gateContextFunc/policyProvider — BB-079 единый gate (null → gate не сконфигурирован).</summary>
     public McpResearchJobRunner CreateJobRunner(IMcpJobStore store,
         McpResearchJobRunner.Handlers? handlers = null,
-        IReadOnlyList<IMcpJobExecutor>? executors = null)
-        => new(store, _transport, _llm, _servers, _journal,
-            handlers ?? new McpResearchJobRunner.Handlers
-            {
-                ApprovalFunc = ApprovalFunc != null
-                    ? (server, spec, args, risk) => ApprovalFunc(server, spec, args, risk)
-                    : null,
-                IsLlmPausedFunc = IsLlmPausedFunc != null ? () => IsLlmPausedFunc() : null,
-                IsMcpDisabledFunc = IsMcpDisabledFunc != null ? () => IsMcpDisabledFunc() : null,
-                CostPerTokenUsd = CostPerTokenUsd != null ? (p, c) => CostPerTokenUsd(p, c) : null,
-                SystemPromptFunc = SystemPromptFunc != null ? () => SystemPromptFunc() : null,
-                ContextWindowFunc = ContextWindowFunc != null ? () => ContextWindowFunc() : null,
-            },
+        IReadOnlyList<IMcpJobExecutor>? executors = null,
+        Func<BrainstormBuddy.Tools.BuddyToolContext?>? gateContextFunc = null,
+        BrainstormBuddy.Tools.IBuddyToolPolicyProvider? policyProvider = null)
+    {
+        var h = handlers ?? new McpResearchJobRunner.Handlers
+        {
+            ApprovalFunc = ApprovalFunc != null
+                ? (server, spec, args, risk) => ApprovalFunc(server, spec, args, risk)
+                : null,
+            IsLlmPausedFunc = IsLlmPausedFunc != null ? () => IsLlmPausedFunc() : null,
+            IsMcpDisabledFunc = IsMcpDisabledFunc != null ? () => IsMcpDisabledFunc() : null,
+            CostPerTokenUsd = CostPerTokenUsd != null ? (p, c) => CostPerTokenUsd(p, c) : null,
+            SystemPromptFunc = SystemPromptFunc != null ? () => SystemPromptFunc() : null,
+            ContextWindowFunc = ContextWindowFunc != null ? () => ContextWindowFunc() : null,
+        };
+        h.GateContextFunc ??= gateContextFunc ?? GateContextFunc;
+        h.PolicyProvider ??= policyProvider ?? PolicyProvider;
+        return new McpResearchJobRunner(store, _transport, _llm, _servers, _journal, h,
             _logger, executors);
+    }
 
-    /// <summary>Перечитать конфигурацию серверов (настройки изменились).</summary>
+    /// <summary>Перечитать конфигурацию серверов (настройки изменились).
+    /// Оборвать надо ВСЕ когда-либо открытые соединения: при выключенном общем
+    /// тумблере _servers() отдаёт пустой список, но клиенты ещё живы. Заодно
+    /// обновляем _seenServers — свежие конфиги (новый URL/токен) тоже видны.</summary>
     public async Task RefreshServersAsync()
     {
-        foreach (var s in _servers())
+        foreach (var s in _servers()) _seenServers[s.Id] = s;
+        foreach (var s in _seenServers.Values)
             await _clients.DisconnectAsync(s).ConfigureAwait(false);
     }
 

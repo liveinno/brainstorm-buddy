@@ -4,6 +4,7 @@
 // кроме буфера обмена — Clipboard* только из STA/UI-потока.
 
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
@@ -125,7 +126,7 @@ public static class ChatImageCodec
     public static byte[] ClipboardBitmapToPng()
     {
         var bmp = ClipboardRetry(() => System.Windows.Clipboard.GetImage());
-        return bmp == null ? Array.Empty<byte>() : ToPngBytes(bmp);
+        return bmp == null ? Array.Empty<byte>() : ToPngBytes(NormalizeClipboardAlpha(bmp));
     }
 
     /// <summary>
@@ -179,10 +180,21 @@ public static class ChatImageCodec
 
         try
         {
-            var bytes = ClipboardBitmapToPng();
+            var bytes = ClipboardDibToPng();
             if (bytes.Length > 0) items.Add((bytes, "clipboard.png"));
         }
         catch { /* буфер заблокирован — возвращаем что есть */ }
+        // Читаем исходный DIB до WPF-конвертации: GDI может оставлять альфу
+        // нулевой при заполненных RGB. PNG выше сохраняет настоящую прозрачность.
+        if (items.Count == 0)
+        {
+            try
+            {
+                var bytes = ClipboardBitmapToPng();
+                if (bytes.Length > 0) items.Add((bytes, "clipboard.png"));
+            }
+            catch { }
+        }
         return items;
     }
 
@@ -267,6 +279,24 @@ public static class ChatImageCodec
         return rtb;
     }
 
+    private static BitmapSource NormalizeClipboardAlpha(BitmapSource source)
+    {
+        if (source.Format != PixelFormats.Bgra32 && source.Format != PixelFormats.Pbgra32)
+            return source;
+        int stride = checked(source.PixelWidth * 4);
+        var pixels = new byte[checked(stride * source.PixelHeight)];
+        source.CopyPixels(pixels, stride, 0);
+        for (int i = 3; i < pixels.Length; i += 4)
+            if (pixels[i] != 0) return source;
+        // В GDI-буфере полностью нулевая альфа означает неинициализированный
+        // канал. Частичную прозрачность и изображения из PNG не меняем.
+        for (int i = 3; i < pixels.Length; i += 4) pixels[i] = 255;
+        var opaque = BitmapSource.Create(source.PixelWidth, source.PixelHeight,
+            source.DpiX, source.DpiY, PixelFormats.Bgra32, null, pixels, stride);
+        opaque.Freeze();
+        return opaque;
+    }
+
     private static byte[] EncodeTo(BitmapSource src, BitmapEncoder encoder)
     {
         encoder.Frames.Add(BitmapFrame.Create(src));
@@ -337,5 +367,106 @@ public static class ChatImageCodec
             catch (System.Runtime.InteropServices.COMException) when (i < 2) { Thread.Sleep(150); }
             catch (System.Runtime.InteropServices.ExternalException) when (i < 2) { Thread.Sleep(150); }
         }
+    }
+
+    // ── Нативный CF_DIBV5 / CF_DIB ─────────────────────────────────────────
+    // Telegram «Копировать изображение» и ряд классических приложений публикуют
+    // картинку только как GDI-дескриптор CF_DIBV5(17)/CF_DIB(8): это packed-DIB —
+    // BITMAP(…V5)HEADER без BITMAPFILEHEADER, дальше маски/биты. WPF Clipboard
+    // для них BitmapSource не возвращает → «Вставить» видела пустой буфер.
+
+    private const int CF_DIB = 8;
+    private const int CF_DIBV5 = 17;
+    // V5 приоритетнее (полные маски+альфа); один раз — CanExecute горячий путь.
+    private static readonly int[] DibFormats = { CF_DIBV5, CF_DIB };
+
+    [DllImport("user32.dll")] private static extern bool IsClipboardFormatAvailable(uint format);
+    [DllImport("user32.dll")] private static extern bool OpenClipboard(IntPtr hWndNewOwner);
+    [DllImport("user32.dll")] private static extern bool CloseClipboard();
+    [DllImport("user32.dll")] private static extern IntPtr GetClipboardData(uint uFormat);
+    [DllImport("kernel32.dll")] private static extern IntPtr GlobalLock(IntPtr hMem);
+    [DllImport("kernel32.dll")] private static extern bool GlobalUnlock(IntPtr hMem);
+    [DllImport("kernel32.dll")] private static extern UIntPtr GlobalSize(IntPtr hMem);
+
+    /// <summary>DIB-дескриптор из буфера → PNG-байты. Пустой массив — DIB нет
+    /// или декод не удался. Packed-DIB дополняем BITMAPFILEHEADER'ом и кормим
+    /// штатным BmpBitmapDecoder (BI_RGB и BI_BITFIELDS-маски он понимает).</summary>
+    public static byte[] ClipboardDibToPng()
+    {
+        var dib = ReadClipboardDib();
+        if (dib == null) return Array.Empty<byte>();
+        var bmp = DibToBitmapSource(dib);
+        return bmp == null ? Array.Empty<byte>() : ToPngBytes(bmp);
+    }
+
+    /// <summary>Сырой packed-DIB из CF_DIBV5, иначе CF_DIB. null — формата нет.</summary>
+    private static byte[]? ReadClipboardDib()
+    {
+        if (!OpenClipboard(IntPtr.Zero)) return null;
+        try
+        {
+            foreach (var fmt in DibFormats)
+            {
+                if (!IsClipboardFormatAvailable((uint)fmt)) continue;
+                var h = GetClipboardData((uint)fmt);
+                if (h == IntPtr.Zero) continue;
+                var p = GlobalLock(h);
+                if (p == IntPtr.Zero) continue;
+                try
+                {
+                    int n = (int)GlobalSize(h);
+                    if (n < 40) continue;
+                    var b = new byte[n];
+                    Marshal.Copy(p, b, 0, n);
+                    if (b.Length >= 40) return b;
+                }
+                finally { GlobalUnlock(h); }
+            }
+        }
+        catch { }
+        finally { CloseClipboard(); }
+        return null;
+    }
+
+    /// <summary>Packed-DIB → BMP в памяти → BitmapSource. Учитываем маски и
+    /// таблицу цветов при сдвиге битов в файловое смещение.</summary>
+    private static BitmapSource? DibToBitmapSource(byte[] dib)
+    {
+        try
+        {
+            int headerSize = BitConverter.ToInt32(dib, 0);
+            if (headerSize < 40 || headerSize > 124) return null;
+            int w = BitConverter.ToInt32(dib, 4);
+            int h = BitConverter.ToInt32(dib, 8);
+            if (w <= 0 || h == 0) return null;
+            short bpp = BitConverter.ToInt16(dib, 14);
+            int compression = BitConverter.ToInt32(dib, 16);
+            int sizeImage = BitConverter.ToInt32(dib, 20);
+            int clrUsed = BitConverter.ToInt32(dib, 32);
+            // Смещение битов: внешние маски только за BITMAPINFOHEADER(size=40) —
+            // BI_BITFIELDS=12 / BI_ALPHABITFIELDS=16. У V4/V5(>=52/56) маски ВНУТРИ
+            // заголовка; прибавлять их второй раз нельзя (pixelsOff съедает пиксели).
+            // Плюс таблица цветов для ≤8bpp. Берём фактический хвост буфера.
+            int maskBytes = headerSize > 40 ? 0 : (compression == 3 ? 12 : compression == 6 ? 16 : 0);
+            int palette = bpp <= 8 ? (clrUsed > 0 ? clrUsed : (1 << bpp)) * 4 : 0;
+            int pixelsOff = headerSize + maskBytes + palette;
+            if (pixelsOff > dib.Length) return null;
+            int imgBytes = sizeImage > 0 ? sizeImage : dib.Length - pixelsOff;
+            if (imgBytes <= 0) return null;
+            imgBytes = Math.Min(imgBytes, dib.Length - pixelsOff);
+
+            int fileSize = 14 + headerSize + maskBytes + palette + imgBytes;
+            var file = new byte[fileSize];
+            file[0] = (byte)'B'; file[1] = (byte)'M';
+            BitConverter.GetBytes(fileSize).CopyTo(file, 2);
+            BitConverter.GetBytes(14 + pixelsOff).CopyTo(file, 10);
+            Array.Copy(dib, 0, file, 14, pixelsOff + imgBytes);
+            var dec = new BmpBitmapDecoder(new MemoryStream(file),
+                BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+            var frame = dec.Frames[0];
+            frame.Freeze();
+            return NormalizeClipboardAlpha(frame);
+        }
+        catch { return null; }
     }
 }

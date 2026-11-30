@@ -1,5 +1,6 @@
 using System.Text.Json;
 using BrainstormBuddy.Config;
+using BrainstormBuddy.Core.Images;
 
 namespace BrainstormBuddy.Core.Mcp.Outgoing;
 
@@ -36,7 +37,9 @@ public sealed record McpToolSpec(
 public sealed record McpToolCallResult(
     string Content,
     bool IsError,
-    long DurationMs);
+    long DurationMs,
+    /// <summary>Картинки, приложенные инструментом (file.view_image → vision).</summary>
+    IReadOnlyList<ChatImagePayload>? Images = null);
 
 /// <summary>Прогресс из progress-уведомлений MCP-сервера (done/total могут отсутствовать).</summary>
 public readonly record struct McpToolProgress(double? Done, double? Total, string? Message);
@@ -140,6 +143,19 @@ public sealed record McpTaskBudget(
     double MaxCostUsd = 0)
 {
     public static readonly McpTaskBudget None = new(null, null, null, 0);
+
+    /// <summary>Профиль синхронного чата (BB-080): каждый LLM-запрос пересылает
+    /// всю историю, поэтому расход растёт квадратично от числа вызовов — дефолт
+    /// «normal» (200К) исчерпывался уже на ~10 вызовах реалистичного размера.
+    /// Предел 2М токенов покрывает цепочки 25+ вызовов; режимы фоновых job'ов
+    /// (normal/research) не меняются.
+    /// BB-081-fix: интерактивный чат не должен крутиться бесконечно — модель
+    /// перебирает варианты запросов, каждый «успешно пустой», и цикл жил бы
+    /// бесконечно. MaxSteps → оркестратор финализирует ответ по уже найденным
+    /// данным (FinalizeLimitedAnswerAsync), пользователь получает карточку, а не
+    /// спиннер. 2.61.0: дефолты профиля = дефолтам McpConfig — 24 шага / 300
+    /// активных секунд / 2M токенов (значения конфига пользователя важнее).</summary>
+    public static readonly McpTaskBudget Chat = new(2_000_000, 300, 24, 0);
 
     /// <summary>Дефолты режима (ТЗ §6.5).</summary>
     public static McpTaskBudget ForMode(McpTaskMode mode) => mode switch

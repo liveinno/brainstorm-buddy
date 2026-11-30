@@ -871,9 +871,14 @@ public class AudioCaptureEngine : IDisposable
         return false;
     }
 
-    public bool TryGetMicChunk(out byte[] wav)
+    public bool TryGetMicChunk(out byte[] wav) => TryGetMicChunk(out wav, out _);
+
+    /// <summary>Как <see cref="TryGetMicChunk(out byte[])"/>, плюс метаданные чанка
+    /// (границы речи в абсолютных сэмплах mic-потока — см. AudioBuffer.ChunkInfo).
+    /// Нужны wall-clock привязке чанка (LastSampleTicks буфера) в дедупе контуров.</summary>
+    public bool TryGetMicChunk(out byte[] wav, out ChunkInfo info)
     {
-        if (_micBuffer != null && _micBuffer.TryGetReadyChunk(out wav) && wav.Length > 0)
+        if (_micBuffer != null && _micBuffer.TryGetReadyChunk(out wav, out info) && wav.Length > 0)
         {
             _diagnostics.ChunkSent(wav.Length);
             _diagnostics.VadTriggered();
@@ -881,6 +886,7 @@ public class AudioCaptureEngine : IDisposable
             return true;
         }
         wav = Array.Empty<byte>();
+        info = default;
         return false;
     }
 

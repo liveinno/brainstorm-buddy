@@ -45,6 +45,13 @@ public sealed class McpResearchJobRunner : IAsyncDisposable
         public Func<string>? SystemPromptFunc { get; init; }
         /// <summary>Входное окно модели (ContextBudgetResolver.InputBudget) — зажимает MaxTokens.</summary>
         public Func<int>? ContextWindowFunc { get; init; }
+        /// <summary>BB-079: провайдер единой политики; null → gate не сконфигурирован.</summary>
+        public BrainstormBuddy.Tools.IBuddyToolPolicyProvider? PolicyProvider { get; set; }
+        /// <summary>BB-079: фабрика GateContext на запуск job (origin/scope/handler).
+        /// null → контекст пересоздаётся из ResumeToken (resume) или дефолт BackgroundJob.</summary>
+        public Func<BrainstormBuddy.Tools.BuddyToolContext?>? GateContextFunc { get; set; }
+        /// <summary>BB-079: единый approval-handler для gate (карточка подтверждения).</summary>
+        public BrainstormBuddy.Tools.BuddyApprovalHandler? ApprovalHandler { get; set; }
     }
 
     private sealed record ResumeTokenDto(
@@ -56,7 +63,13 @@ public sealed class McpResearchJobRunner : IAsyncDisposable
         int PromptTokens = 0,
         int CompletionTokens = 0,
         long ActiveMs = 0,
-        bool Estimated = false);
+        bool Estimated = false,
+        /// <summary>BB-079: actor gate-контекста для повторной проверки при resume.</summary>
+        string? Actor = null,
+        /// <summary>BB-079: сериализованный scope gate-контекста (не grant — перепроверяется).</summary>
+        string? Scope = null,
+        /// <summary>BB-079: версия снимка политик на момент сохранения (диагностика).</summary>
+        string? PolicySnapshot = null);
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -283,6 +296,22 @@ public sealed class McpResearchJobRunner : IAsyncDisposable
             messages.Add(ToolLoopMessage.User(args.Question));
         }
 
+
+        // BB-079: GateContext из фабрики (свежий запуск) или пересозданный из
+        // токена (resume). Значения токена — не grant: gate перепроверяет
+        // политику на каждый вызов; approvals из токена не восстанавливаются.
+        var gateCtx = _handlers.PolicyProvider == null
+            ? null
+            : _handlers.GateContextFunc?.Invoke() ?? RecreateGateContext(job, token);
+        var policySnapshot =
+            (_handlers.PolicyProvider as BrainstormBuddy.Tools.IBuddyToolPolicyVersioned)?.PolicyVersion;
+        if (token?.PolicySnapshot is { Length: > 0 } saved && policySnapshot != null &&
+            saved != policySnapshot)
+        {
+            _logger?.Warn($"MCP job {job.Id}: политика инструментов изменилась с " +
+                "сохранения токена — gate перепроверит вызовы.", "Mcp");
+        }
+
         var budgetExtensions = token?.BudgetExtensions ?? 0;
         var loop = new McpToolLoop(_llm, _transport, _journal);
         var request = new McpToolLoopRequest
@@ -297,6 +326,8 @@ public sealed class McpResearchJobRunner : IAsyncDisposable
             CostPerTokenUsd = _handlers.CostPerTokenUsd,
             ContextWindowFunc = _handlers.ContextWindowFunc,
             IsLlmPausedFunc = _handlers.IsLlmPausedFunc,
+            GateContext = gateCtx,
+            PolicyProvider = _handlers.PolicyProvider,
             IsMcpDisabledFunc = _handlers.IsMcpDisabledFunc,
             ApprovalFunc = async (server, spec, callArgs, risk) =>
             {
@@ -321,7 +352,9 @@ public sealed class McpResearchJobRunner : IAsyncDisposable
                 job.ResumeToken = Serialize(new ResumeTokenDto(
                     snap.Messages, snap.Executed, snap.Step, snap.CostUsd,
                     budgetExtensions, snap.PromptTokens, snap.CompletionTokens,
-                    snap.ActiveMs, snap.Estimated));
+                    snap.ActiveMs, snap.Estimated,
+                    gateCtx?.Origin.Actor.ToString(), SerializeScope(gateCtx?.Scope),
+                    policySnapshot));
                 job.State = McpJobState.Running;
                 job.UpdatedUtc = DateTime.UtcNow;
                 await _store.SaveAsync(job, CancellationToken.None).ConfigureAwait(false);
@@ -364,7 +397,7 @@ public sealed class McpResearchJobRunner : IAsyncDisposable
             case McpLoopStopReason.Paused:
             case McpLoopStopReason.LlmPaused:
             case McpLoopStopReason.LlmMcpDisabled:
-                SaveSnapshot(job, result, budgetExtensions);
+                SaveSnapshot(job, result, budgetExtensions, gateCtx, policySnapshot);
                 await TransitionAsync(job, McpJobState.Paused,
                     result.StopReason switch
                     {
@@ -378,7 +411,7 @@ public sealed class McpResearchJobRunner : IAsyncDisposable
             case McpLoopStopReason.BudgetExhausted:
             case McpLoopStopReason.TimeExhausted:
                 job.Stage = "Бюджет исчерпан";
-                SaveSnapshot(job, result, budgetExtensions);
+                SaveSnapshot(job, result, budgetExtensions, gateCtx, policySnapshot);
                 // Промежуточный результат сохраняется, НЕ обрыв без следа;
                 // canContinue — маркер «Продолжить» для того же jobId+checkpoint.
                 job.ResultJson = JsonSerializer.Serialize(new
@@ -403,7 +436,7 @@ public sealed class McpResearchJobRunner : IAsyncDisposable
 
             case McpLoopStopReason.MaxSteps:
             case McpLoopStopReason.NoProgress:
-                SaveSnapshot(job, result, budgetExtensions);
+                SaveSnapshot(job, result, budgetExtensions, gateCtx, policySnapshot);
                 job.ResultJson = JsonSerializer.Serialize(new
                 {
                     answer = result.FinalText,
@@ -430,12 +463,14 @@ public sealed class McpResearchJobRunner : IAsyncDisposable
     }
 
     /// <summary>ResumeToken + Checkpoint (budgetUsed/этап) — resume продолжает с места останова.</summary>
-    private static void SaveSnapshot(McpJob job, McpToolLoopResult result, int budgetExtensions)
+    private static void SaveSnapshot(McpJob job, McpToolLoopResult result, int budgetExtensions,
+        BrainstormBuddy.Tools.BuddyToolContext? gateCtx, string? policySnapshot)
     {
         var snap = result.ToSnapshot();
         job.ResumeToken = Serialize(new ResumeTokenDto(
             snap.Messages, snap.Executed, snap.Step, snap.CostUsd, budgetExtensions,
-            snap.PromptTokens, snap.CompletionTokens, snap.ActiveMs, snap.Estimated));
+            snap.PromptTokens, snap.CompletionTokens, snap.ActiveMs, snap.Estimated,
+            gateCtx?.Origin.Actor.ToString(), SerializeScope(gateCtx?.Scope), policySnapshot));
         job.Checkpoint = Serialize(new McpJobCheckpoint
         {
             Schema = McpJobCheckpoint.CurrentSchema,
@@ -564,6 +599,50 @@ public sealed class McpResearchJobRunner : IAsyncDisposable
     }
 
     private static string Serialize<T>(T value) => JsonSerializer.Serialize(value, JsonOpts);
+
+    /// <summary>
+    /// Пересоздание GateContext из ResumeToken (actor/scope) + текущих handlers.
+    /// Токен задаёт только идентичность вызова — политика перепроверяется живьём,
+    /// approvals не наследуются.
+    /// </summary>
+    private BrainstormBuddy.Tools.BuddyToolContext RecreateGateContext(
+        McpJob job, ResumeTokenDto? token)
+        => new()
+        {
+            CallId = job.Id,
+            Origin = new BrainstormBuddy.Tools.BuddyToolOrigin(
+                ParseActor(token?.Actor), JobId: job.Id),
+            Scope = DeserializeScope(token?.Scope),
+            ApprovalHandler = _handlers.ApprovalHandler,
+        };
+
+    /// <summary>Actor из токена; неизвестный/пустой → BackgroundJob (консервативно).</summary>
+    private static BrainstormBuddy.Tools.BuddyToolActor ParseActor(string? value)
+        => Enum.TryParse<BrainstormBuddy.Tools.BuddyToolActor>(value, out var actor)
+            ? actor
+            : BrainstormBuddy.Tools.BuddyToolActor.BackgroundJob;
+
+    /// <summary>Сериализация scope в токен: "full" или список групп через запятую.</summary>
+    private static string? SerializeScope(BrainstormBuddy.Tools.BuddyToolScope? scope)
+    {
+        if (scope == null) return null;
+        return scope.IsFullAuto ? "full"
+            : string.Join(",", scope.AllowedGroups.OrderBy(g => (int)g));
+    }
+
+    /// <summary>Scope из токена; пустой/нераспознанный → Full (свежие job'ы всегда Full).</summary>
+    private static BrainstormBuddy.Tools.BuddyToolScope DeserializeScope(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value) || value == "full")
+            return BrainstormBuddy.Tools.BuddyToolScope.Full;
+        var groups = new HashSet<BrainstormBuddy.Tools.BuddyToolGroup>();
+        foreach (var part in value.Split(',', StringSplitOptions.RemoveEmptyEntries))
+            if (Enum.TryParse<BrainstormBuddy.Tools.BuddyToolGroup>(part.Trim(), out var g))
+                groups.Add(g);
+        return groups.Count == 0
+            ? BrainstormBuddy.Tools.BuddyToolScope.Full
+            : new BrainstormBuddy.Tools.BuddyToolScope(groups);
+    }
 
     public async ValueTask DisposeAsync()
     {

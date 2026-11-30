@@ -9,7 +9,7 @@ namespace BrainstormBuddy.Headless;
 
 /// <summary>
 /// Прогон реальных реплик из транскрипта через НАСТОЯЩИЙ AgentOrchestrator (интервью-сценарий,
-/// TechLead + HRD) на локальном Ollama qwen 3b — как в бою. Пишет JSON (реплика → ответы агентов)
+/// TechLead + HRD) на deepseek-v4.1-flash (OpenCode Go) — как в бою. Пишет JSON (реплика → ответы агентов)
 /// для последующей оценки суд-агентами. Приватность: JSON остаётся на диске (%APPDATA%\eval),
 /// в git не коммитится.
 /// </summary>
@@ -50,8 +50,8 @@ public static class AgentReplay
 
         int maxLines = ArgInt(rest, "--maxlines", 40);
         bool qOnly = rest.Contains("--questions-only");
-        string baseUrl = ArgStr(rest, "--url", "http://127.0.0.1:11434/v1");
-        string model = ArgStr(rest, "--model", "qwen2.5vl:3b");
+        string baseUrl = ArgStr(rest, "--url", "https://opencode.ai/zen/go/v1");
+        string model = ArgStr(rest, "--model", "deepseek-v4.1-flash");
         string tag = ArgStr(rest, "--tag", "");   // суффикс имени файла (напр. "7b"), чтобы не затирать
         bool single = rest.Contains("--single"); // один объединённый агент вместо двух (без «оркестрации»)
         int seqDelayMs = ArgInt(rest, "--seqdelay", 4000); // пауза между запросами к прокси (мс)
@@ -155,8 +155,8 @@ public static class AgentReplay
     private static int RunLabeled(string[] rest, string appDataDir)
     {
         string dir = ArgStr(rest, "--labeled", "");
-        string baseUrl = ArgStr(rest, "--url", "http://127.0.0.1:11434/v1");
-        string model = ArgStr(rest, "--model", "qwen2.5vl:3b");
+        string baseUrl = ArgStr(rest, "--url", "https://opencode.ai/zen/go/v1");
+        string model = ArgStr(rest, "--model", "deepseek-v4.1-flash");
         string apiKey = ArgStr(rest, "--key", "x");   // Bearer-ключ (для внешнего облачного API и т.п.)
         int seqDelayMs = ArgInt(rest, "--seqdelay", 4000);
         int retries = ArgInt(rest, "--retries", 3);

@@ -59,7 +59,7 @@ public class HtmlReportBuilder
         return total > 0 && weird * 100 / total >= 20; // ≥20% странных символов = похоже на каракули
     }
 
-    public void AddStep(string title, string base64Image, string aiFeedback)
+    public void AddStep(string title, string? base64Image, string aiFeedback)
     {
         var mojibake = MentionsRealError(aiFeedback, "ОШИБКА КОДИРОВКИ");
         var contrast = MentionsRealError(aiFeedback, "ОШИБКА КОНТРАСТНОСТИ");

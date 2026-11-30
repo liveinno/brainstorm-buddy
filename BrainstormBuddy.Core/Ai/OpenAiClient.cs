@@ -546,14 +546,14 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
         return content;
     }
 
-    public Task<AskResult> AskAsync(string userText, string systemPrompt, int maxTokens, List<ChatMessage> history, CancellationToken ct = default, Action<string>? onDelta = null, bool background = false, TimeSpan? requestTimeout = null, string? attachmentsContext = null, IReadOnlyList<ChatImagePayload>? images = null, Func<ChatImageRef, ChatImagePayload?>? imageResolver = null)
-        => AskCoreAsync(userText, systemPrompt, maxTokens, history, ct, onDelta, background, requestTimeout, attachmentsContext, allowEmptyRetry: true, images, imageResolver);
+    public Task<AskResult> AskAsync(string userText, string systemPrompt, int maxTokens, List<ChatMessage> history, CancellationToken ct = default, Action<string>? onDelta = null, bool background = false, TimeSpan? requestTimeout = null, string? attachmentsContext = null, IReadOnlyList<ChatImagePayload>? images = null, Func<ChatImageRef, ChatImagePayload?>? imageResolver = null, string? reasoningEffort = null)
+        => AskCoreAsync(userText, systemPrompt, maxTokens, history, ct, onDelta, background, requestTimeout, attachmentsContext, allowEmptyRetry: true, images, imageResolver, reasoningEffort);
 
     // allowEmptyRetry — бюджет «пустых» повторов AskAsync: максимум ОДИН дополнительный
     // запрос на пустой ответ (не считая транспортных ретраев цикла MaxRetries). Повтор
     // идёт без SSE (onDelta=null) и с тем же бюджетом токенов/вложениями/историей —
     // побочные действия (запись фактов, реплики) не дублируются, т.к. ретрай внутри.
-    private async Task<AskResult> AskCoreAsync(string userText, string systemPrompt, int maxTokens, List<ChatMessage> history, CancellationToken ct, Action<string>? onDelta, bool background, TimeSpan? requestTimeout, string? attachmentsContext, bool allowEmptyRetry, IReadOnlyList<ChatImagePayload>? images = null, Func<ChatImageRef, ChatImagePayload?>? imageResolver = null)
+    private async Task<AskResult> AskCoreAsync(string userText, string systemPrompt, int maxTokens, List<ChatMessage> history, CancellationToken ct, Action<string>? onDelta, bool background, TimeSpan? requestTimeout, string? attachmentsContext, bool allowEmptyRetry, IReadOnlyList<ChatImagePayload>? images = null, Func<ChatImageRef, ChatImagePayload?>? imageResolver = null, string? reasoningEffortOverride = null)
     {
         var hasImages = images is { Count: > 0 };
         // Мультимодальный content-массив умеет только протокол openai-chat —
@@ -628,7 +628,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                 var modelLower = chatModel.ToLowerInvariant();
                 // Effort: глобальный override (Api.ReasoningEffortOverride) приоритетнее
                 // профиля провайдера; итог пуст — поле reasoning не шлём вообще.
-                var reasoningEffort = _config.ReasoningEffortOverride ?? Profile.ReasoningEffort;
+                var reasoningEffort = reasoningEffortOverride ?? _config.ReasoningEffortOverride ?? Profile.ReasoningEffort;
                 // Стриминг — безопасный upgrade: только когда вызывающий дал onDelta
                 // и протокол умеет SSE (openai-chat и openai-responses). Прокси,
                 // проигнорировавший stream:true и вернувший обычный JSON, уходит в
@@ -651,7 +651,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                     // отвергает («Unsupported parameter: temperature»). Лимит вывода шлём
                     // только там, где бэкенд его принимает.
                     var responsesCap = ResponsesProtocol.AcceptsOutputCaps(Profile.BaseUrl) ? maxTokens : (int?)null;
-                    responsesBody = ResponsesProtocol.BuildRequest(chatModel, systemPrompt, requestText,
+                    responsesBody = ResponsesProtocol.BuildRequest(chatModel, systemPrompt, requestText ?? "",
                         history, reasoningEffort, streaming, responsesCap);
                 }
                 else
@@ -660,20 +660,60 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                     {
                         new { role = "system", content = systemPrompt }
                     };
-                    foreach (var m in history)
+                    // Бюджет base64-картинок истории (блок 1.6): старые изображения
+                    // не пересылаем — только свежие 1-2 сообщения в пределах
+                    // суммарного бюджета; старое заменяется текстовым
+                    // плейсхолдером, иначе тред с картинками раздувает prompt.
+                    var freshIdx = imageResolver != null
+                        ? ChatImageTransport.FreshImageMessageIndexes(history,
+                            mm => ChatImageTransport.MessageImageBytes(mm.Images),
+                            new ChatImageSendBudget()).ToHashSet()
+                        : new HashSet<int>();
+                    long histTok = 0, imgTok = 0;
+                    for (var hi = 0; hi < history.Count; hi++)
                     {
-                        // У сообщения с картинками (история после вставки) content —
-                        // массив частей по ChatImageRef; резолвер null или ничего не
-                        // резолвил — строковый content, запрос не ломаем (ТЗ §7).
-                        object histContent = m.Images is { Count: > 0 } && imageResolver != null
-                            ? ChatImageTransport.BuildMessageContent(m, imageResolver)
-                            : m.Content;
+                        var m = history[hi];
+                        object histContent;
+                        if (m.Images is { Count: > 0 } imgs && imageResolver != null)
+                        {
+                            if (freshIdx.Contains(hi))
+                            {
+                                // Свежие картинки — полный payload; прочие ссылки
+                                // этого же сообщения (если индекс не свежий) —
+                                // плейсхолдер.
+                                histContent = ChatImageTransport.BuildMessageContentBudgeted(
+                                    m, _ => 1, imageResolver);
+                                imgTok += imgs.Sum(r => r.ByteSize) / 3;
+                            }
+                            else
+                            {
+                                var ph = string.Join("\n", imgs.Select((r, k) =>
+                                    ChatImageTransport.BuildImagePlaceholderText(r, k + 1)));
+                                histContent = string.IsNullOrEmpty(m.Content)
+                                    ? ph : m.Content + "\n" + ph;
+                            }
+                        }
+                        else histContent = m.Content;
+                        histTok += BrainstormBuddy.Context.ContextBudgetResolver
+                            .EstimateTokens(m.Content ?? "");
                         messages.Add(new { role = m.Role, content = histContent });
                     }
                     object userContent = hasImages
-                        ? ChatImageTransport.BuildUserContent(requestText, images)
-                        : requestText;
+                        ? (object)ChatImageTransport.BuildUserContent(requestText ?? "", images!)
+                        : (requestText ?? "");
                     messages.Add(new { role = "user", content = userContent });
+                    // Диагностическая разбивка контекста (блок 1.6): лог при
+                    // приближении к окну — видно, что раздувает prompt.
+                    var win = BrainstormBuddy.Context.ContextBudgetResolver
+                        .InputBudget(chatModel, Profile.BaseUrl);
+                    var sysTok = BrainstormBuddy.Context.ContextBudgetResolver
+                        .EstimateTokens(systemPrompt);
+                    imgTok += images?.Sum(p => (long)p.Bytes.Length) / 3 ?? 0;
+                    var estTok = sysTok + histTok + imgTok
+                        + BrainstormBuddy.Context.ContextBudgetResolver.EstimateTokens(requestText ?? "");
+                    if (win > 0 && estTok > (long)(win * 0.60))
+                        _logger.Warn($"ContextGuard: est ~{estTok} tok of window {win} " +
+                            $"(system={sysTok} history={histTok} images={imgTok})", "Ai");
 
                     // Для reasoning-моделей (gpt-oss, o1, etc.) минимизируем reasoning,
                     // чтобы получить быстрый прямой ответ. По умолчанию для не-reasoning — отключаем.
@@ -691,7 +731,19 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                     };
                     if (isReasoning && !string.IsNullOrEmpty(reasoningEffort))
                     {
-                        req["reasoning"] = new { effort = reasoningEffort };
+                        // OpenCode Go deepseek-v4.* (openai-chat): шлюз игнорирует
+                        // reasoning.effort='none' — CoT всё равно съедает бюджет
+                        // (живой факт bb061: effort:'none' → finish=length, content='').
+                        // Рабочий способ выключить мышление на этом шлюзе —
+                        // thinking:{type:'disabled'} (факт: → finish=stop за 1.8с,
+                        // 'space:3', 4 токена). Несовместимое поле другим моделям
+                        // не шлём: только пару (провайдер, deepseek-v).
+                        if (reasoningEffort == "none"
+                            && Profile.Id == "opencode-go"
+                            && modelLower.Contains("deepseek-v"))
+                            req["thinking"] = new { type = "disabled" };
+                        else
+                            req["reasoning"] = new { effort = reasoningEffort };
                     }
                     if (streaming)
                     {
@@ -784,7 +836,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                     if ((int)response.StatusCode == 402 && maxTokens > 50)
                     {
                         _logger.Warn($"Payment required (402): reducing max_tokens from {maxTokens} to 50 and retrying", "Ai");
-                        return await AskCoreAsync(userText, systemPrompt, 50, history, ct, onDelta, background, requestTimeout, attachmentsContext, allowEmptyRetry, images, imageResolver);
+                        return await AskCoreAsync(userText, systemPrompt, 50, history, ct, onDelta, background, requestTimeout, attachmentsContext, allowEmptyRetry, images, imageResolver, reasoningEffortOverride);
                     }
                     if ((int)response.StatusCode == 402 && maxTokens <= 50)
                     {
@@ -799,7 +851,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                     {
                         _logger.Warn($"Context length exceeded (history={history.Count}), trimming to 2", "Ai");
                         history.RemoveRange(0, history.Count - 2);
-                        return await AskCoreAsync(userText, systemPrompt, maxTokens, history, ct, onDelta, background, requestTimeout, attachmentsContext, allowEmptyRetry, images, imageResolver);
+                        return await AskCoreAsync(userText, systemPrompt, maxTokens, history, ct, onDelta, background, requestTimeout, attachmentsContext, allowEmptyRetry, images, imageResolver, reasoningEffortOverride);
                     }
                     if (IsRetryable(response.StatusCode) && attempt < _config.MaxRetries)
                     {
@@ -920,7 +972,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                         // finish_reason): бюджет пустых ретраев тратим здесь.
                         // R4: перевыпуск буфером — ОТДЕЛЬНЫЙ оплаченный запрос, а usage
                         // SSE-попытки уже пришёл; складываем, иначе потеряем его.
-                        var reissued = await AskCoreAsync(userText, systemPrompt, maxTokens, history, ct, onDelta, background, requestTimeout, attachmentsContext, allowEmptyRetry: !finishLost && allowEmptyRetry, images, imageResolver);
+                        var reissued = await AskCoreAsync(userText, systemPrompt, maxTokens, history, ct, onDelta, background, requestTimeout, attachmentsContext, allowEmptyRetry: !finishLost && allowEmptyRetry, images, imageResolver, reasoningEffortOverride);
                         return AccumulateAttemptUsage(promptTokens, completionTokens, totalTokens, reissued);
                     }
                 }
@@ -1009,6 +1061,11 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
             // Срезаем протечку DSML-разметки функ-вызовов и CoT-преамбулу ДО проверки
             // пустоты — ответ из одних маркеров/размышлений уходит в ветку «пустой ответ».
             content_str = LlmAnswerSanitizer.Sanitize(content_str, m => _logger.Debug(m, "Ai"));
+            // BB-083: модель описала вызов инструмента текстом (<tool_call>,
+            // <function=…>, <buddy_*>… ) — на этом пути инструментов нет, разметку
+            // от пользователя прячем; ответ из одной разметки становится «пустым»
+            // и уходит в штатную ветку «пустой ответ» (один повтор ниже).
+            content_str = PseudoToolCallParser.StripPseudoToolMarkup(content_str);
             if (string.IsNullOrWhiteSpace(content_str))
             {
                 var cot = sawReasoningOnly ? ", в ответе только рассуждения" : "";
@@ -1080,7 +1137,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                         if (allowEmptyRetry)
                         {
                             _logger.Warn("Ask: прямой запрос, пустой content при finish_reason=stop — один повтор без стрима", "Ai");
-                            var retried = await AskCoreAsync(userText, systemPrompt, maxTokens, history, ct, null, background, requestTimeout, attachmentsContext, allowEmptyRetry: false, images, imageResolver);
+                            var retried = await AskCoreAsync(userText, systemPrompt, maxTokens, history, ct, null, background, requestTimeout, attachmentsContext, allowEmptyRetry: false, images, imageResolver, reasoningEffortOverride);
                             // R4: первая попытка — уже оплаченный запрос со своим usage;
                             // без сложения счётчик терял её (attempt 1 usage = dropped).
                             return AccumulateAttemptUsage(promptTokens, completionTokens, totalTokens, retried);
@@ -1095,11 +1152,20 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                     // размышления (живой тест: tencent/hy3 при лимите 180). Повторный
                     // запрос с тем же лимитом даст то же самое — не ретраим.
                     case EmptyAnswerKind.LengthExhausted:
+                        if (allowEmptyRetry && sawReasoningOnly && maxTokens > 0 && maxTokens < 4096)
+                        {
+                            var retryMaxTokens = Math.Min(Math.Max(maxTokens * 3, 4096), 8192);
+                            _logger.Warn($"Ask: пустой content при finish_reason={finishReason} (только рассуждения, {completionTokens}/{maxTokens}) — один повтор с лимитом {retryMaxTokens}", "Ai");
+                            var conciseSystem = string.IsNullOrEmpty(systemPrompt)
+                                ? "Сразу дай краткий итоговый ответ без длинных внутренних рассуждений."
+                                : systemPrompt + "\nСразу дай краткий итоговый ответ без длинных внутренних рассуждений.";
+                            var retried = await AskCoreAsync(userText, conciseSystem, retryMaxTokens, history, ct, null, background, requestTimeout, attachmentsContext, allowEmptyRetry: false, images, imageResolver, reasoningEffortOverride);
+                            return AccumulateAttemptUsage(promptTokens, completionTokens, totalTokens, retried);
+                        }
                         _logger.Warn($"Ask: пустой content при finish_reason={finishReason} — бюджет исчерпан по usage ({completionTokens}/{maxTokens}), без повтора{cot}", "Ai");
                         RaiseExchange(isRequest: false, $"Бюджет ответа исчерпан ({completionTokens}/{maxTokens} токенов)", sw.Elapsed.TotalSeconds, totalTokens, isError: true);
                         return new AskResult(null, promptTokens, completionTokens, totalTokens)
                             { EmptyKind = EmptyAnswerKind.LengthExhausted, FinishReason = finishReason, UsageReported = usageSeen };
-
                     // finish=length, но usage заметно ниже запрошенного лимита —
                     // провайдер обрезал вывод по своему внутреннему капу. Повтор
                     // тем же запросом упрётся в тот же кап — не ретраим.
@@ -1116,7 +1182,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                         if (allowEmptyRetry)
                         {
                             _logger.Warn($"Ask: пустой ответ без достоверного finish_reason (parseFailed={parseFailed}{cot}) — один повтор без стрима", "Ai");
-                            var retried = await AskCoreAsync(userText, systemPrompt, maxTokens, history, ct, null, background, requestTimeout, attachmentsContext, allowEmptyRetry: false, images, imageResolver);
+                            var retried = await AskCoreAsync(userText, systemPrompt, maxTokens, history, ct, null, background, requestTimeout, attachmentsContext, allowEmptyRetry: false, images, imageResolver, reasoningEffortOverride);
                             // R4: первая попытка — оплаченный запрос; её usage
                             // складывается с usage'ом повтора (иначе счётчик терял её).
                             return AccumulateAttemptUsage(promptTokens, completionTokens, totalTokens, retried);
@@ -2079,6 +2145,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                     ToolAskResult result;
                     if (isSse) result = await ReadToolSseStreamAsync(response, rct);
                     else result = ParseToolResponse(body ?? "");
+                    _logger.Debug($"AskTools usage: prompt={result.PromptTokens} completion={result.CompletionTokens} total={result.TotalTokens} reported={result.UsageReported}", "Ai");
                     if (result.Error == null)
                     {
                         RaiseExchange(isRequest: false,
@@ -2222,18 +2289,41 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                 if (msg.TryGetProperty("tool_calls", out var tcs) && tcs.ValueKind == JsonValueKind.Array)
                     foreach (var c in tcs.EnumerateArray())
                         if (TryParseToolCall(c, -1) is { } tc) result.ToolCalls.Add(tc);
+                // Блок 1.6: reasoning_content/reasoning_details/reasoning при
+                // пустом content — thinking-модели (как в AskAsync выше).
+                if (msg.TryGetProperty("reasoning_content", out var rc) &&
+                    !string.IsNullOrWhiteSpace(rc.GetString()))
+                    result.SawReasoningOnly = true;
+                else if (msg.TryGetProperty("reasoning_details", out var rd) &&
+                         rd.ValueKind == JsonValueKind.Array && rd.GetArrayLength() > 0)
+                    result.SawReasoningOnly = true;
+                else if (msg.TryGetProperty("reasoning", out var rsn) &&
+                         rsn.ValueKind == JsonValueKind.String &&
+                         !string.IsNullOrWhiteSpace(rsn.GetString()))
+                    result.SawReasoningOnly = true;
             }
+            // Финальный текст без вызовов: чистим протечки (<think>/CoT/DSML) —
+            // тот же контракт, что у основного AskAsync (BB-081).
+            if (result.ToolCalls.Count == 0)
+                result.AssistantContent = SanitizeFinalToolContent(result.AssistantContent);
             result.FinishReason = TryGetByPath(root, "choices[0].finish_reason")?.GetString();
             if (TryGetByPath(root, Profile.UsagePath) is JsonElement u && u.ValueKind == JsonValueKind.Object)
             {
                 result.UsageReported = true;
                 if (u.TryGetProperty("prompt_tokens", out var pt)) result.PromptTokens = pt.GetInt32();
-                else if (u.TryGetProperty("input_tokens", out var it)) result.PromptTokens = pt.GetInt32();
+                else if (u.TryGetProperty("input_tokens", out var it)) result.PromptTokens = it.GetInt32();
                 if (u.TryGetProperty("completion_tokens", out var ct2)) result.CompletionTokens = ct2.GetInt32();
-                if (u.TryGetProperty("output_tokens", out var ot)) result.CompletionTokens = ot.GetInt32();
+                else if (u.TryGetProperty("output_tokens", out var ot)) result.CompletionTokens = ot.GetInt32();
                 if (u.TryGetProperty("total_tokens", out var tt)) result.TotalTokens = tt.GetInt32();
             }
             else result.UsageReported = false;
+            // Блок 1.6: пустой финал без вызовов — разобранная причина, чтобы
+            // UI не показывал слепое «модель промолчала».
+            if (result.ToolCalls.Count == 0 &&
+                string.IsNullOrWhiteSpace(result.AssistantContent))
+                result.EmptyReply = BrainstormBuddy.Core.Ai.LlmEmptyReplyDiagnostics
+                    .ClassifyFromResult(result.FinishReason, result.SawReasoningOnly,
+                        EmptyAnswerKind.StopEmpty, result.PromptTokens, result.CompletionTokens);
             return result;
         }
         catch (JsonException ex)
@@ -2279,10 +2369,14 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
     private async Task<ToolAskResult> ReadToolSseStreamAsync(HttpResponseMessage response, CancellationToken ct)
     {
         var content = new StringBuilder();
+        // Блок 1.6: reasoning-дельты отдельно — пустой content при наличии
+        // мыслей это reasoning-only, а не «модель промолчала».
+        var reasoningDeltas = new StringBuilder();
         // index вызова → аккумулятор (id может прийти только в первом чанке).
         var acc = new SortedDictionary<int, (string Id, StringBuilder Name, StringBuilder Args)>();
         string? finishReason = null;
         int promptTokens = 0, completionTokens = 0, totalTokens = 0;
+        var usageReported = false;
         var done = false;
 
         var deltaPath = string.IsNullOrEmpty(Profile.DeltaPath) ? "choices[0].delta.content" : Profile.DeltaPath;
@@ -2338,12 +2432,25 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                     if (TryParseToolCall(c, i) is { } tc)
                     { acc[i] = (tc.Id, new StringBuilder(tc.Name), new StringBuilder(tc.ArgsJson)); i++; }
             }
+            // Блок 1.6: reasoning_content/reasoning_details/reasoning-дельты —
+            // тот же порядок, что у буферного парсинга.
+            if (TryGetByPath(root, deltaPrefix + "reasoning_content") is JsonElement rce &&
+                rce.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(rce.GetString()))
+                reasoningDeltas.Append(rce.GetString());
+            else if (TryGetByPath(root, deltaPrefix + "reasoning_details") is JsonElement rde &&
+                     rde.ValueKind == JsonValueKind.Array && rde.GetArrayLength() > 0 &&
+                     rde[0].TryGetProperty("text", out var rdeT) && !string.IsNullOrEmpty(rdeT.GetString()))
+                reasoningDeltas.Append(rdeT.GetString());
+            else if (TryGetByPath(root, deltaPrefix + "reasoning") is JsonElement rsne &&
+                     rsne.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(rsne.GetString()))
+                reasoningDeltas.Append(rsne.GetString());
 
             if (TryGetByPath(root, "choices[0].finish_reason") is JsonElement fr &&
                 fr.ValueKind == JsonValueKind.String)
                 finishReason = fr.GetString();
             if (TryGetByPath(root, Profile.UsagePath) is JsonElement u && u.ValueKind == JsonValueKind.Object)
             {
+                usageReported = true;
                 if (u.TryGetProperty("prompt_tokens", out var pt)) promptTokens = pt.GetInt32();
                 else if (u.TryGetProperty("input_tokens", out var it)) promptTokens = it.GetInt32();
                 if (u.TryGetProperty("completion_tokens", out var ct2)) completionTokens = ct2.GetInt32();
@@ -2359,15 +2466,51 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
             PromptTokens = promptTokens,
             CompletionTokens = completionTokens,
             TotalTokens = totalTokens,
-            UsageReported = promptTokens > 0 || completionTokens > 0 || totalTokens > 0,
+            UsageReported = usageReported,
+            SawReasoningOnly = reasoningDeltas.Length > 0,
         };
         foreach (var kv in acc)
             result.ToolCalls.Add(new ToolCallRequest(
                 kv.Value.Id, kv.Value.Name.ToString(),
                 kv.Value.Args.Length > 0 ? kv.Value.Args.ToString() : "{}"));
         if (!done && result.ToolCalls.Count == 0 && result.AssistantContent == null)
-            return ToolAskResult.Failed(new McpError("STREAM_ABORTED", "Поток ответа оборвался"));
+        {
+            result.Error = new McpError("STREAM_ABORTED", "Поток ответа оборвался");
+            result.EmptyReply = BrainstormBuddy.Core.Ai.LlmEmptyReplyDiagnostics.ClassifyFromError(result.Error);
+            return result;
+        }
+        // Финальный текст без вызовов: чистим протечки (<think>/CoT/DSML) —
+        // тот же контракт, что у основного AskAsync (BB-081).
+        if (result.ToolCalls.Count == 0)
+            result.AssistantContent = SanitizeFinalToolContent(result.AssistantContent);
+        // Блок 1.6: пустой финал — разобранная причина для UI.
+        if (result.ToolCalls.Count == 0 &&
+            string.IsNullOrWhiteSpace(result.AssistantContent))
+            result.EmptyReply = BrainstormBuddy.Core.Ai.LlmEmptyReplyDiagnostics
+                .ClassifyFromResult(result.FinishReason, result.SawReasoningOnly,
+                    EmptyAnswerKind.StopEmpty, result.PromptTokens, result.CompletionTokens);
         return result;
+    }
+
+    /// <summary>
+    /// Финальный текстовый ответ tool-loop (шаг без tool_calls): прогоняет
+    /// тот же санитайзер, что основной AskAsync — вырезает &lt;think&gt;-блоки,
+    /// CoT-преамбулы и DSML-протечки; литеральный «маркер молчания» превращается
+    /// в пустую строку, как семантика молчания в AskAsync. Без этого сырой
+    /// reasoning/DSML финального шага попадал и в основной tool-loop
+    /// (FinalText), и в голосовой контур delegate_to_main_llm (BB-081).
+    /// </summary>
+    private string? SanitizeFinalToolContent(string? content)
+    {
+        if (string.IsNullOrEmpty(content)) return content;
+        var clean = LlmAnswerSanitizer.Sanitize(content, m => _logger.Debug(m, "Ai"));
+        if (clean == null) return null;
+        if (LlmAnswerSanitizer.IsSilentMarkerAnswer(clean))
+        {
+            _logger.Warn($"AskTools: финальный ответ — литеральный маркер молчания «{Truncate(clean.Trim(), 60)}» — считаем молчанием", "Ai");
+            return "";
+        }
+        return clean;
     }
 
 }
@@ -2395,6 +2538,14 @@ public sealed record McpError(string Code, string Message)
 {
     public static readonly McpError LlmPaused = new("LLM_PAUSED", "LLM на паузе (идёт ввод ответа/микрофон занят)");
     public static readonly McpError ApprovalDenied = new("APPROVAL_DENIED", "Действие отклонено пользователем");
+    /// <summary>Исходящий MCP выключен в конфиге — отличается от паузы LLM (LlmPaused).</summary>
+    public static readonly McpError McpDisabled = new("MCP_DISABLED", "Исходящий MCP выключен в настройках");
+    /// <summary>Ни один сервер (включённый внешний/встроенный/каталог) не доступен для запроса.</summary>
+    public static readonly McpError NoServer = new("NO_SERVER", "Нет доступных MCP-серверов с инструментами");
+    /// <summary>Серверы есть, но все недоступны (tools/list упал: сеть/таймаут/протокол).</summary>
+    public static readonly McpError ServersUnreachable = new("SERVERS_UNREACHABLE", "MCP-серверы недоступны");
+    /// <summary>Серверы ответили, но не предложили ни одного инструмента.</summary>
+    public static readonly McpError NoTools = new("NO_TOOLS", "MCP-серверы не предложили инструментов");
 }
 
 /// <summary>Запрос вызова инструмента, который прислала модель.</summary>
@@ -2439,7 +2590,17 @@ public sealed class ToolAskResult
     /// <summary>Провайдер прислал usage по этому шагу цикла. false → токены
     /// «не сообщены»: MCP-ответ считается оценочным (Estimated).</summary>
     public bool UsageReported { get; set; } = true;
+    /// <summary>Блок 1.6: пришли reasoning_content/reasoning при пустом content —
+    /// признак thinking-моделей (DeepSeek/gpt-oss), а не «молчания».</summary>
+    public bool SawReasoningOnly { get; set; }
+    /// <summary>Блок 1.6: разобранная причина пустого финального ответа
+    /// (ошибка → ClassifyFromError, пустой HTTP-200 → ClassifyFromResult).</summary>
+    public BrainstormBuddy.Core.Ai.LlmEmptyReplyInfo? EmptyReply { get; set; }
 
-    public static ToolAskResult Failed(McpError error) => new() { Error = error };
+    public static ToolAskResult Failed(McpError error) => new()
+    {
+        Error = error,
+        EmptyReply = BrainstormBuddy.Core.Ai.LlmEmptyReplyDiagnostics.ClassifyFromError(error),
+    };
 }
 

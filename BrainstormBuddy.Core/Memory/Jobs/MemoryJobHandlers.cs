@@ -1,9 +1,12 @@
+using System.Linq;
+using System.IO;
 using System.Text.Json;
+using BrainstormBuddy.Ai;
 using BrainstormBuddy.Config;
 using BrainstormBuddy.Memory.Extraction;
 using BrainstormBuddy.Memory.Storage;
 using BrainstormBuddy.Services;
-
+using BrainstormBuddy.Transcription;
 namespace BrainstormBuddy.Memory.Jobs;
 /// <summary>
 /// Стандартные handler'ы memory jobs. Возвращают null при успехе, строку ошибки —
@@ -31,13 +34,17 @@ public sealed class MemoryJobHandlers
     private readonly IMemoryEmbeddingProvider? _embedder;
     private readonly LoggingService? _log;
     private readonly CancellationToken _ct;
+    /// <summary>Тумблер «Автосаммари и автоназвание» (voice stage 1, §4.4):
+    /// читается на каждый прогон — live-подстройка настройки без рестарта worker'а.</summary>
+    private readonly Func<bool>? _autoSummaryAndTitle;
 
     public MemoryJobHandlers(IMemoryStore store, MemoryConfig cfg,
         IMemoryExtractionService? extractor = null,
         IMemoryConsolidator? consolidator = null,
         IMemoryEmbeddingProvider? embedder = null,
         LoggingService? log = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<bool>? autoSummaryAndTitle = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _cfg = cfg ?? throw new ArgumentNullException(nameof(cfg));
@@ -46,6 +53,7 @@ public sealed class MemoryJobHandlers
         _embedder = embedder;
         _log = log;
         _ct = ct;
+        _autoSummaryAndTitle = autoSummaryAndTitle;
     }
 
     /// <summary>
@@ -54,14 +62,122 @@ public sealed class MemoryJobHandlers
     /// </summary>
     public Action<long>? ExtractionApplied { get; set; }
 
+    /// <summary>
+    /// Колбэк, когда title+summary встречи записаны в store (meetingId) — после
+    /// extract-прогона (auto-режим) или summarize_meeting-джоба. Подписчик (voice
+    /// pack builder / UI) может инвалидировать кэш стартового пакета.
+    /// </summary>
+    public event Action<long>? MeetingSummaryReady;
+
+    /// <summary>
+    /// Live-журнальный стор (MeetingTranscriptStore из App.MeetingJournal) —
+    /// после записи авто-титула в mem_meetings продублируем его в sidecar
+    /// .meta.json, чтобы окно истории (читающее журналы) показывало название.
+    /// Подключается при интеграции: handlers.JournalTitleSink = app.MeetingJournal.
+    /// </summary>
+    public MeetingTranscriptStore? JournalTitleSink { get; set; }
+
+    /// <summary>Опциональный LLM-клиент для people_sync-джобы: при наличии фоновый
+    /// прогон красиво полирует авто-заметки; без него — локальный детерминированный
+    /// режим (надёжен офлайн и без API-ключа).</summary>
+    public IApiClient? PeopleLlmApi { get; set; }
+
+    /// <summary>
+    /// Продублировать авто-титул встречи в sidecar журнала (meetings/&lt;id&gt;.meta.json).
+    /// Плейсхолдер («Встреча 2026-11-16 20:45») не пишем — фолбэк из первой реплики
+    /// осмысленнее. Журнального стора в памяти может не быть (тесты) — тихий no-op.
+    /// </summary>
+    internal void PushJournalTitle(MemoryMeeting meeting, string? title)
+    {
+        try
+        {
+            if (JournalTitleSink == null || string.IsNullOrEmpty(meeting.JournalPath)
+                || string.IsNullOrEmpty(title)
+                || MemoryMeetingTitleHelper.IsPlaceholderTitle(title))
+                return;
+            var id = Path.GetFileNameWithoutExtension(meeting.JournalPath);
+            if (id.Length > 0)
+                JournalTitleSink.SetTitle(id, title);
+        }
+        catch (Exception ex) { _log?.Debug($"journal title sync: {ex.Message}", LogCategory); }
+    }
+
+    /// <summary>
+    /// people_sync: автозаполнение раздела «Люди» из активных фактов
+    /// (<see cref="PeopleAutoSyncService"/>). Локальный проход — после новых
+    /// фактов (debounced enqueue); LLM-полировка — только если PeopleLlmApi
+    /// подключён интеграцией.
+    /// </summary>
+    public async Task<string?> PeopleSyncAsync(MemoryJob job)
+    {
+        try
+        {
+            var svc = new PeopleAutoSyncService(PeopleLlmApi, _log);
+            var res = PeopleLlmApi != null
+                ? await svc.SyncFromMemoryWithLlmAsync(_store, _ct).ConfigureAwait(false)
+                : await svc.SyncFromMemoryAsync(_store, _ct).ConfigureAwait(false);
+            _log?.Info($"people_sync: created={res.Created} updated={res.Updated}", LogCategory);
+            return null;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) { return $"people_sync: {ex.Message}"; }
+    }
+
+    /// <summary>Job kind для гарантированного автосаммари вне контура фактов.</summary>
+    public const string SummarizeMeetingJobKind = "summarize_meeting";
+
+    /// <summary>Текущее состояние тумблера автосаммари. Без источника — вкл.</summary>
+    internal bool AutoSummaryAndTitle => _autoSummaryAndTitle?.Invoke() ?? true;
+
+    /// <summary>
+    /// Единая точка постановки post-meeting джоб (§4.4):
+    /// - факты пишутся (WriteMemory && MemoryMode != off) и сегменты есть → extract;
+    /// - extract выключен (SaveMode=off / ReviewMode=manual), но тумблер
+    ///   автосаммари включён → summarize_meeting (только title+summary, без LLM-фактов).
+    /// Вызывается из FinalizeMemoryMeeting при закрытии встречи/новой встрече/выходе.
+    /// </summary>
+    public static void EnqueueMeetingJobs(IMemoryStore store, MemoryMeeting m,
+        MemoryConfig cfg, bool autoSummaryAndTitle)
+    {
+        if (store.GetSegments(m.Id).Count == 0) return;
+        var writeFacts = m.WriteMemory &&
+            !string.Equals(m.MemoryMode, "off", StringComparison.OrdinalIgnoreCase);
+        var manualReview = cfg != null && string.Equals(cfg.ReviewMode, "manual",
+            StringComparison.OrdinalIgnoreCase);
+        var payload = MemoryJson.Serialize(new { meetingId = m.Id });
+        if (writeFacts && !manualReview)
+            EnqueueJobOnce(store, "extract", payload);
+        else if (autoSummaryAndTitle)
+            EnqueueJobOnce(store, SummarizeMeetingJobKind, payload);
+    }
+
+    /// <summary>Enqueue без дубля: повторная финализация того же треда
+    /// (A/B/A-переключения, открытие уже загруженного треда) не плодит вторую
+    /// pending/running-джобу с тем же kind+payload.</summary>
+    private static void EnqueueJobOnce(IMemoryStore store, string kind, string payloadJson)
+    {
+        try
+        {
+            var dup = store.ListJobs("pending", 200)
+                .Concat(store.ListJobs("running", 200))
+                .Any(j => string.Equals(j.Kind, kind, StringComparison.OrdinalIgnoreCase)
+                          && string.Equals(j.PayloadJson, payloadJson, StringComparison.Ordinal));
+            if (dup) return;
+        }
+        catch { /* листинг недоступен — лучше лишняя джоба, чем пропущенная */ }
+        store.EnqueueJob(kind, payloadJson);
+    }
+
     /// <summary>Готовый dispatch-словарь для <see cref="MemoryJobWorker"/>.</summary>
     public IReadOnlyDictionary<string, Func<MemoryJob, Task<string?>>> CreateHandlers() =>
         new Dictionary<string, Func<MemoryJob, Task<string?>>>(StringComparer.OrdinalIgnoreCase)
         {
             ["extract"] = ExtractAsync,
+            [SummarizeMeetingJobKind] = SummarizeMeetingAsync,
             ["embed"] = EmbedAsync,
             ["retention"] = RetentionAsync,
             ["reembed"] = ReembedAsync,
+            [PeopleAutoSyncService.JobKind] = PeopleSyncAsync,
         };
 
     /// <summary>
@@ -162,8 +278,16 @@ public sealed class MemoryJobHandlers
             return $"consolidate: {ex.Message}";
         }
 
-        if (result.Summary != meeting.Summary)
+        if (AutoSummaryAndTitle)
         {
+            // §4.4: title + summary одним точечным апдейтом; ручной титул не трогаем.
+            _store.UpdateMeetingTitleAndSummary(meeting.Id, result.Title, result.Summary);
+            // И в журнальный sidecar — окно истории читает .meta.json, не memory.db.
+            PushJournalTitle(meeting, result.Title);
+        }
+        else if (result.Summary != meeting.Summary)
+        {
+            // Тумблер выключен — поведение как до §4.4: только summary.
             meeting.Summary = result.Summary;
             _store.UpsertMeeting(meeting);
         }
@@ -173,8 +297,87 @@ public sealed class MemoryJobHandlers
         // (спека §34): пустой payload = «всё без embedding текущего тега».
         try { _store.EnqueueJob("embed"); }
         catch (Exception ex) { _log?.Warn($"enqueue embed failed: {ex.Message}", LogCategory); }
+        // Новые факты → актуализируем раздел «Люди» (debounced: повторные
+        // extract-джобы подряд не плодят дубликаты people_sync).
+        try { PeopleAutoSyncService.EnqueueDebounced(_store); }
+        catch (Exception ex) { _log?.Warn($"enqueue people_sync failed: {ex.Message}", LogCategory); }
         try { ExtractionApplied?.Invoke(meeting.Id); }
         catch (Exception ex) { _log?.Warn($"extraction callback failed: {ex.Message}", LogCategory); }
+        try { MeetingSummaryReady?.Invoke(meeting.Id); }
+        catch (Exception ex) { _log?.Warn($"summary-ready callback failed: {ex.Message}", LogCategory); }
+        return null;
+    }
+
+    /// <summary>
+    /// summarize_meeting (§4.4): только title+summary через
+    /// <see cref="IMemoryExtractionService.ExtractSummaryAndTitleOnlyAsync"/>,
+    /// БЕЗ извлечения фактов и без consolidation. Для встреч SaveMode=off и
+    /// ReviewMode=manual — тумблер автосаммари работает независимо от режима фактов.
+    /// Пустая встреча / выключенный тумблер / удалённая встреча → тихий успех.
+    /// </summary>
+    public async Task<string?> SummarizeMeetingAsync(MemoryJob job)
+    {
+        ExtractPayload? payload;
+        try
+        {
+            payload = JsonSerializer.Deserialize<ExtractPayload>(
+                string.IsNullOrWhiteSpace(job.PayloadJson) ? "{}" : job.PayloadJson, JsonOpts);
+        }
+        catch (JsonException ex)
+        {
+            return $"fatal: summarize payload json: {ex.Message}";
+        }
+        if (payload?.MeetingId is not > 0)
+            return "fatal: summarize payload: missing meetingId";
+
+        var meeting = _store.GetMeeting(payload.MeetingId.Value);
+        if (meeting == null) return null; // встречу удалили — ретраить нечего
+
+        var segments = _store.GetSegments(meeting.Id);
+        if (segments.Count == 0)
+        {
+            _log?.Info($"summarize meeting {meeting.Id}: no segments — skipped", LogCategory);
+            return null;
+        }
+
+        if (_extractor == null)
+            return "extraction service unavailable";
+
+        MemoryExtractionResult result;
+        try
+        {
+            result = await _extractor.ExtractSummaryAndTitleOnlyAsync(
+                meeting.Id, segments, _ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            return $"summarize: {ex.Message}";
+        }
+        if (result.Error != null)
+        {
+            if (string.Equals(result.Error, MemoryExtractor.EmptyTranscriptError,
+                StringComparison.Ordinal))
+            {
+                _log?.Info($"summarize meeting {meeting.Id}: пустой транскрипт — done без LLM", LogCategory);
+                return null;
+            }
+            if (result.Error.StartsWith("fatal:", StringComparison.OrdinalIgnoreCase))
+            {
+                _log?.Warn($"summarize meeting {meeting.Id}: {result.Error["fatal:".Length..].TrimStart()}", LogCategory);
+                return result.Error;
+            }
+            return $"summarize: {result.Error}";
+        }
+
+        var safeTitle = MemoryMeetingTitleHelper.SanitizeTitle(result.Title);
+        _store.UpdateMeetingTitleAndSummary(meeting.Id, safeTitle, result.Summary);
+        // И в журнальный sidecar — окно истории читает .meta.json, не memory.db.
+        PushJournalTitle(meeting, safeTitle);
+        _log?.Info($"summarized meeting {meeting.Id}: title='{safeTitle}', " +
+            $"summary={result.Summary.Length} симв.", LogCategory);
+        try { MeetingSummaryReady?.Invoke(meeting.Id); }
+        catch (Exception ex) { _log?.Warn($"summary-ready callback failed: {ex.Message}", LogCategory); }
         return null;
     }
 
@@ -200,18 +403,26 @@ public sealed class MemoryJobHandlers
     private void ApplyPlan(ConsolidationPlan plan, string? saveMode)
     {
         var review = string.Equals(_cfg.ReviewMode, "review", StringComparison.OrdinalIgnoreCase);
-        var status = review ? MemoryItemStatus.Pending : MemoryItemStatus.Active;
+
+        // Записываемый статус (#19): pending кандидата уважаем (review-режим
+        // памяти); superseded/invalidated из JSON описывают СТАРУЮ версию факта —
+        // для новой записи нормализуем в Active. ReviewMode="review" всё равно
+        // перебивает на Pending.
+        MemoryItemStatus WrittenStatus(MemoryItemStatus candidate) =>
+            review || candidate == MemoryItemStatus.Pending
+                ? MemoryItemStatus.Pending
+                : MemoryItemStatus.Active;
 
         foreach (var it in plan.Insert)
         {
             if (!ShouldKeepItem(it.Type, saveMode)) continue;
-            it.Status = status;
+            it.Status = WrittenStatus(it.Status);
             _store.InsertItem(it);
         }
         foreach (var (existingId, newItem) in plan.Supersede)
         {
             if (!ShouldKeepItem(newItem.Type, saveMode)) continue;
-            newItem.Status = status;
+            newItem.Status = WrittenStatus(newItem.Status);
             _store.InsertItem(newItem);
             _store.SetStatus(existingId, MemoryItemStatus.Superseded, newItem.Id);
         }

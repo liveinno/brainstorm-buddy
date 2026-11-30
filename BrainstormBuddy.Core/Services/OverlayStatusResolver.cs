@@ -16,9 +16,24 @@ public sealed record OverlayStatusInput(
     /// <summary>Метка активного LLM-запроса («[secret]», «[screen]», «S1: …»)
     /// — null, когда ответов никто не ждёт. Thinking показываем после
     /// пауз/ошибок STT: они важнее («LLM на паузе» > «Думаю…»).</summary>
-    string? ThinkingLabel = null);
+    string? ThinkingLabel = null,
+    /// <summary>Текущий этап многошагового tool-loop («Вызываю YouTrack…»,
+    /// «Запрос к LLM 3/12»). Когда задан — статус Thinking показывает его
+    /// вместо метки вопроса: иначе минуты живого цикла выглядят вечным
+    /// «Думаю над …» без признаков прогресса (BB-081-fix).</summary>
+    string? ThinkingStage = null,
+    /// <summary>Шаг/итого живого этапа N/Total («Запрос к LLM 3/12») —
+    /// для анимированного индикатора статус-бейджа (BB-082). null у
+    /// несчётных этапов («Вызываю …», «Подтверждение…»).</summary>
+    int? StageStep = null,
+    int? StageTotal = null);
 
-public sealed record OverlayStatus(OverlayStatusKind Kind, string Title, string? Detail, bool IsError);
+public sealed record OverlayStatus(OverlayStatusKind Kind, string Title, string? Detail, bool IsError,
+    /// <summary>Метка этапа без счётчика («Запрос к LLM») — статус-бейдж
+    /// рисует анимированный индикатор вместо статичного текста.</summary>
+    string? StageLabel = null,
+    int? StageStep = null,
+    int? StageTotal = null);
 
 /// <summary>
 /// Resolves the single overlay status line from raw app state.
@@ -78,11 +93,25 @@ public static class OverlayStatusResolver
         // завершении запроса (pending → 0 → Resolve отдаёт Ready).
         if (s.ThinkingLabel != null)
         {
+            // При живом tool-loop показываем его последний этап: «Вызываю
+            // YouTrack…», «Запрос к LLM 3/12…» — виден прогресс, а не
+            // застывшее «Думаю над вопросом…» (BB-081-fix).
+            var title = !string.IsNullOrWhiteSpace(s.ThinkingStage)
+                ? s.ThinkingStage.TrimEnd('…', ' ') + "…"
+                : string.Format(tr("L_Ovl_ThinkingFmt", "Думаю над {0}…"), s.ThinkingLabel);
+            // Метка этапа отдельно от счётчика N/Total: бейдж получает
+            // структурированные поля и рисует StepProgressIndicator, текстовая
+            // строка остаётся как fallback для не-степных этапов (BB-082).
+            var stageLabel = !string.IsNullOrWhiteSpace(s.ThinkingStage)
+                ? s.ThinkingStage.TrimEnd('…', ' ') : null;
             return new OverlayStatus(
                 OverlayStatusKind.Thinking,
-                string.Format(tr("L_Ovl_ThinkingFmt", "Думаю над {0}…"), s.ThinkingLabel),
+                title,
                 Detail: null,
-                IsError: false);
+                IsError: false,
+                StageLabel: s.StageStep is { } && s.StageTotal is { } ? stageLabel : null,
+                StageStep: s.StageStep,
+                StageTotal: s.StageTotal);
         }
 
         return new OverlayStatus(

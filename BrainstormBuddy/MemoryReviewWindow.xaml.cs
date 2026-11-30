@@ -1,6 +1,8 @@
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Threading;
 using BrainstormBuddy.Memory;
+using BrainstormBuddy.Memory.Spaces;
 // ImplicitUsings+WinForms делают KeyEventArgs двусмысленным (CS0104) — фиксируем WPF-вариант.
 using KeyEventArgs = System.Windows.Input.KeyEventArgs;
 using Key = System.Windows.Input.Key;
@@ -24,6 +26,10 @@ public partial class MemoryReviewWindow : Window
 
     private IMemoryStore? _store;
     private long _meetingId;
+    private MemoryMeeting? _meeting;
+    /// <summary>BB-083: пространство, выбранное чипом (null → «Общий чат»); применяется в <see cref="Apply"/>.</summary>
+    private long? _spaceOverride;
+    private bool _suppressCombo;
     private List<ReviewRow> _rows = new();
     private DispatcherTimer? _timer;
     private int _secondsLeft = AutoCloseSeconds;
@@ -60,6 +66,7 @@ public partial class MemoryReviewWindow : Window
         try
         {
             var meeting = _store.GetMeeting(_meetingId);
+            _meeting = meeting;
             SubTitle.Text = string.Format(T("L_MR_SubFmt"), meeting?.Title ?? $"#{_meetingId}");
 
             _rows = _store.ListItems(status: MemoryItemStatus.Pending, limit: 1000)
@@ -71,6 +78,8 @@ public partial class MemoryReviewWindow : Window
             var empty = _rows.Count == 0;
             EmptyText.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
             SaveSelectedBtn.IsEnabled = SaveAllBtn.IsEnabled = DiscardAllBtn.IsEnabled = !empty;
+            FollowUpBtn.IsEnabled = !empty && meeting is not null;
+            PopulateSpaceChip(meeting?.ProjectId);
         }
         catch (Exception ex)
         {
@@ -120,12 +129,14 @@ public partial class MemoryReviewWindow : Window
         int saved = 0, discarded = 0;
         try
         {
+            var kept = new List<MemoryItem>();
             foreach (var row in _rows)
             {
                 var keep = saveAll || (!discardAll && row.Selected);
                 if (keep)
                 {
                     _store.SetStatus(row.Item.Id, MemoryItemStatus.Active);
+                    kept.Add(row.Item);
                     saved++;
                 }
                 else
@@ -134,6 +145,23 @@ public partial class MemoryReviewWindow : Window
                     discarded++;
                 }
             }
+
+            // BB-083: смена пространства чипом — сохраняемые факты и встреча переезжают в выбранное.
+            if (_spaceOverride != _meeting?.ProjectId)
+            {
+                foreach (var it in kept)
+                {
+                    it.ScopeType = _spaceOverride is null ? MemoryScopeType.Global : MemoryScopeType.Project;
+                    it.ScopeId = _spaceOverride;
+                    _store.UpdateItem(it);
+                }
+                if (_meeting is not null)
+                {
+                    _meeting.ProjectId = _spaceOverride;
+                    _store.UpsertMeeting(_meeting);
+                }
+            }
+
         }
         catch (Exception ex)
         {
@@ -163,6 +191,92 @@ public partial class MemoryReviewWindow : Window
         _store.HardDeleteItem(it.Id);
     }
 
+
+    // ---------------- пространство встречи / follow-up (BB-083) ----------------
+
+    /// <summary>Чип пространства: «Общий чат» + неархивные сферы/проекты; selected = projectId встречи.</summary>
+    private void PopulateSpaceChip(long? currentProjectId)
+    {
+        _suppressCombo = true;
+        SpaceChipCombo.Items.Clear();
+        SpaceChipCombo.Items.Add(new ComboBoxItem { Content = "Общий чат", Tag = "" });
+        try
+        {
+            foreach (var p in _store!.ListProjects(includeArchived: false)
+                         .OrderByDescending(p => p.IsSystemArea)
+                         .ThenBy(p => p.IsSystemArea ? AreaIndex(p.Name) : int.MaxValue)
+                         .ThenBy(p => p.Name))
+            {
+                var name = p.IsIsolated ? $"{p.Name} 🔒" : p.Name;
+                var kind = p.IsSystemArea ? "Сфера: " : "";
+                SpaceChipCombo.Items.Add(new ComboBoxItem { Content = $"{kind}{name}", Tag = p.Id.ToString() });
+            }
+        }
+        catch { /* список недоступен — остаётся только «Общий чат» */ }
+        _spaceOverride = currentProjectId;
+        var select = SpaceChipCombo.Items.Cast<ComboBoxItem>()
+            .FirstOrDefault(i => string.Equals(i.Tag as string ?? "", currentProjectId?.ToString() ?? "", StringComparison.Ordinal));
+        SpaceChipCombo.SelectedItem = select ?? SpaceChipCombo.Items[0];
+        _suppressCombo = false;
+    }
+
+    /// <summary>Индекс имени в каноническом списке сфер жизни; не сфера → MaxValue.</summary>
+    private static int AreaIndex(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return int.MaxValue;
+        for (var i = 0; i < SystemLifeAreas.All.Count; i++)
+            if (string.Equals(SystemLifeAreas.All[i], name.Trim(), StringComparison.OrdinalIgnoreCase))
+                return i;
+        return int.MaxValue;
+    }
+
+    private void OnSpaceChipChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressCombo) return;
+        var tag = (SpaceChipCombo.SelectedItem as ComboBoxItem)?.Tag as string;
+        _spaceOverride = !string.IsNullOrEmpty(tag) && long.TryParse(tag, out var pid) ? pid : null;
+    }
+
+    /// <summary>
+    /// «Создать follow-up»: дедлайн-факт «[Follow-up] {титул встречи}» в выбранном
+    /// пространстве, Pending → участвует в этом же ревью и попадёт в утренний бриф.
+    /// Повторный клик заблокирован (кнопка отключается, дедуп по контенту в _rows).
+    /// </summary>
+    private void OnFollowUp(object sender, RoutedEventArgs e)
+    {
+        if (_store is null || _meeting is null) return;
+        var marker = $"[Follow-up] {_meeting.Title}";
+        if (_rows.Any(r => r.Item.Content.StartsWith("[Follow-up]", StringComparison.Ordinal)))
+        {
+            FollowUpBtn.IsEnabled = false;
+            return;
+        }
+        try
+        {
+            var item = new MemoryItem
+            {
+                Content = marker,
+                Type = MemoryItemType.Deadline,
+                ScopeType = _spaceOverride is null ? MemoryScopeType.Global : MemoryScopeType.Project,
+                ScopeId = _spaceOverride,
+                SourceMeetingId = _meetingId,
+                Importance = 0.7,
+                Confidence = 1.0,
+                Source = "user",
+                Status = MemoryItemStatus.Pending,
+            };
+            item.Id = _store.InsertItem(item);
+            _rows.Insert(0, new ReviewRow(item, TypeLabel(item.Type)) { Selected = true });
+            ItemsList.ItemsSource = null;
+            ItemsList.ItemsSource = _rows;
+            FollowUpBtn.IsEnabled = false;
+            StatusText.Text = "Follow-up добавлен — отметится при сохранении";
+        }
+        catch (Exception ex)
+        {
+            App.Current?.Logger?.Warn($"MemoryReview follow-up failed: {ex.Message}", LogCategory);
+        }
+    }
     // ---------------- строки/кнопки ----------------
 
     private string TypeLabel(MemoryItemType type) => type switch

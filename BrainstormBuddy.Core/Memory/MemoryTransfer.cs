@@ -107,6 +107,10 @@ public static class MemoryTransfer
                 SourceStartMs = e.Source?.StartMs,
                 SourceEndMs = e.Source?.EndMs,
                 Speaker = e.Source?.Speaker,
+                // Связь с человеком ортогональна сфере: по имени из PersonName
+                // (или из legacy Person-scope имени — миграция в PersonId).
+                PersonId = MemoryScopeResolver.ResolvePerson(store,
+                    e.PersonName ?? (e.Scope?.Type == MemoryScopeType.Person ? e.Scope.Name : null)),
                 Source = "imported",
             };
             var newId = store.InsertItem(item);
@@ -118,6 +122,17 @@ public static class MemoryTransfer
             foreach (var tag in e.Tags ?? Enumerable.Empty<string>())
                 if (!string.IsNullOrWhiteSpace(tag)) store.AddTag(newId, tag.Trim());
             imported++;
+        }
+
+        // Люди/эмбеддинги обновляем теми же джобами, что и другие write-paths
+        // (#17): карточки созданы ResolvePerson уже сейчас, people_sync их
+        // дозаполнит; embed — векторный recall без ожидания следующей встречи.
+        if (imported > 0)
+        {
+            try { PeopleAutoSyncService.EnqueueDebounced(store); }
+            catch { /* стор без джоб — синк не критичен */ }
+            try { store.EnqueueJob("embed"); }
+            catch { /* лексический recall работает без векторов */ }
         }
 
         // Второй проход: superseded_by ссылается на ids из файла — ремапим на новые/существующие.
@@ -167,11 +182,14 @@ public static class MemoryTransfer
                 },
                 Type = it.Type,
                 Text = it.Content,
-                Importance = it.Importance,
                 Confidence = it.Confidence,
                 Pinned = it.Pinned,
                 Status = it.Status,
                 SupersededBy = it.SupersededById,
+                // PersonId ортогонален сфере: имя — для кросс-БД привязки при импорте.
+                PersonId = it.PersonId,
+                PersonName = it.PersonId is { } persId
+                    && personNames.TryGetValue(persId, out var personName) ? personName : null,
                 Origin = it.Source,
                 Timestamps = new ExportedTimestamps
                 {
@@ -307,6 +325,9 @@ public static class MemoryTransfer
         public MemoryItemStatus Status { get; set; } = MemoryItemStatus.Active;
         public long? SupersededBy { get; set; }
         public string Origin { get; set; } = "extraction";
+        /// <summary>Связь с человеком (ортогонально scope); имя — для кросс-БД импорта.</summary>
+        public long? PersonId { get; set; }
+        public string? PersonName { get; set; }
         public ExportedTimestamps? Timestamps { get; set; }
         public ExportedSource? Source { get; set; }
         public List<string>? Tags { get; set; }

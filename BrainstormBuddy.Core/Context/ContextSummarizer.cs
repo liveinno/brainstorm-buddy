@@ -128,4 +128,96 @@ public static class ContextSummarizer
         }
         return merged;
     }
+
+    /// <summary>
+    /// BB-2.56: служебный блок покрытия для system-промпта — замена голой сводке,
+    /// когда модель видит НЕ весь чат. Честно сообщает: сколько сообщений всего,
+    /// какой диапазон виден дословно, что свёрнуто, якорь первого сообщения и
+    /// инструкцию anti-hallucination (не утверждать «вижу всё», а вызвать
+    /// chat_read_messages / chat_search_current). Возвращает null, если весь
+    /// чат помещается в окно и сводки/потерь не было — лишний шум не нужен.
+    /// </summary>
+    /// <param name="totalMessages">Полное число сообщений чата (N).</param>
+    /// <param name="windowFrom">Абсолютный индекс первого сообщения дословного окна.</param>
+    /// <param name="outOfWindow">Сколько сообщений старше окна (свёрнуты ИЛИ просто вне окна).</param>
+    /// <param name="summarizedThrough">Абсолютный индекс конца покрытого сводкой диапазона (0 — сводки нет).</param>
+    /// <param name="rollingSummary">Текст накопленной сводки (null — ещё нет).</param>
+    /// <param name="firstPreview">Превью первого сообщения встречи (якорь #1).</param>
+    /// <param name="firstUnixMs">UTC-метка первого сообщения (unix ms, null — неизвестна).</param>
+    /// <param name="archiveBase">Сколько сообщений выгружено из памяти после рестарта (остались в журнале).</param>
+    /// <param name="earlyContextDropped">Флаг потери раннего контекста до первой сводки.</param>
+    public static string? BuildCoverageBlock(
+        int totalMessages,
+        int windowFrom,
+        int outOfWindow,
+        int summarizedThrough,
+        string? rollingSummary,
+        string? firstPreview,
+        long? firstUnixMs,
+        int archiveBase,
+        bool earlyContextDropped)
+    {
+        if (totalMessages <= 0) return null;
+        var folded = Math.Max(0, Math.Min(outOfWindow, summarizedThrough));
+        if (folded == 0 && !earlyContextDropped && archiveBase <= 0) return null;
+
+        var windowTo = totalMessages;
+        var firstLoaded = archiveBase + 1;
+        var sb = new System.Text.StringBuilder();
+        sb.Append("=== ПОКРЫТИЕ ЧАТА: всего сообщений ").Append(totalMessages)
+          .Append(". Видишь дословно: #").Append(Math.Max(1, windowFrom))
+          .Append("..#").Append(windowTo).AppendLine(". ===");
+        if (folded > 0)
+        {
+            sb.Append("Свёрнуто в сводку (ниже): #1..#").Append(folded).AppendLine(".");
+            if (outOfWindow > folded)
+            {
+                sb.Append("Вне текущего окна, но НЕ свёрнуты: #").Append(folded + 1)
+                  .Append("..#").Append(outOfWindow).AppendLine(".");
+            }
+        }
+        else if (outOfWindow > 0)
+        {
+            sb.Append("Вне текущего окна: #1..#").Append(outOfWindow)
+              .AppendLine(" (сводки пока нет — дословный текст сохранён).");
+        }
+        if (archiveBase > 0)
+        {
+            sb.Append("Сообщения #1..#").Append(archiveBase)
+              .Append(" остались в журнале встречи после перезапуска (в память загружены #")
+              .Append(firstLoaded).Append("..#").Append(totalMessages)
+              .AppendLine(").");
+        }
+        if (!string.IsNullOrWhiteSpace(firstPreview))
+        {
+            var time = firstUnixMs is { } ms
+                ? DateTimeOffset.FromUnixTimeMilliseconds(ms).LocalDateTime.ToString("HH:mm")
+                : "время неизвестно";
+            var preview = firstPreview.Trim();
+            if (preview.Length > 300) preview = preview[..300];
+            sb.Append("Якорь начала чата — самое первое сообщение #1 (").Append(time)
+              .Append("): «").Append(preview).AppendLine("»");
+        }
+        if (!string.IsNullOrWhiteSpace(rollingSummary))
+        {
+            sb.Append("=== СВОДКА СВЁРНУТОГО ДИАПАЗОНА #1..#").Append(Math.Max(1, folded))
+              .AppendLine(" ===")
+              .AppendLine(rollingSummary.Trim())
+              .AppendLine("=== КОНЕЦ СВОДКИ ===");
+        }
+        else if (folded == 0 && outOfWindow > 0)
+        {
+            sb.AppendLine("Сводки ещё нет — ранние сообщения читаются дословно инструментами.");
+        }
+        if (folded > 0 || earlyContextDropped || outOfWindow > 0)
+        {
+            sb.AppendLine(
+                "ВАЖНО (anti-hallucination): если пользователь спрашивает про начало чата, " +
+                "ранние сообщения, дословную цитату или детали из свёрнутой/вне-окна части — " +
+                "НЕ угадывай и НЕ утверждай, что видишь весь чат целиком. Вызови " +
+                "chat_read_messages (дословный текст по номерам) или chat_search_current " +
+                "(поиск по всему чату) — они видят ПОЛНЫЙ архив #1..#N.");
+        }
+        return sb.ToString().TrimEnd();
+    }
 }

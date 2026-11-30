@@ -292,6 +292,20 @@ public partial class AskMemoryWindow : Window
         CancellationToken ct)
     {
         AnswerPanel.Visibility = Visibility.Visible;
+        // «LLM выкл» (чистый транскрибатор): основная модель не получает новые
+        // пользовательские запросы — вместо ответа понятное состояние, поисковая
+        // выдача (уже отрисована выше) остаётся. Dedicated memory-клиент
+        // (MemoryModelMode=separate) не затрагивается — он не основная LLM.
+        if (ReferenceEquals(_api, App.Current.ApiClient) && App.Current.Config.Ui.LlmDisabled)
+        {
+            AnswerView.Text = T("L_LlmDisabledMark");
+            CopyAnswerBtn.Visibility = Visibility.Collapsed;
+            SetStatus(UiText.Tr(
+                "LLM выключен — ответ модели недоступен, поиск по памяти работает.",
+                "LLM is off — model answer unavailable, memory search still works."), error: false);
+            return;
+        }
+
         var tokenBudget = Math.Max(0, _cfg.RecallMaxTokens);
         var memoryBudget = meetingHits.Count > 0 && hits.Count > 0 ? tokenBudget / 2 : tokenBudget;
         var memDetailed = hits.Count > 0 && _recall is not null
@@ -354,7 +368,13 @@ public partial class AskMemoryWindow : Window
         _answerBuffer.Clear();
         StartAnswerFlush();
         var res = await _api!.AskAsync(userText,
-            AskSystemPrompt + MemoryPrompts.IntensityStatusLine(_cfg.ExtractionIntensity, _cfg.Enabled),
+            // Клауза голосового режима — только когда отвечает основная LLM
+            // (при MemoryModelMode=dedicated _api — отдельный memory-клиент, ей
+            // контекст чат-сессии не нужен); no-op при LlmDisabled/нет сессии.
+            (ReferenceEquals(_api, App.Current.ApiClient)
+                ? App.Current.ApplyVoiceSessionContextToPrompt(AskSystemPrompt)
+                : AskSystemPrompt)
+                + MemoryPrompts.IntensityStatusLine(_cfg.ExtractionIntensity, _cfg.Enabled),
             AnswerMaxTokens,
             new List<ChatMessage>(), ct,
             onDelta: delta => Dispatcher.InvokeAsync(() => { _answerBuffer.Append(delta); }));

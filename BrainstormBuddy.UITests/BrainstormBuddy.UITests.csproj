@@ -15,7 +15,7 @@
 
 
   <ItemGroup>
-    <None Include="config.test.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="config.test.json" CopyToOutputDirectory="PreserveNewest" Condition="Exists('config.test.json')" />
   </ItemGroup>
 
 </Project>

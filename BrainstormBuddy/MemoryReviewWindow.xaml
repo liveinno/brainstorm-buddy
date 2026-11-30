@@ -43,6 +43,22 @@
                        Foreground="{DynamicResource AccentBrush}"/>
             <TextBlock x:Name="SubTitle" Style="{StaticResource MetaText}" Margin="0,6,0,0" TextWrapping="Wrap"
                        Foreground="{DynamicResource TextMutedBrush}"/>
+            <!-- BB-083: чип пространства встречи — при «Сохранить» факты уходят в выбранное
+                 пространство (ScopeType=Project/ScopeId), встреча получает ProjectId. -->
+            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                <TextBlock Text="Пространство:" VerticalAlignment="Center"
+                           Style="{StaticResource MetaText}" Foreground="{DynamicResource TextDimBrush}"/>
+                <ComboBox x:Name="SpaceChipCombo" Margin="8,0,0,0" MinWidth="170" VerticalAlignment="Center"
+                          AutomationProperties.AutomationId="ReviewSpaceChip"
+                          SelectionChanged="OnSpaceChipChanged"
+                          ToolTip="Пространство, куда сохранятся факты этой встречи"/>
+                <Button x:Name="FollowUpBtn" Margin="12,0,0,0" Padding="10,4" FontSize="12"
+                        VerticalAlignment="Center"
+                        AutomationProperties.AutomationId="ReviewFollowUpBtn"
+                        Content="Создать follow-up"
+                        ToolTip="Назначить follow-up по встрече: дедлайн-факт «[Follow-up] …» попадёт в ревью и бриф"
+                        Click="OnFollowUp"/>
+            </StackPanel>
         </StackPanel>
 
         <!-- Pending-факты встречи (☑ по умолчанию) -->

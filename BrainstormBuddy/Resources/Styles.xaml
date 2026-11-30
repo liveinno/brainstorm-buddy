@@ -1,6 +1,7 @@
 <ResourceDictionary
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ctrl="clr-namespace:BrainstormBuddy.Controls">
 
     <!-- ВАЖНО: все ссылки на кисти темы — только DynamicResource (AGENTS.md §16),
          иначе ломается живое переключение HackerTheme/LightTheme. -->
@@ -254,6 +255,8 @@
                                           ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
                                           ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}"
                                           Margin="{TemplateBinding Padding}"
+                                          TextBlock.LineHeight="{TemplateBinding FontSize}"
+                                          TextBlock.LineStackingStrategy="BlockLineHeight"
                                           VerticalAlignment="Center" HorizontalAlignment="Left"/>
                         <!-- 03A: Collapsed вместо Hidden — Hidden сохранял место и
                              MinHeight=36 редактора + Margin 12,8 раздували поле до 52 DIP
@@ -261,11 +264,33 @@
                              наследует минимумы/отступы поля формы. -->
                         <TextBox x:Name="PART_EditableTextBox" Grid.Column="0"
                                  Margin="{TemplateBinding Padding}" Padding="0"
-                                 MinHeight="0"
+                                 MinHeight="0" FocusVisualStyle="{x:Null}"
                                  Visibility="Collapsed" BorderThickness="0"
-                                 Background="Transparent"
+                                 Background="Transparent" BorderBrush="Transparent"
                                  Foreground="{TemplateBinding Foreground}"
-                                 VerticalAlignment="Center"/>
+                                 CaretBrush="{DynamicResource TextBrush}"
+                                 ctrl:ComboBoxAssist.OpenOnTextClick="True">
+                            <!-- BB-082: «рамка внутри рамки» убрана — у editable-комбо
+                                 бордером владеет ВНЕШНИЙ Bd (+ его FocusRing), а
+                                 внутренний TextBox рендерит голый контент без
+                                 Bd/FocusRing-рамки общего TextBoxBaseStyle.
+                                 CaretBrush по теме, иначе каретка тёмная на тёмном.
+                                 OpenOnTextClick: клик по тексту открывает список,
+                                 ручной ввод сохраняется (событие не handled). -->
+                            <TextBox.Style>
+                                <Style TargetType="TextBox">
+                                    <Setter Property="Template">
+                                        <Setter.Value>
+                                            <ControlTemplate TargetType="TextBox">
+                                                <ScrollViewer x:Name="PART_ContentHost"
+                                                              Background="Transparent"
+                                                              VerticalAlignment="Center"/>
+                                            </ControlTemplate>
+                                        </Setter.Value>
+                                    </Setter>
+                                </Style>
+                            </TextBox.Style>
+                        </TextBox>
                         <Popup x:Name="PART_Popup" Placement="Bottom"
                                AllowsTransparency="True"
                                IsOpen="{TemplateBinding IsDropDownOpen}"
@@ -321,6 +346,20 @@
         <Setter Property="FontFamily" Value="{StaticResource UiFontFamily}"/>
         <Setter Property="FontSize" Value="14"/>
         <Setter Property="FontWeight" Value="Medium"/>
+        <!-- Центрирование по умолчанию; оба свойства реально привязаны в шаблоне —
+             локальные ContentAlignment на кнопках (шапки секций «Файлы/Ответы ИИ»)
+             больше не глушатся. -->
+        <Setter Property="HorizontalContentAlignment" Value="Center"/>
+        <Setter Property="VerticalContentAlignment" Value="Center"/>
+        <!-- Inter 14 имеет натуральную строку ~17.7 px: WPF центрирует line box,
+             а не глифы — центр чернил садится на +1 px ниже центра кнопки
+             (Image #4, оффскрин-замер +1.0 px @96 DPI, +1.7 px @120 DPI).
+             Строка = FontSize + BlockLineHeight ставит глифы ровно в центр
+             (0.0 px @96 DPI); тот же приём уже на CheckBox/RadioButton.
+             Значение привязано к FontSize — работает и в CompactButton (13),
+             и при локальных переопределениях; наследуется внутрь шаблона. -->
+        <Setter Property="TextBlock.LineHeight" Value="{Binding FontSize, RelativeSource={RelativeSource Self}}"/>
+        <Setter Property="TextBlock.LineStackingStrategy" Value="BlockLineHeight"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="Template">
             <Setter.Value>
@@ -330,7 +369,8 @@
                                 BorderBrush="{TemplateBinding BorderBrush}"
                                 BorderThickness="{TemplateBinding BorderThickness}"
                                 CornerRadius="8" Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
                                               TextBlock.Foreground="{TemplateBinding Foreground}"/>
                         </Border>
                         <Border x:Name="FocusRing" BorderBrush="{DynamicResource AccentSoftBrush}"
@@ -390,8 +430,15 @@
                                 BorderBrush="{DynamicResource ActionPrimaryBrush}"
                                 BorderThickness="1" CornerRadius="8"
                                 Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
-                                              TextBlock.Foreground="{TemplateBinding Foreground}"/>
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                              TextBlock.Foreground="{TemplateBinding Foreground}">
+                                <ContentPresenter.Resources>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}"/>
+                                    </Style>
+                                </ContentPresenter.Resources>
+                            </ContentPresenter>
                         </Border>
                         <Border x:Name="FocusRing" BorderBrush="{DynamicResource AccentSoftBrush}"
                                 BorderThickness="2" CornerRadius="8" IsHitTestVisible="False"
@@ -430,8 +477,15 @@
                     <Grid>
                         <Border x:Name="Bd" Background="{DynamicResource ActionPrimaryBrush}"
                                 CornerRadius="10" Padding="{TemplateBinding Padding}" RenderTransformOrigin="0.5,0.5">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
-                                              TextBlock.Foreground="{TemplateBinding Foreground}"/>
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                              TextBlock.Foreground="{TemplateBinding Foreground}">
+                                <ContentPresenter.Resources>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}"/>
+                                    </Style>
+                                </ContentPresenter.Resources>
+                            </ContentPresenter>
                         </Border>
                         <Border x:Name="FocusRing" BorderBrush="{DynamicResource AccentSoftBrush}"
                                 BorderThickness="2" CornerRadius="10" IsHitTestVisible="False"
@@ -659,7 +713,10 @@
                                                 <RotateTransform Angle="0"/>
                                             </TextBlock.RenderTransform>
                                         </TextBlock>
-                                        <ContentPresenter TextBlock.Foreground="{DynamicResource TextBrush}"/>
+                                        <ContentPresenter TextBlock.Foreground="{DynamicResource TextBrush}"
+                                                          TextBlock.LineHeight="{Binding FontSize, RelativeSource={RelativeSource TemplatedParent}}"
+                                                          TextBlock.LineStackingStrategy="BlockLineHeight"
+                                                          VerticalAlignment="Center"/>
                                     </StackPanel>
                                     </Border>
                                     <ControlTemplate.Triggers>
@@ -987,7 +1044,10 @@
                 <ControlTemplate TargetType="MenuItem">
                     <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="5"
                             Padding="{TemplateBinding Padding}">
-                        <ContentPresenter ContentSource="Header" TextBlock.Foreground="{TemplateBinding Foreground}"/>
+                        <ContentPresenter ContentSource="Header" TextBlock.Foreground="{TemplateBinding Foreground}"
+                                          TextBlock.LineHeight="{TemplateBinding FontSize}"
+                                          TextBlock.LineStackingStrategy="BlockLineHeight"
+                                          VerticalAlignment="Center"/>
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsHighlighted" Value="True">

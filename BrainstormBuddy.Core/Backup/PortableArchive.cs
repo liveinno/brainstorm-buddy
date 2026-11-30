@@ -111,10 +111,24 @@ public static class PortableArchive
         var exported = PortableArchiveSecrets.Export(profile);
         // Заметки считаем ПОСЛЕ экспорта: перенесённые токены — Remapped,
         // невошедшие гранты — конкретные RequiresLogin (см. DetectComponentNotes).
+        // BB-086: сейф паролей — тот же контур: DPAPI-расшифровка текущей
+        // учёткой и отдельная запись внутри шифрованного payload. null —
+        // файл есть, но ни один блоб не расшифровался (чужой профиль).
+        var exportedVault = PortableArchiveSecrets.ExportVault(profile);
         var componentNotes = PortableArchiveScanner.DetectComponentNotes(
             profile,
             exported.Select(r => r.ConnectionId)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase));
+        if (exportedVault is { Count: > 0 })
+            componentNotes.Add(new ArchiveComponentStatus(
+                "vault.secrets", ArchiveComponentState.Remapped,
+                $"{exportedVault.Count} запись(ей) сейфа паролей перенесены в архив и " +
+                "перепривяжутся к учётной записи при восстановлении."));
+        else if (exportedVault == null || PortableArchiveSecrets.VaultEntriesCount(profile) > 0)
+            componentNotes.Add(new ArchiveComponentStatus(
+                "vault.secrets", ArchiveComponentState.RequiresLogin,
+                "Записи сейфа паролей зашифрованы DPAPI CurrentUser и не перенесены: " +
+                "после восстановления секреты потребуется ввести заново."));
         var dir = Path.GetDirectoryName(archiveFull);
         if (dir != null) Directory.CreateDirectory(dir);
         var tmpZip = Path.Combine(dir ?? Path.GetTempPath(), $".{Path.GetFileName(archiveFull)}.ziptmp");
@@ -229,6 +243,17 @@ public static class PortableArchive
                     await using var ss = secEntry.Open();
                     await JsonSerializer.SerializeAsync(ss,
                         PortableArchiveSecrets.Pack(exported), ManifestJson, ct)
+                        .ConfigureAwait(false);
+                }
+                if (exportedVault is { Count: > 0 })
+                {
+                    // vault-secrets.json — внутри шифрованного payload, отдельной
+                    // незашифрованной копии на диске не существует.
+                    var vsEntry = zip.CreateEntry(
+                        PortableArchiveSecrets.VaultSecretsEntryName, CompressionLevel.Optimal);
+                    await using var vs = vsEntry.Open();
+                    await JsonSerializer.SerializeAsync(vs,
+                        PortableArchiveSecrets.PackVault(exportedVault), ManifestJson, ct)
                         .ConfigureAwait(false);
                 }
             }
@@ -421,6 +446,17 @@ public static class PortableArchive
                     PortableArchiveSecrets.Rebind(staging, records, warnings, effective);
             }
 
+
+            // BB-086: сейф паролей перепривязывается DPAPI этой учётной записи.
+            var vaultEntry = zip.GetEntry(PortableArchiveSecrets.VaultSecretsEntryName);
+            if (vaultEntry != null && options.RebindSecrets)
+            {
+                List<PortableArchiveSecrets.VaultSecretsRecord>? vaultRecords;
+                await using (var vs = vaultEntry.Open())
+                    vaultRecords = PortableArchiveSecrets.UnpackVault(vs, ct);
+                if (vaultRecords != null && vaultRecords.Count > 0)
+                    PortableArchiveSecrets.RebindVault(staging, vaultRecords, warnings, effective);
+            }
             // Гранты, чей блоб так и не расшифровывается этой учётной записью,
             // — конкретные RequiresLogin (архив старой версии / нет секрета).
             var extra = new List<ArchiveComponentStatus>();
@@ -428,6 +464,10 @@ public static class PortableArchive
                 extra.Add(new ArchiveComponentStatus("mcp.tokens",
                     ArchiveComponentState.RequiresLogin,
                     $"Подключение {id}: токен не перенесён — перевыпустите на этом устройстве."));
+            foreach (var alias in PortableArchiveSecrets.StaleVaultAliases(staging, effective))
+                extra.Add(new ArchiveComponentStatus("vault.secrets",
+                    ArchiveComponentState.RequiresLogin,
+                    $"Запись сейфа \"{alias}\": секрет не перенесён — введите его заново на этом устройстве."));
             // config.json мог быть переназначен PathRemapper'ом — ищем его
             // фактическое расположение, а не фиксированное имя в staging.
             var cfgRel = effective.TryGetValue("config.json", out var cr) ? cr : "config.json";

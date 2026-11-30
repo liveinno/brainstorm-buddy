@@ -36,9 +36,14 @@ def chapters(h):
                 "каталог по умолчанию — Program Files\\BrainstormBuddy) или «только для меня» — без UAC, "
                 "каталог %LOCALAPPDATA%\\Programs\\BrainstormBuddy. Для массовой раскатки без повышения "
                 "прав используйте второй вариант."),
+            h.p("Исключение — легаси-тестовый путь: если в реестре от прошлой установки "
+                "сохранился каталог, содержащий «bbtest», установщик стирает эту запись и "
+                "поле каталога возвращает на дефолт — Program Files\\BrainstormBuddy или "
+                "%LOCALAPPDATA%\\Programs\\BrainstormBuddy по выбранной области. Любой другой "
+                "прежний путь при апгрейде сохраняется."),
             h.table(["Что", "Куда ложится"], [
                 ["Программа", "{app} — Program Files\\BrainstormBuddy или %LOCALAPPDATA%\\Programs\\BrainstormBuddy"],
-                ["Модели GigaAM", "{app}\\models\\v3_e2e_ctc.int8.onnx + v3_e2e_ctc_vocab.txt (v3, дефолт) и v2_ctc.onnx + labels.json (v2)"],
+                ["Модели GigaAM", "{app}\\models\\v3_e2e_ctc.int8.onnx + v3_e2e_ctc_vocab.txt (v3)"],
                 ["Модель Whisper (Full)", "{app}\\models\\ggml-large-v3-turbo-q5_0.bin"],
                 ["Настройки, логи, история", "%APPDATA%\\BrainstormBuddy — установщик и деинсталлятор их НЕ трогают"],
                 ["Экспорт, бэкапы конфига, архивы диагностики", "Документы\\BrainstormBuddy (не удаляется при деинсталляции)"],
@@ -148,7 +153,7 @@ def chapters(h):
                 ["Audio.MinSpeechMs", "400", "Минимальная длительность речи в валидном чанке"],
                 ["Audio.CaptureMic / MicOnly", "true / false", "Слушать микрофон; MicOnly — без системного звука"],
                 ["Audio.MicDeviceId / LoopbackDeviceId", "\"\"", "Конкретные устройства; пусто — системные по умолчанию"],
-                ["Audio.SttModelPath", "\"\"", "Явный путь к v2_ctc.onnx; пусто — авто-поиск"],
+                ["Audio.SttModelPath", "\"\"", "Явный путь к ONNX-модели GigaAM v3; пусто — авто-поиск"],
                 ["Audio.SttModelUrl / SttModelAuthHeader / SttModelAuthValue", "\"\"", "Докачка GigaAM со своего URL (для приватного репозитория — auth-заголовок)"],
                 ["Audio.FileSttAccel / FileSttGpuDevice", "auto / -1", "Оборудование файловой транскрибации отдельно от живого STT"],
                 ["Audio.EnableDebugLogs", "false", "«Отладочные логи аудио» — RMS уровни каждую секунду"],
@@ -261,7 +266,7 @@ def chapters(h):
                 ["native3 (дефолт)", "GigaAM v3 E2E CTC INT8 на ONNX Runtime, in-process "
                  "(v3_e2e_ctc.int8.onnx ~215 МБ + v3_e2e_ctc_vocab.txt)", "CPU; опционально DirectML "
                  "с выбором GPU", "{app}\\models или %APPDATA%\\BrainstormBuddy\\models"],
-                ["native", "GigaAM v2 CTC на ONNX Runtime, in-process (v2_ctc.onnx ~930 МБ + labels.json)", "CPU; опционально DirectML "
+                ["native3", "GigaAM v3 E2E CTC на ONNX Runtime, in-process (v3_e2e_ctc.int8.onnx ~215 МБ + vocab)", "CPU; опционально DirectML "
                  "с выбором GPU", "те же каталоги; фолбэк, если файлов v3 нет"],
                 ["whisper", "whisper.cpp large-v3-turbo (ggml q5_0, ~574 МБ)", "Vulkan GPU (NVIDIA/AMD/Intel) "
                  "с откатом на CPU", "%APPDATA%\\BrainstormBuddy\\models; качается из приложения или идёт в Full-установке"],
@@ -280,7 +285,7 @@ def chapters(h):
             h.p("GigaAM ищется по приоритету: v3 — Audio.SttV3ModelPath → %APPDATA%\\BrainstormBuddy\\models "
                 "→ {app}\\models (полная установка) → dev-каталог artifacts\\gigaam-v3 (нужна пара "
                 "v3_e2e_ctc.int8.onnx + v3_e2e_ctc_vocab.txt); v2 — Audio.SttModelPath → те же каталоги "
-                "(v2_ctc.onnx + labels.json). Whisper — аналогично "
+                "(v3_e2e_ctc.int8.onnx + vocab). Whisper — аналогично "
                 "(%APPDATA%\\models → {app}\\models → artifacts\\whisper), имя файла — любой ggml large-v3-turbo "
                 "квант. Если модели нет, на вкладке STT появляется кнопка «Скачать модель»: GigaAM — из "
                 "настраиваемого Audio.SttModelUrl (для приватного репозитория есть поля "
@@ -581,7 +586,7 @@ def chapters(h):
             h.h2("Ресурсы"),
             h.table(["Компонент", "Диск", "Память/нагрузка"], [
                 ["Приложение", "~0,8 ГБ (self-contained .NET + модели GigaAM v3+v2)", "Малый фон в покое; всплески на STT/LLM-запросах"],
-                ["GigaAM v2 (native)", "~930 МБ (v2_ctc.onnx)", "Модель в памяти процесса; CPU-инференс "
+                ["GigaAM v3 (native3)", "~215 МБ (v3_e2e_ctc.int8.onnx)", "Модель в памяти процесса; CPU-инференс "
                  "заметно быстрее реального времени (~0,5 с/чанк)"],
                 ["Whisper large-v3-turbo", "~574 МБ (ggml q5_0)", "До ~1–2 ГБ RAM при загрузке; на CPU "
                  "тяжёлый — ниша файловой транскрибации"],
@@ -601,8 +606,9 @@ def chapters(h):
                 "на вкладке «Оверлей».",
                 "Whisper на живых коротких чанках медленный (фиксированное 30-с окно на вызов) — "
                 "для live-режима оставляйте native.",
-                "Нет автообновления, аккаунтов, облачной синхронизации, TTS и диarизация не делается — "
-                "это осознанные рамки продукта.",
+                "Нет автообновления, аккаунтов и облачной синхронизации — это осознанные рамки продукта. "
+                "Голосовой режим включает локальный in-process TTS (глава «Аудио-конвейер»); диаризация "
+                "спикеров — опциональная локальная функция (флажок «Спикеры» на вкладке STT).",
                 "Глобальные хоткеи могут конфликтовать с другими программами: при занятой комбинации "
                 "приложение показывает уведомление — переназначьте её на вкладке «Горячие клавиши».",
                 "История вопросов/ответов и транскрибации не попадают в диагностический архив — "

@@ -77,9 +77,73 @@ public sealed class MemoryRecallService : IMemoryRecallService
     /// App расширяет бюджет и снимает лимит фактов. Делегат к внутреннему
     /// нормализатору запроса, чтобы правило жило в одном месте.</summary>
     public static bool QueryWantsFullList(string? query) => QueryText.WantsFullList(query);
-
     public async Task<List<MemoryRecallHit>> RecallAsync(
         MemoryRecallQuery q, CancellationToken ct, Action<MemoryRecallTrace>? trace = null)
+    {
+        // IncludePersons с конкретным scope: person-linked факты чужого
+        // изолированного проекта всё ещё NDA — без extraVisible они бы утекли.
+        Func<MemoryItem, bool>? extraVisible = null;
+        if (q.IncludePersons && q.Scope is { } s && s != MemoryScopeType.Global && q.ScopeId is { } sid)
+        {
+            var isolatedIds = _store.ListProjects()
+                .Where(p => p.IsIsolated).Select(p => p.Id).ToHashSet();
+            extraVisible = it =>
+                it.ScopeType != MemoryScopeType.Project || it.ScopeId is not { } pid
+                || pid == sid || !isolatedIds.Contains(pid);
+        }
+        return await RecallCoreAsync(q, ct, trace, extraVisible).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// BB-083 §2.1 кросс-поиск («multi»/scope="all"): recall по всем
+    /// НЕИЗОЛИРОВАННЫМ пространствам сразу (Global + Project-факты любой
+    /// не-NDA сферы/проекта). Факты пространств с IsIsolated=true никогда не
+    /// возвращаются — исключение: когда <paramref name="activeProjectId"/>
+    /// указывает ровно на это изолированное пространство (пользователь сам
+    /// внутри NDA-контекста).
+    /// <paramref name="additionalProjectIds"/> ограничивает набор пространств
+    /// (ответ LLM-роутера multi:[id1,id2]); null = все неизолированные.
+    /// </summary>
+    public async Task<List<MemoryRecallHit>> RecallCrossSpaceAsync(
+        MemoryRecallQuery q, CancellationToken ct,
+        IReadOnlyList<long>? additionalProjectIds = null,
+        long? activeProjectId = null, Action<MemoryRecallTrace>? trace = null)
+    {
+        ArgumentNullException.ThrowIfNull(q);
+        var projects = _store.ListProjects();
+        var isolatedIds = projects.Where(p => p.IsIsolated).Select(p => p.Id).ToHashSet();
+        // Фильтр multi: только неизолированные id из списка роутера (даже если
+        // LLM вернул NDA-id — его отсекаем здесь жёстко).
+        var allowedIds = additionalProjectIds == null ? null
+            : additionalProjectIds.Where(id => !isolatedIds.Contains(id)).ToHashSet();
+        var activeIsolated = activeProjectId.HasValue
+            && isolatedIds.Contains(activeProjectId.Value);
+        var activePid = activeProjectId;
+
+        bool ExtraVisible(MemoryItem it)
+        {
+            if (it.ScopeType != MemoryScopeType.Project || it.ScopeId is not { } pid)
+                return true; // Global/Person/Meeting-факты не привязаны к NDA-проекту
+            var isolated = isolatedIds.Contains(pid);
+            if (isolated)
+                // NDA-факт виден только внутри своего же изолированного пространства.
+                return activeIsolated && activePid == pid;
+            return allowedIds == null || allowedIds.Contains(pid);
+        }
+
+        // scope=Project явного пространства (пользователь внутри конкретного
+        // пространства) сохраняет своё жёсткое ограничение, дополнительно
+        // отсекая чужие NDA-факты. Null-scope запрос тоже прогоняем через
+        // фильтр — иначе q.Scope=null «всё видно» утёк бы NDA-факты.
+        var cross = q.Scope == MemoryScopeType.Project
+            ? q
+            : q with { Scope = null, ScopeId = null };
+        return await RecallCoreAsync(cross, ct, trace, ExtraVisible).ConfigureAwait(false);
+    }
+
+    private async Task<List<MemoryRecallHit>> RecallCoreAsync(
+        MemoryRecallQuery q, CancellationToken ct, Action<MemoryRecallTrace>? trace,
+        Func<MemoryItem, bool>? extraVisible)
     {
         ArgumentNullException.ThrowIfNull(q);
         // §6.4 (аудит 2026-10-15): «Все» = RecallMaxItems <= 0 — все ACTIVE факты
@@ -106,7 +170,8 @@ public sealed class MemoryRecallService : IMemoryRecallService
         var fts = string.IsNullOrWhiteSpace(query.Text)
             ? new List<(MemoryItem Item, double FtsScore)>()
             : _store.SearchFts(query.Text, allItems ? AllItemsCandidateLimit : FtsCandidateLimit)
-                    .Where(x => IsVisibleForScope(query, x.Item)).ToList();
+                    .Where(x => IsVisibleForScope(query, x.Item)
+                                && (extraVisible?.Invoke(x.Item) ?? true)).ToList();
         List<(MemoryItem Item, double VecScore)>? vec = null;
 
         var embeddingsFailed = false;
@@ -131,7 +196,8 @@ public sealed class MemoryRecallService : IMemoryRecallService
                     foreach (var (itemId, v) in vecs)
                     {
                         if (!byId.TryGetValue(itemId, out var item)) continue;
-                        if (!IsVisibleForScope(query, item)) continue;
+                        if (!IsVisibleForScope(query, item)
+                            || !(extraVisible?.Invoke(item) ?? true)) continue;
                         var cos = VectorMath.CosineSimilarity(qv, v);
                         if (cos > 0) vec.Add((item, cos));
                     }
@@ -198,8 +264,15 @@ public sealed class MemoryRecallService : IMemoryRecallService
             vec = kept;
         }
 
+        // BB-085 (Image #6): вопрос про человека падежом/в другом алфавите
+        // («что ты знаешь про Есению?» при карточке «Yesenia Romanova») не
+        // находит FTS-строк и Omni начинает выдумывать. Два дополнительных
+        // канала: (1) FTS-запрос транслитерированными вариантами слов;
+        // (2) прямые карточки Людей по каноническому совпадению слов.
+        AppendPeopleAndTranslitCandidates(query, fts, allItems, extraVisible);
+
         if (string.IsNullOrWhiteSpace(query.Text) && vec is not { Count: > 0 })
-            fts = BlankFallbackItems(query, allItems)
+            fts = BlankFallbackItems(query, allItems, extraVisible)
                     .Select(it => (Item: it, FtsScore: 0.0)).ToList();
 
         // Слабое покрытие темы: вопрос содержит слова, которых в памяти нет
@@ -234,7 +307,8 @@ public sealed class MemoryRecallService : IMemoryRecallService
     /// в fallback не нужен, чужие факты не показываем). Дедуп по Id на случай
     /// scope=Global.
     /// </summary>
-    private List<MemoryItem> BlankFallbackItems(MemoryRecallQuery query, bool allItems = false)
+    private List<MemoryItem> BlankFallbackItems(MemoryRecallQuery query, bool allItems = false,
+        Func<MemoryItem, bool>? extraVisible = null)
     {
         // «Все» (§6.4): MaxItems=int.MaxValue — ListItems отдаёт все Active-факты
         // scope'а; limit в SQL трактует <=0/MAX как «без ограничения».
@@ -245,26 +319,163 @@ public sealed class MemoryRecallService : IMemoryRecallService
         {
             foreach (var it in _store.ListItems(scope, scopeId, MemoryItemStatus.Active,
                                                allItems ? 0 : limit))
-                if (seen.Add(it.Id)) result.Add(it);
+                if ((extraVisible?.Invoke(it) ?? true) && seen.Add(it.Id))
+                    result.Add(it);
         }
         Collect(MemoryScopeType.Global, null);
         if (query.Scope is { } scope && scope != MemoryScopeType.Global && query.ScopeId is { } sid)
+        {
             Collect(scope, sid);
+        }
+        else if (extraVisible != null && query.Scope is null)
+        {
+            // Кросс-поиск по пространствам (BB-083): scope не задан — подбираем
+            // свежие факты всех ВИДИМЫХ проектов (предикат отсечёт NDA/чужие).
+            foreach (var p in _store.ListProjects())
+                Collect(MemoryScopeType.Project, p.Id);
+        }
         return result;
+    }
+
+    /// <summary>
+    /// BB-085: дополняет FTS-кандидатов двумя кросс-алфавитными каналами.
+    /// 1) Слова запроса транслитерируются (кириллица→латиница и наоборот) и
+    ///    добиваются вторым FTS-запросом — «Есению» находит текст «Yesenia».
+    /// 2) Карточки Людей проверяются каноническими словами
+    ///    (<see cref="PersonNameNormalizer"/>): любое значимое слово запроса,
+    ///    совпавшее со словом имени/алиасов (падежи по основе ≥4), поднимает
+    ///    карточку человека в кандидаты — Omni получает реальную запись вместо
+    ///    галлюцинации про похожие слова.
+    /// </summary>
+    private void AppendPeopleAndTranslitCandidates(MemoryRecallQuery query,
+        List<(MemoryItem Item, double FtsScore)> fts, bool allItems,
+        Func<MemoryItem, bool>? extraVisible)
+    {
+        if (string.IsNullOrWhiteSpace(query.Text)) return;
+        var haveIds = fts.Select(x => x.Item.Id).ToHashSet();
+
+        // 1) Транслит-варианты запроса: кириллические слова дают латинские
+        //    варианты (и наоборот); объединённая строка — один OR-запрос,
+        //    SearchFts сам отфильтрует стоп-слова и сопоставит префиксы.
+        try
+        {
+            var words = PersonNameNormalizer.Words(query.Text)
+                .Where(w => w.Length >= 3 && !QueryText.IsStopWord(w))
+                .ToList();
+            var variants = new List<string>();
+            foreach (var w in words)
+            {
+                var n = PersonNameNormalizer.NormWord(w);
+                var isCyr = PersonNameNormalizer.IsCyrillic(n);
+                foreach (var v in PersonNameNormalizer.SearchWordVariants(n))
+                {
+                    // Оставляем только варианты другого алфавита — свой скрипт
+                    // уже покрыт основным FTS-запросом.
+                    if (string.Equals(v, n, StringComparison.Ordinal)) continue;
+                    if (PersonNameNormalizer.IsCyrillic(v) == isCyr) continue;
+                    variants.Add(v);
+                }
+            }
+            if (variants.Count > 0)
+            {
+                var altQuery = string.Join(' ', variants.Distinct(StringComparer.Ordinal));
+                if (!string.IsNullOrWhiteSpace(altQuery))
+                {
+                    foreach (var x in _store.SearchFts(altQuery, FtsCandidateLimit))
+                    {
+                        if (!haveIds.Add(x.Item.Id)) continue;
+                        if (!IsVisibleForScope(query, x.Item)
+                            || !(extraVisible?.Invoke(x.Item) ?? true)) continue;
+                        fts.Add((x.Item, x.FtsScore * 0.85));
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log?.Debug($"Memory recall: translit candidates failed ({ex.Message})", LogCategory);
+        }
+
+        // 2) Прямое совпадение с карточкой человека: значимые слова запроса
+        //    против слов имени (и заметок-алиасов) — кросс-алфавитно и по основе.
+        try
+        {
+            var qWords = PersonNameNormalizer.PersonQueryWords(query.Text);
+            if (qWords.Count == 0) return;
+            var people = _store.ListPeople();
+            foreach (var p in people)
+            {
+                var nameWords = PersonNameNormalizer.Words(p.Name);
+                // Алиасы/клоны прячутся в авто-заметках — дополняем токенами заметок.
+                nameWords.AddRange(PersonNameNormalizer.Words(p.Notes));
+                var anyMatch = false;
+                foreach (var qw in qWords)
+                {
+                    foreach (var nw in nameWords)
+                    {
+                        if (PersonNameNormalizer.WordEquivalent(qw, nw)) { anyMatch = true; break; }
+                    }
+                    if (anyMatch) break;
+                }
+                if (!anyMatch) continue;
+                var cardId = -100_000_000L - Math.Max(0, p.Id);
+                if (!haveIds.Add(cardId)) continue;
+                var card = new MemoryItem
+                {
+                    Id = cardId,
+                    Type = MemoryItemType.PersonFact,
+                    Status = MemoryItemStatus.Active,
+                    ScopeType = MemoryScopeType.Person,
+                    ScopeId = p.Id,
+                    Content = $"{p.Name}\n{p.Notes}".Trim(),
+                    Importance = 0.9,
+                    Confidence = 1.0,
+                    Source = "person-card",
+                };
+                if (!IsVisibleForScope(query, card)
+                    || !(extraVisible?.Invoke(card) ?? true)) continue;
+                // Полное покрытие (каждое значимое слово запроса совпало) —
+                // уверенный хит; частичное (только имя) — средний.
+                var full = PersonNameNormalizer.PersonMatchesWords(nameWords, qWords);
+                fts.Add((card, full ? 0.9 : 0.65));
+            }
+        }
+        catch (Exception ex)
+        {
+            _log?.Debug($"Memory recall: people candidates failed ({ex.Message})", LogCategory);
+        }
     }
 
     /// <summary>
     /// Жёсткая изоляция scope (спека §30): чужой проект/персона/встреча
     /// недостижимы — это фильтр кандидатов, а не мягкий бонус ранкера
     /// (раньше vec-ветка ранжировала чужие факты по косинусу и те всплывали
-    /// поверх правильного проекта). Global виден всегда; Scope=null в запросе —
-    /// без ограничений. Зеркалит ветку ScopeScore==0.0 в MemoryRanker.
+    /// поверх правильного проекта). Global виден только когда scope запроса
+    /// — Global или не задан; при конкретном Scope+ScopeId подмешивание Global
+    /// запрещено, кроме явного IncludeGlobal (BB-083 2.58.0: «ноль утечек» в
+    /// брифе пространства, но тред спрашивает Global факты — #14).
+    /// <para>PersonId (2.59): вопрос про конкретного человека ограничивает
+    /// выборку person-linked фактами — колонка person_id ИЛИ legacy
+    /// scope=Person + scopeId (до миграции v5 и при карточке-факте).
+    /// IncludePersons подмешивает факты с person_id из ЛЮБОЙ сферы;
+    /// NDA-изоляция по проекту сферы факта обеспечивается extraVisible
+    /// (RecallAsync/RecallCrossSpaceAsync), здесь остаётся только scope-матч.
+    /// Зеркалит ветку ScopeScore==0.0 в MemoryRanker.</para>
     /// </summary>
     private static bool IsVisibleForScope(MemoryRecallQuery q, MemoryItem it)
     {
-        if (it.ScopeType == MemoryScopeType.Global || q.Scope is null) return true;
-        return it.ScopeType == q.Scope.Value
+        if (q.PersonId is { } pid)
+            return it.PersonId == pid
+                || (it.ScopeType == MemoryScopeType.Person && it.ScopeId == pid);
+        if (q.Scope is null) return true;
+        if (q.IncludePersons && it.PersonId is not null) return true;
+        if (q.Scope.Value == MemoryScopeType.Global)
+            return it.ScopeType == MemoryScopeType.Global;
+        var scopeMatch = it.ScopeType == q.Scope.Value
             && (q.ScopeId is null || it.ScopeId == q.ScopeId.Value);
+        if (scopeMatch) return true;
+        if (q.IncludeGlobal && it.ScopeType == MemoryScopeType.Global) return true;
+        return false;
     }
 
     /// <summary>

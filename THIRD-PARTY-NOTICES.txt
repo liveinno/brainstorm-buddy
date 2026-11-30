@@ -2,9 +2,11 @@ BrainstormBuddy — уведомления о стороннем ПО и мод�
 =======================================================
 
 BrainstormBuddy распространяется под лицензией MIT (см. файл LICENSE).
-Программа включает или использует перечисленные ниже компоненты. Все они
-распространяются на разрешительных лицензиях, совместимых с MIT, и допускают
-коммерческое использование. Ниже приведены их правообладатели и лицензии.
+Программа включает или использует перечисленные ниже компоненты. Большинство
+распространяется на разрешительных лицензиях (MIT, Apache-2.0, CC0, OFL);
+отдельные компоненты — под открытыми модельными лицензиями с условиями
+(OpenMDW-1.1, CC BY-NC-SA 4.0): внимательно прочтите их примечания ниже,
+особенно если планируете коммерческое использование.
 
 Стандартный текст лицензии MIT (применяется к компонентам, отмеченным «MIT»):
 
@@ -30,19 +32,19 @@ BrainstormBuddy распространяется под лицензией MIT (
 МОДЕЛИ РАСПОЗНАВАНИЯ РЕЧИ
 ------------------------
 
-1) GigaAM v2 (CTC) — встроенная офлайн-модель распознавания речи
-   Copyright (c) 2024 GigaChat Team (Sber / SberDevices)
+1) GigaAM v3 (e2e CTC, int8) — встроенная офлайн-модель распознавания речи
+   Copyright (c) 2024-2025 GigaChat Team (Sber / SberDevices)
    Лицензия: MIT
    Источник: https://github.com/salute-developers/GigaAM
-   Примечание: используется версия v2 (v2_ctc), распространяемая под MIT
-   (перелицензирование декабря 2024, коммерческое использование разрешено).
+   Примечание: используется ONNX-экспорт v3 (v3_e2e_ctc.int8.onnx + словарь),
+   входит в обе редакции установщика (обязательная модель).
 
 2) OpenAI Whisper (large-v3-turbo, ggml) — модель для транскрибации файлов
    Copyright (c) 2022 OpenAI
    Лицензия: MIT
    Источник: https://github.com/openai/whisper
-   Примечание: веса модели скачиваются пользователем при первом использовании,
-   в дистрибутив не входят.
+   Примечание: в редакции Full веса входят в установщик; в редакции Lite
+   скачиваются пользователем по кнопке в настройках.
 
 
 БИБЛИОТЕКИ И КОМПОНЕНТЫ
@@ -68,11 +70,19 @@ BrainstormBuddy распространяется под лицензией MIT (
    Лицензия: MIT
    Источник: https://github.com/microsoft/onnxruntime
 
+7) Three.js facecap.glb — эталонная 3D-геометрия головы с ARKit-блендшейпами
+   Copyright (c) Three.js authors (mrdoob and contributors)
+   Лицензия: MIT
+   Источник: https://github.com/mrdoob/three.js/blob/dev/examples/models/gltf/facecap.glb
+   Примечание: используется как основа для предрассчитанной халфтон-сетки 3D-лица Omni
+   в BrainstormBuddy/Controls/VoiceFaceMesh.cs (оригинальный GLB в дистрибутив не входит —
+   встроены только сжатые координаты точек и дельты мимики).
+
 
 ШРИФТЫ
 ------
 
-7) JetBrains Mono — моноширинный шрифт интерфейса
+8) JetBrains Mono — моноширинный шрифт интерфейса
    Copyright (c) JetBrains s.r.o.
    Лицензия: SIL Open Font License, Version 1.1
    Источник: https://github.com/JetBrains/JetBrainsMono
@@ -83,14 +93,62 @@ BrainstormBuddy распространяется под лицензией MIT (
 МОДЕЛИ СЕМАНТИЧЕСКОЙ ПАМЯТИ
 ---------------------------
 
-8) intfloat/multilingual-e5-small — эмбеддинг-модель Buddy Memory
+9) intfloat/multilingual-e5-small — эмбеддинг-модель Buddy Memory
    Copyright (c) Intfloat team
    Лицензия: MIT
    Источник: https://huggingface.co/intfloat/multilingual-e5-small
-   Примечание: веса модели скачиваются пользователем по запросу
-   (раздел настроек «Память»), в дистрибутив не входят.
+   Примечание: в редакции Full веса входят в установщик; в редакции Lite
+   скачиваются пользователем по запросу (раздел настроек «Память»).
 
 
+
+
+ДВИЖОК ДИАРИЗАЦИИ И TTS
+------------------------
+
+10) NeMo-Speech.cpp (nemo_speech_asr_c.dll и сопутствующие библиотеки) —
+   нативный движок диаризации Nemotron
+   Copyright (c) NVIDIA CORPORATION
+   Лицензия: Apache License 2.0
+   Источник: https://github.com/NVIDIA/NeMo-Speech.cpp
+
+11) Nemotron-3-Diarization (GGUF, q8_0) — модель разделения спикеров
+   Copyright (c) NVIDIA CORPORATION
+   Лицензия: Open Model Definition License (OpenMDW-1.1)
+   Источник: https://huggingface.co/nvidia/Nemotron-3-Diarization
+   Примечание: входит в обе редакции установщика (обязательная модель
+   диаризации). Условия OpenMDW-1.1 — в файле лицензии на странице модели.
+
+12) Silero TTS v4 (v4_ru) — локальный синтез русской речи, голосовой режим
+   Copyright (c) Silero Team
+   Лицензия: CC BY-NC-SA 4.0 (основная лицензия репозитория; MIT по LICENSE_CIS
+   распространяется только на v5_cis_*-модели и к v4_ru не применяется)
+   Источник: https://github.com/snakers4/silero-models
+   Примечание: входит в обе редакции установщика. ВНИМАНИЕ: лицензия с
+   NonCommercial — при коммерческом использовании требуется отдельное
+   разрешение Silero Team.
+
+13) Референс-голоса TTS denis/dmitri — сэмплы голоса для Silero
+   Лицензия: CC0 1.0 (общественное достояние)
+   Источник: https://github.com/OHF-Voice/voice-datasets
+
+
+OCR И МУЛЬТИМЕДИА
+---------------
+
+14) Tesseract OCR (tesseract50.dll) + tessdata (rus/eng/osd) — распознавание
+   текста с экрана
+   Copyright (c) Tesseract authors (Apache-2.0)
+   Лицензия: Apache License 2.0; языковые модели tessdata — Apache-2.0/CC-BY 4.0
+   Источники: https://github.com/tesseract-ocr/tesseract ,
+              https://github.com/tesseract-ocr/tessdata
+   Примечание: входит в обе редакции установщика (обязательный компонент).
+
+15) ffmpeg — декодирование аудио/видео (webm/mkv/opus)
+   Лицензия: LGPL-2.1 или новее / GPL — зависит от сборки бинарника
+   Источник: https://ffmpeg.org
+   Примечание: необязательный компонент. Если упакован в установщик — используется
+   поставленная сборка; иначе скачивается приложением по запросу.
 
 
 Полные тексты лицензий доступны по указанным ссылкам на исходники.

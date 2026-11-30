@@ -11,9 +11,15 @@ public enum MemoryDirectiveKind { Add, Update, Forget }
 /// Одна директива памяти из ответа LLM:
 /// [[MEMORY_ADD]]текст[[/MEMORY_ADD]],
 /// [[MEMORY_UPDATE]]старый текст→новый текст[[/MEMORY_UPDATE]],
-/// [[MEMORY_FORGET]]текст[[/MEMORY_FORGET]].
+/// [[MEMORY_FORGET]]текст[[/MEMORY_FORGET]],
+/// [[REMEMBER: текст]] — короткая форма ADD.
+/// В открывающем теге допускаются атрибуты вида source="..." — подпись
+/// источника факта от самой модели (попадает в <see cref="Source"/> и далее
+/// в MemoryItem.SourceQuote вместе с системными метаданными источника).
 /// </summary>
-public sealed record MemoryDirective(MemoryDirectiveKind Kind, string Old, string? New);
+public sealed record MemoryDirective(MemoryDirectiveKind Kind, string Old, string? New,
+    string? Source = null, string? Type = null, string? Person = null, string? Space = null,
+    string? Status = null);
 
 /// <summary>
 /// Парсер inline memory-директив в ответе LLM. Теги регистронезависимы,
@@ -26,14 +32,24 @@ public static class MemoryDirectiveParser
     // принимаем тоже — модели регулярно теряют одну пару (бэклог №64). Закрывающий
     // тег может опускать имя: [[/MEMORY]]; если имя есть — должно совпадать
     // с открывающим (backreference \k<kind>).
+    // В открывающем теге допускаются атрибуты (?<attrs>...) — значимы
+    // source="...", type="...", person="...", space="..." (прочие игнорируются без ошибки).
     private static readonly Regex DirectiveRx = new(
-        @"\[\[?\s*MEMORY_(?<kind>ADD|UPDATE|FORGET)\s*\]\]?(?<body>.*?)\[\[?\s*/\s*MEMORY(_\k<kind>)?\s*\]\]?",
+        @"\[\[?\s*MEMORY_(?<kind>ADD|UPDATE|FORGET)(?<attrs>[^\]]*)\]\]?(?<body>.*?)\[\[?\s*/\s*MEMORY(_\k<kind>)?\s*\]\]?"
+        + @"|\[\[?\s*REMEMBER(?<attrs>[^\]:]*)[^\S\n]*:\s*(?<body>.*?)\]\]?",
         RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+
+    // Атрибуты открывающего тега директивы: name="..." / name='...' / name=token.
+    private static readonly Regex AttrRx = new(
+        @"(?<n>[a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(?:""(?<v>[^""]*)""|'(?<v>[^']*)'|(?<v>[^\s]+))",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     // Директива, занимающая строку целиком (возможно, с отступами): удаляем строку
     // полностью — иначе на её месте остаётся лишний пустой абзац.
     private static readonly Regex FullLineDirectiveRx = new(
-        @"[^\S\n]*\[\[?\s*MEMORY_(?<kind>ADD|UPDATE|FORGET)\s*\]\]?.*?\[\[?\s*/\s*MEMORY(_\k<kind>)?\s*\]\]?[^\S\n]*(?:\n|$)",
+        @"[^\S\n]*(\[\[?\s*MEMORY_(?<kind>ADD|UPDATE|FORGET)(?<attrs>[^\]]*)\]\]?.*?\[\[?\s*/\s*MEMORY(_\k<kind>)?\s*\]\]?"
+        + @"|\[\[?\s*REMEMBER[^\]:]*:[^\n]*?\]\]?)[^\S\n]*(?:\n|$)",
         RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     private static readonly Regex BlankLinesRx = new(@"\n{3,}",
@@ -67,16 +83,25 @@ public static class MemoryDirectiveParser
 
         foreach (Match m in DirectiveRx.Matches(text))
         {
-            var kind = m.Groups["kind"].Value.ToUpperInvariant() switch
-            {
-                "ADD" => MemoryDirectiveKind.Add,
-                "UPDATE" => MemoryDirectiveKind.Update,
-                "FORGET" => MemoryDirectiveKind.Forget,
-                _ => (MemoryDirectiveKind?)null
-            };
+            var kindName = m.Groups["kind"].Value.ToUpperInvariant();
+            // REMEMBER-ветка не захватывает kind — пустая группа = короткая форма ADD.
+            var kind = kindName.Length == 0 ? MemoryDirectiveKind.Add
+                : kindName switch
+                {
+                    "ADD" => MemoryDirectiveKind.Add,
+                    "UPDATE" => MemoryDirectiveKind.Update,
+                    "FORGET" => MemoryDirectiveKind.Forget,
+                    _ => (MemoryDirectiveKind?)null
+                };
             if (kind == null)
                 continue;
 
+            var attrs = m.Groups["attrs"].Value;
+            var llmSource = ExtractAttr(attrs, "source");
+            var llmType = ExtractAttr(attrs, "type");
+            var llmPerson = ExtractAttr(attrs, "person");
+            var llmSpace = ExtractAttr(attrs, "space");
+            var llmStatus = ExtractAttr(attrs, "status");
             var body = m.Groups["body"].Value;
             switch (kind.Value)
             {
@@ -85,7 +110,8 @@ public static class MemoryDirectiveParser
                 {
                     var content = body.Trim();
                     if (content.Length > 0)
-                        result.Add(new MemoryDirective(kind.Value, content, null));
+                        result.Add(new MemoryDirective(kind.Value, content, null, llmSource,
+                            Type: llmType, Person: llmPerson, Space: llmSpace, Status: llmStatus));
                     break;
                 }
                 case MemoryDirectiveKind.Update:
@@ -93,7 +119,8 @@ public static class MemoryDirectiveParser
                     var (oldText, newText) = SplitUpdateBody(body);
                     if (oldText.Length > 0)
                         result.Add(new MemoryDirective(MemoryDirectiveKind.Update, oldText,
-                            newText.Length > 0 ? newText : null));
+                            newText.Length > 0 ? newText : null, llmSource,
+                            Type: llmType, Person: llmPerson, Space: llmSpace, Status: llmStatus));
                     break;
                 }
             }
@@ -227,5 +254,19 @@ public static class MemoryDirectiveParser
             return (body.Trim(), string.Empty); // стрелки нет — весь текст «старый», New=null
         }
         return (body[..idx].Trim(), body[(idx + arrowLen)..].Trim());
+    }
+
+    /// <summary>name="..." / name='...' / name=token из атрибутов открывающего тега; null — не задан.</summary>
+    private static string? ExtractAttr(string? attrs, string name)
+    {
+        if (string.IsNullOrWhiteSpace(attrs)) return null;
+        foreach (Match m in AttrRx.Matches(attrs))
+        {
+            if (!string.Equals(m.Groups["n"].Value, name, StringComparison.OrdinalIgnoreCase))
+                continue;
+            var v = m.Groups["v"].Value.Trim();
+            return v.Length > 0 ? v : null;
+        }
+        return null;
     }
 }

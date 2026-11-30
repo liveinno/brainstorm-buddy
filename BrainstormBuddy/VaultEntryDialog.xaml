@@ -1,0 +1,63 @@
+<Window x:Class="BrainstormBuddy.VaultEntryDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Vault entry"
+        Width="440" SizeToContent="Height"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize"
+        Background="{DynamicResource BgBrush}" Foreground="{DynamicResource TextBrush}">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="110"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+
+        <TextBlock Grid.Row="0" Grid.Column="0" x:Name="AliasLabel" VerticalAlignment="Center" Margin="0,0,8,6"/>
+        <TextBox Grid.Row="0" Grid.Column="1" x:Name="AliasBox" VerticalContentAlignment="Center" Margin="0,0,0,6"/>
+
+        <TextBlock Grid.Row="1" Grid.Column="0" x:Name="DomainLabel" VerticalAlignment="Center" Margin="0,0,8,6"/>
+        <TextBox Grid.Row="1" Grid.Column="1" x:Name="DomainBox" VerticalContentAlignment="Center" Margin="0,0,0,6"/>
+
+        <TextBlock Grid.Row="2" Grid.Column="0" x:Name="LoginLabel" VerticalAlignment="Center" Margin="0,0,8,6"/>
+        <TextBox Grid.Row="2" Grid.Column="1" x:Name="LoginBox" VerticalContentAlignment="Center" Margin="0,0,0,6"/>
+
+        <TextBlock Grid.Row="3" Grid.Column="0" x:Name="SecretLabel" VerticalAlignment="Center" Margin="0,0,8,6"/>
+        <PasswordBox Grid.Row="3" Grid.Column="1" x:Name="SecretBox" VerticalContentAlignment="Center" Margin="0,0,0,6"/>
+
+        <TextBlock Grid.Row="4" Grid.Column="0" x:Name="LabelLabel" VerticalAlignment="Center" Margin="0,0,8,6"/>
+        <TextBox Grid.Row="4" Grid.Column="1" x:Name="LabelBox" VerticalContentAlignment="Center" Margin="0,0,0,6"/>
+
+        <TextBlock Grid.Row="5" Grid.Column="0" x:Name="KindLabel" VerticalAlignment="Center" Margin="0,0,8,6"/>
+        <ComboBox Grid.Row="5" Grid.Column="1" x:Name="KindBox" VerticalContentAlignment="Center" Margin="0,0,0,6">
+            <ComboBoxItem Tag="password" Content="password"/>
+            <ComboBoxItem Tag="api_key" Content="api_key"/>
+            <ComboBoxItem Tag="token" Content="token"/>
+        </ComboBox>
+
+        <TextBlock Grid.Row="6" Grid.Column="0" x:Name="NotesLabel" VerticalAlignment="Top" Margin="0,4,8,6"/>
+        <TextBox Grid.Row="6" Grid.Column="1" x:Name="NotesBox" VerticalContentAlignment="Top"
+                 AcceptsReturn="True" Height="56" TextWrapping="Wrap" Margin="0,0,0,6"/>
+
+        <TextBlock Grid.Row="7" Grid.Column="0" Grid.ColumnSpan="2" x:Name="ErrorText"
+                   Foreground="{DynamicResource ErrorBrush}"
+                   TextWrapping="Wrap" Margin="0,0,0,8" Visibility="Collapsed"/>
+
+        <StackPanel Grid.Row="8" Grid.Column="0" Grid.ColumnSpan="2"
+                    Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button x:Name="OkBtn" Width="96" VerticalContentAlignment="Center" Margin="0,0,8,0"
+                    Click="OnOk"/>
+            <Button x:Name="CancelBtn" Width="96" VerticalContentAlignment="Center" IsCancel="True"/>
+        </StackPanel>
+    </Grid>
+</Window>

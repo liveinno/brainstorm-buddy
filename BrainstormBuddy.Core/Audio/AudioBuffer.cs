@@ -279,6 +279,13 @@ public class AudioBuffer
     {
         get { lock (_lock) return _consumedSamples + _rawBuffer.Count; }
     }
+
+    /// <summary>TickCount64 последнего принятого кадра (обновляется в AddSamples).
+    /// Вместе с <see cref="PushedSamples"/> даёт wall-clock привязку абсолютных
+    /// индексов ChunkInfo: ticks(s) ≈ LastSampleTicks − (PushedSamples − s)·1000/rate.
+    /// Нужна дедупликации контуров (VoiceSessionIngestionGate): окно чанка
+    /// сравнивается со временем жизни голосовой сессии, а не с моментом обработки.</summary>
+    public long LastSampleTicks => System.Threading.Volatile.Read(ref _lastSampleTicks);
     public double VadAgreement => _framesProcessed == 0 ? 0 : (double)_vadTrueCount / _framesProcessed;
 
     public void AddSamples(float[] samples)
@@ -462,7 +469,12 @@ public class AudioBuffer
             var byLatch = _aboveThrRun >= LatchFrames;
             if (bySilence || byMax || byLatch)
             {
-                var speechDuration = (_timeProvider.GetUtcNow().DateTime - _speechStartTime).TotalMilliseconds;
+                // Длительность речи — по СЭМПЛАМ входного потока, а не по настенным
+                // часам: реальное время совпадает лишь при подаче «в темпе звука».
+                // Burst-подача (офлайн-прогон, батчевый фид голосового каскада,
+                // сталл и догон WASAPI) уменьшала бы wall-clock-оценку до ~0 и
+                // валидные реплики подавлялись бы MinSpeechMs навсегда.
+                var speechDuration = (_lastSpeechSample - _onsetSample) * 1000.0 / _sampleRate;
                 if (speechDuration < _minSpeechMs)
                 {
                     _chunksSuppressed++;

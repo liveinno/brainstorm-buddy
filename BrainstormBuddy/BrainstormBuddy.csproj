@@ -14,7 +14,7 @@
     <ApplicationIcon>Resources\Icons\app.ico</ApplicationIcon>
     <AssemblyName>BrainstormBuddy</AssemblyName>
     <RootNamespace>BrainstormBuddy</RootNamespace>
-    <Version>2.42.1</Version>
+    <Version>2.61.0</Version>
     <Company>BrainstormBuddy</Company>
     <Product>BrainstormBuddy</Product>
     <LangVersion>12</LangVersion>
@@ -25,6 +25,10 @@
          Удаление dpiAwareness из app.manifest сломало бы Per-Monitor DPI.
          WFO0003 — тот же анализ под новым кодом в .NET 10 SDK. -->
     <NoWarn>$(NoWarn);WFAC010;WFO0003</NoWarn>
+    <!-- То же правило, что в BrainstormBuddy.Core.csproj: Release-publish стрипает
+         Qwen-payload (ort-cuda\) вместе с бинарями ElBruno.*; полная dev-выкладка —
+         -p:BuddyQwenTtsShip=true. -->
+    <BuddyQwenTtsStrip Condition="'$(Configuration)' == 'Release' and '$(BuddyQwenTtsShip)' != 'true'">true</BuddyQwenTtsStrip>
   </PropertyGroup>
 
   <ItemGroup>
@@ -38,19 +42,30 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- NuGet кладёт natives DirectML-пакета в runtimes\win-x64\native по deps.json;
-         сохраняем явные копии туда же (Link) — страховка резолюции native-путей
-         при publish из WPF-проекта. -->
-    <None Include="$(PkgMicrosoft_ML_OnnxRuntime_DirectML)\runtimes\win-x64\native\onnxruntime.dll"
-          Condition="Exists('$(PkgMicrosoft_ML_OnnxRuntime_DirectML)\runtimes\win-x64\native\onnxruntime.dll')"
-          Link="runtimes\win-x64\native\onnxruntime.dll"
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.Gpu.Windows" Version="1.24.4"
+                      Condition="'$(BuddyQwenTtsStrip)' != 'true'"
+                      ExcludeAssets="all"
+                      GeneratePathProperty="true"
+                      PrivateAssets="all" />
+    <!-- CUDA-сборка ONNX Runtime 1.24.4 (Gpu.Windows) для Qwen3-TTS 0.6B ONNX —
+         ТОЛЬКО в изолированный подкаталог ort-cuda\ (QwenCudaHost/QwenIsolatedBridge
+         грузят её в отдельном AssemblyLoadContext). В корень/runtimes\win-x64
+         её класть нельзя: она затрёт DirectML-сборку и сломает STT
+         (EntryPointNotFound OrtSessionOptionsAppendExecutionProvider_DML).
+         2.61.0: со стрипом Qwen (Release без BuddyQwenTtsShip) не выкладывается. -->
+    <None Include="$(PkgMicrosoft_ML_OnnxRuntime_Gpu_Windows)\runtimes\win-x64\native\onnxruntime.dll"
+          Condition="'$(BuddyQwenTtsStrip)' != 'true' and Exists('$(PkgMicrosoft_ML_OnnxRuntime_Gpu_Windows)\runtimes\win-x64\native\onnxruntime.dll')"
+          Link="ort-cuda\onnxruntime.dll"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <None Include="$(PkgMicrosoft_ML_OnnxRuntime_DirectML)\runtimes\win-x64\native\onnxruntime_providers_shared.dll"
-          Condition="Exists('$(PkgMicrosoft_ML_OnnxRuntime_DirectML)\runtimes\win-x64\native\onnxruntime_providers_shared.dll')"
-          Link="runtimes\win-x64\native\onnxruntime_providers_shared.dll"
+    <None Include="$(PkgMicrosoft_ML_OnnxRuntime_Gpu_Windows)\runtimes\win-x64\native\onnxruntime_providers_shared.dll"
+          Condition="'$(BuddyQwenTtsStrip)' != 'true' and Exists('$(PkgMicrosoft_ML_OnnxRuntime_Gpu_Windows)\runtimes\win-x64\native\onnxruntime_providers_shared.dll')"
+          Link="ort-cuda\onnxruntime_providers_shared.dll"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(PkgMicrosoft_ML_OnnxRuntime_Gpu_Windows)\runtimes\win-x64\native\onnxruntime_providers_cuda.dll"
+          Condition="'$(BuddyQwenTtsStrip)' != 'true' and Exists('$(PkgMicrosoft_ML_OnnxRuntime_Gpu_Windows)\runtimes\win-x64\native\onnxruntime_providers_cuda.dll')"
+          Link="ort-cuda\onnxruntime_providers_cuda.dll"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
-
   <ItemGroup>
     <ProjectReference Include="..\BrainstormBuddy.Core\BrainstormBuddy.Core.csproj" />
   </ItemGroup>
@@ -93,10 +108,12 @@
     <Using Include="System.Net.Http.HttpRequestException" Alias="HttpRequestException" />
     <Using Include="System.Windows.Threading.DispatcherTimer" Alias="DispatcherTimer" />
     <!-- .NET 10 SDK расширил implicit usings (System.Windows.Forms виден глобально
-         через UseWindowsForms) — ContextMenu/MenuItem стали неоднозначными.
-         Явные алиасы фиксируют WPF-варианты. -->
+         через UseWindowsForms) — ContextMenu/MenuItem/Control стали неоднозначными.
+         Явные алиасы фиксируют WPF-варианты. Button глобально не алиасим: четыре
+         файла уже несут локальный `using Button = ...` (CS1537). -->
     <Using Include="System.Windows.Controls.ContextMenu" Alias="ContextMenu" />
     <Using Include="System.Windows.Controls.MenuItem" Alias="MenuItem" />
+    <Using Include="System.Windows.Controls.Control" Alias="Control" />
   </ItemGroup>
 
 </Project>

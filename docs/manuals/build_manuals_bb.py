@@ -456,15 +456,16 @@ def psq(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def build(keep_html: bool = False) -> None:
+def build(keep_html: bool = False, user_only: bool = False) -> None:
     if os.name != "nt":
         raise SystemExit("Microsoft Word COM build is supported only on Windows")
     if not SCREENSHOTS.is_dir():
         raise FileNotFoundError(SCREENSHOTS)
     user_chapters = load_content("user_content_bb")
-    admin_chapters = load_content("admin_content_bb")
-    if len(user_chapters) < 10 or len(admin_chapters) < 9:
-        raise ValueError("Manual content is incomplete: expected at least 10/9 chapters")
+    admin_chapters = [] if user_only else load_content("admin_content_bb")
+    min_user, min_admin = 10, 0 if user_only else 9
+    if len(user_chapters) < min_user or len(admin_chapters) < min_admin:
+        raise ValueError("Manual content is incomplete")
 
     user_html = render_html(
         "Руководство пользователя",
@@ -474,7 +475,7 @@ def build(keep_html: bool = False) -> None:
         "Пошаговая работа со всеми пользовательскими режимами и элементами текущей версии.",
         user_chapters,
     )
-    admin_html = render_html(
+    admin_html = "" if user_only else render_html(
         "Руководство администратора",
         "Развёртывание, конфигурация, сопровождение и диагностика",
         "Руководство администратора",
@@ -485,33 +486,32 @@ def build(keep_html: bool = False) -> None:
 
     user_docx, user_pdf = BASE / f"{USER_STEM}.docx", BASE / f"{USER_STEM}.pdf"
     admin_docx, admin_pdf = BASE / f"{ADMIN_STEM}.docx", BASE / f"{ADMIN_STEM}.pdf"
+    # Админ-руководство при --user-only не пересобирается и не трогается.
+    convert_jobs = [(BASE / "user.html", user_docx, user_pdf, "Руководство пользователя")]
+    export_jobs = [(user_docx, user_pdf)]
+    if not user_only:
+        convert_jobs.append((BASE / "admin.html", admin_docx, admin_pdf, "Руководство администратора"))
+        export_jobs.append((admin_docx, admin_pdf))
     with tempfile.TemporaryDirectory(prefix="bb-manuals-") as tmp_name:
         tmp = Path(tmp_name)
         user_source = tmp / "user.html"
-        admin_source = tmp / "admin.html"
         user_source.write_text(user_html, encoding="utf-8-sig")
-        admin_source.write_text(admin_html, encoding="utf-8-sig")
+        admin_source = tmp / "admin.html"
+        if not user_only:
+            admin_source.write_text(admin_html, encoding="utf-8-sig")
         ps1 = tmp / "convert.ps1"
-        ps1.write_text(
-            powershell_script(
-                [
-                    (user_source, user_docx, user_pdf, "Руководство пользователя"),
-                    (admin_source, admin_docx, admin_pdf, "Руководство администратора"),
-                ]
-            ),
-            encoding="utf-8-sig",
-        )
+        jobs = [(user_source, user_docx, user_pdf, "Руководство пользователя")] + (
+            [] if user_only else [(admin_source, admin_docx, admin_pdf, "Руководство администратора")])
+        ps1.write_text(powershell_script(jobs), encoding="utf-8-sig")
         subprocess.run(
             ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
             check=True,
             cwd=BASE,
         )
         stamp_docx_metadata(user_docx, "Руководство пользователя")
-        stamp_docx_metadata(admin_docx, "Руководство администратора")
-        ps1.write_text(
-            export_powershell_script([(user_docx, user_pdf), (admin_docx, admin_pdf)]),
-            encoding="utf-8-sig",
-        )
+        if not user_only:
+            stamp_docx_metadata(admin_docx, "Руководство администратора")
+        ps1.write_text(export_powershell_script(export_jobs), encoding="utf-8-sig")
         subprocess.run(
             ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
             check=True,
@@ -519,19 +519,28 @@ def build(keep_html: bool = False) -> None:
         )
         if keep_html:
             (BASE / f"{USER_STEM}.html").write_text(user_html, encoding="utf-8-sig")
-            (BASE / f"{ADMIN_STEM}.html").write_text(admin_html, encoding="utf-8-sig")
+            if not user_only:
+                (BASE / f"{ADMIN_STEM}.html").write_text(admin_html, encoding="utf-8-sig")
 
-    for path in (user_docx, user_pdf, admin_docx, admin_pdf):
-        if not path.is_file() or path.stat().st_size < 20_000:
-            raise RuntimeError(f"Build did not produce a valid-looking file: {path}")
-        print(f"{path.name}\t{path.stat().st_size} bytes")
+    for path in export_jobs:
+        docx_path, pdf_path = path
+        for p in (docx_path, pdf_path):
+            if not p.is_file() or p.stat().st_size < 20_000:
+                raise RuntimeError(f"Build did not produce a valid-looking file: {p}")
+            print(f"{p.name}\t{p.stat().st_size} bytes")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--keep-html", action="store_true", help="keep intermediate HTML beside the manuals")
+    parser.add_argument("--user-only", action="store_true",
+                        help="rebuild only the user manual; admin manual is never touched")
     args = parser.parse_args()
-    build(args.keep_html)
+    build(args.keep_html, args.user_only)
+
+
+if __name__ == "__main__":
+    main()
 
 
 if __name__ == "__main__":

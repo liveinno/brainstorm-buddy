@@ -2,6 +2,7 @@ using BrainstormBuddy.Ai;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using BrainstormBuddy.Core.Speaker;
 using BrainstormBuddy.Services;
 
 namespace BrainstormBuddy.Config;
@@ -10,7 +11,7 @@ public class ConfigLoader
 {
     // Текущая версия схемы конфига. Повышать при смене дефолтов/структуры — тогда
     // старые конфиги пройдут миграцию (чистка dev-остатков, дедуп пресетов и т.п.).
-    public const int CurrentSchemaVersion = 13;
+    public const int CurrentSchemaVersion = 16;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -54,11 +55,21 @@ public class ConfigLoader
 
             Validate(config);
 
+            // Легаси "native" = GigaAM v2, который удалён из кода — прозрачно мигрируем
+            // в "native3" (v3), иначе локальный STT молча ушёл бы в remote.
+            bool migratedSttEngine = false;
+            if (string.Equals(config.Audio.SttEngine, "native", StringComparison.OrdinalIgnoreCase))
+            {
+                config.Audio.SttEngine = "native3";
+                migratedSttEngine = true;
+                _logger.Info("Config migration: Audio.SttEngine \"native\" (GigaAM v2, удалён) → \"native3\" (GigaAM v3)", "Config");
+            }
+
             // Миграция старых конфигов (ручные сборки без версии): чистка dev-остатков STT,
             // дедуп пресетов, сброс висячего активного пресета. Резюме/пресеты/ключи сохраняются.
-            if (config.SchemaVersion < CurrentSchemaVersion)
+            if (config.SchemaVersion < CurrentSchemaVersion || migratedSttEngine)
             {
-                Migrate(config);
+                if (config.SchemaVersion < CurrentSchemaVersion) Migrate(config);
                 Save(config);
             }
 
@@ -133,6 +144,48 @@ public class ConfigLoader
             if (deduped.Count != c.Advanced.SystemPromptPresets.Count)
                 _logger.Warn($"Migration: дедуп пресетов {c.Advanced.SystemPromptPresets.Count} → {deduped.Count}", "Config");
             c.Advanced.SystemPromptPresets = deduped;
+        }
+
+        // Схема 16 (BB-081): встроенные пресеты промпта дополняются общим контрактом
+        // источников/Omni + появляется новый пресет «ИИ-ассистент» (дефолт новых
+        // профилей — он первый в списке). Сидирование мягкое: отсутствующий пресет
+        // вставляется в каноническую позицию после ближайшего предка без смены
+        // выбора; обновление текста — только если хранящийся контент равен СТАРОМУ
+        // встроенному дефолту (пользовательская правка не перезаписывается никогда).
+        // Выполняется ДО шага 3: висячий ActiveSystemPromptName должен проверяться
+        // по уже досеянному списку, иначе выбор, резолвящийся встроенным пресетом,
+        // ошибочно сбрасывался бы. Осознанный выбор пресета и правки текста не трогаем.
+        if (c.SchemaVersion < 16)
+        {
+            c.Advanced.SystemPromptPresets ??= new List<NamedPrompt>();
+            SettingsViewModel.EnsureBuiltinPromptPresets(c.Advanced.SystemPromptPresets);
+
+            // Нетронутый профиль (ни разу не выбирал пресет И текст — заводской
+            // дефолт/пуст) получает активным «ИИ-ассистент» — дефолт новых
+            // профилей. Пользовательский текст и осознанный выбор не трогаем.
+            if (string.IsNullOrEmpty(c.Advanced.ActiveSystemPromptName)
+                && (string.IsNullOrWhiteSpace(c.Advanced.SystemPrompt)
+                    || string.Equals(c.Advanced.SystemPrompt, AdvancedConfig.DefaultSystemPrompt, StringComparison.Ordinal))
+                && c.Advanced.SystemPromptPresets.FirstOrDefault(
+                       p => p.Name == SettingsViewModel.AssistantPresetName) is { } assistant)
+            {
+                c.Advanced.ActiveSystemPromptName = assistant.Name;
+                c.Advanced.SystemPrompt = assistant.Content;
+            }
+
+            // Освежение активного текста: если выбран встроенный пресет, а
+            // сохранённый SystemPrompt в точности равен любой канонической
+            // редакции этого пресета — подтягиваем актуальную (контракт Omni,
+            // правки текста). Любое расхождение = правка пользователя → не
+            // трогаем, даже если активный пресет встроенный.
+            if (!string.IsNullOrEmpty(c.Advanced.ActiveSystemPromptName)
+                && SettingsViewModel.TryGetBuiltinPromptEditions(
+                       c.Advanced.ActiveSystemPromptName, out var canon, out var legacy)
+                && (string.Equals(c.Advanced.SystemPrompt, canon, StringComparison.Ordinal)
+                    || string.Equals(c.Advanced.SystemPrompt, legacy, StringComparison.Ordinal)))
+            {
+                c.Advanced.SystemPrompt = canon!;
+            }
         }
 
         // 3) Активный пресет указывает на несуществующий → сброс на дефолт (первый в списке).
@@ -338,49 +391,169 @@ public class ConfigLoader
             }
         }
 
+        // Схема 14 (2.43.0): голосовой режим Cloud Omni (Config.Voice + Hotkeys.ToggleVoiceWindow).
+        // ВАЖНО: VoiceApiKey полностью изолирован — НЕ копируем туда ApiKey/SttApiKey автоматически
+        // и не перезаписываем существующие ключи пользователя.
+        if (c.SchemaVersion < 14)
+        {
+            c.Voice ??= new VoiceConfig();
+            if (string.IsNullOrWhiteSpace(c.Hotkeys.ToggleVoiceWindow))
+                c.Hotkeys.ToggleVoiceWindow = "Ctrl+Shift+V";
+            _logger.Info("Migration: инициализирована секция Voice (схема 14, VoiceApiKey изолирован)", "Config");
+        }
+
+        // Схема 15 (BB-079): секция единой системы инструментов Voice/Main LLM.
+        // Создаём ТОЛЬКО при отсутствии — мигрированные конфиги получают AskEach-дефолты
+        // и НИКОГДА не AllowAll. Существующие значения (в т.ч. осознанные в файле)
+        // не переписываем; ключи/URL из других секций сюда не копируем вообще.
+        if (c.SchemaVersion < 15)
+        {
+            c.BuddyTools ??= new BuddyToolsConfig();
+        }
         c.SchemaVersion = CurrentSchemaVersion;
     }
 
     private void Validate(AppConfig config)
     {
+        // System.Text.Json присваивает null явным «"Section": null» в JSON — раньше
+        // первая же null-секция роняла Validate/миграцию (NRE), общий catch отдавал
+        // CreateDefaults() и терял ВЕСЬ конфиг (ключи, резюме, пресеты). Теперь
+        // восстанавливаем только отсутствующие секции дефолтами, остальное сохраняем.
+        config.Api ??= new ApiConfig();
+        config.Audio ??= new AudioConfig();
+        config.Ui ??= new UiConfig();
+        config.Hotkeys ??= new HotkeysConfig();
+        config.LocalStt ??= new LocalSttConfig();
+        config.Advanced ??= new AdvancedConfig();
+        config.MultiAgent ??= new MultiAgentConfig();
+        config.Logging ??= new LoggingConfig();
+        config.Karaoke ??= new KaraokeConfig();
+        config.ScreenOcr ??= new ScreenOcrConfig();
+        config.Memory ??= new MemoryConfig();
+        config.SpeakerDiarization ??= new SpeakerDiarizationConfig();
+        config.Mcp ??= new McpConfig();
+        config.Images ??= new ImageConfig();
+        config.Attachments ??= new AttachmentsConfig();
+        config.Voice ??= new VoiceConfig();
+        config.BuddyTools ??= new BuddyToolsConfig();
+        // Вложенные коллекции/объекты: тоже приходят null из явного JSON-null
+        // (поля с инициализаторами null НЕ заменяют — десериализатор затирает их).
+        config.Api.CustomProviders ??= new List<LlmProviderProfile>();
+        config.Advanced.SystemPromptPresets ??= new List<NamedPrompt>();
+        config.MultiAgent.Scenarios ??= new List<ScenarioConfig>();
+        config.MultiAgent.UserProfile ??= new UserProfile();
+        config.MultiAgent.UserProfile.Cases ??= new List<string>();
+        config.MultiAgent.UserProfile.TechnicalSkills ??= new List<string>();
+        config.MultiAgent.UserProfile.SoftSkills ??= new List<string>();
+        config.MultiAgent.UserProfile.CannotDo ??= "";
+        config.Mcp.Connections ??= new List<McpConnectionEntry>();
+        config.Mcp.OutgoingServers ??= new List<McpOutgoingServer>();
+        config.Attachments.PickerWindow ??= new WindowGeometryConfig();
+        config.Voice.Window ??= new WindowGeometryConfig();
+        config.Voice.Local ??= new VoiceLocalConfig();
+        config.Voice.BaseUrl ??= "";
+        config.Voice.VoiceApiKey ??= "";
+        var bt = config.BuddyTools;
+        bt.GroupOverrides ??= new Dictionary<string, string>();
+        bt.ToolOverrides ??= new Dictionary<string, string>();
+        bt.FileRoots ??= new List<string>();
+        bt.VoiceCommands ??= new List<BuddyVoiceCommand>();
+
+        // Null-записи внутри коллекций и null-поля элементов: STJ допускает
+        // [null] / "Name": null в JSON — без чистки досев сценариев ниже ловил
+        // NRE (s.Id), а SettingsViewModel/AgentOrchestrator падали на p.Name /
+        // a.SystemPrompt. Чистим всегда (не только при миграции): уже
+        // мигрированный конфиг с такими записями Migrate не прогоняется.
+        config.Advanced.SystemPromptPresets.RemoveAll(p => p == null);
+        foreach (var p in config.Advanced.SystemPromptPresets)
+        {
+            p.Name ??= "";
+            p.Content ??= "";
+        }
+        config.MultiAgent.Scenarios.RemoveAll(s => s == null);
+        var agentDefaults = new AgentConfig(); // инициализаторы = канонические дефолты
+        foreach (var s in config.MultiAgent.Scenarios)
+        {
+            s.Id ??= "";
+            s.Name ??= "";
+            s.Agents ??= new List<AgentConfig>();
+            s.Agents.RemoveAll(a => a == null);
+            foreach (var a in s.Agents)
+            {
+                a.Id ??= "";
+                a.Name ??= "";
+                a.SystemPrompt ??= "";
+                a.Color ??= agentDefaults.Color;
+                a.Tone ??= agentDefaults.Tone;
+                a.Style ??= agentDefaults.Style;
+                a.Language ??= agentDefaults.Language;
+                a.ExtraInstructions ??= agentDefaults.ExtraInstructions;
+            }
+        }
+
+        var builtinScenarios = MultiAgentConfig.BuiltinScenarios();
         if (config.MultiAgent.Scenarios.Count == 0)
         {
-            // Пустые сценарии = мульти-агенты молча не работают (ProcessAsync вернёт [])
-            _logger.Warn("MultiAgent.Scenarios empty → filling defaults (6 scenarios)", "Config");
-            var userProfile = config.MultiAgent.UserProfile;
-            config.MultiAgent = MultiAgentConfig.CreateDefaults();
-            config.MultiAgent.UserProfile = userProfile;
+            // Пустые сценарии = мульти-агенты молча не работают (ProcessAsync вернёт []).
+            // Досеиваем ТОЛЬКО список: Enabled/ActiveScenarioId/UserProfile — выбор
+            // пользователя из JSON, их сохраняем (раньше CreateDefaults сбрасывал
+            // их на дефолты; висячий Id кастомного сценария даёт null-разрешение,
+            // как при удалённом сценарии — осознанно не угадываем).
+            _logger.Warn("MultiAgent.Scenarios empty → filling defaults (7 scenarios)", "Config");
+            config.MultiAgent.Scenarios = builtinScenarios;
         }
         else
         {
-            // Старым конфигам доезжают новые встроенные сценарии (2.8.x: «Обучение»),
+            // Старым конфигам доезжают новые встроенные сценарии (BB-081: «ИИ-ассистент»),
             // в каноничной позиции после ближайшего существующего предка.
-            var builtins = new List<ScenarioConfig>
+            for (var i = 0; i < builtinScenarios.Count; i++)
             {
-                ScenarioConfig.CreateInterview(), ScenarioConfig.CreateBrainstorm(),
-                ScenarioConfig.CreateCustomerCall(), ScenarioConfig.CreateCareerConsult(),
-                ScenarioConfig.CreateOneOnOne(), ScenarioConfig.CreateTraining()
-            };
-            for (var i = 0; i < builtins.Count; i++)
-            {
-                if (config.MultiAgent.Scenarios.Any(s => s.Id == builtins[i].Id)) continue;
-                var insertAt = -1;
+                if (config.MultiAgent.Scenarios.Any(s => s.Id == builtinScenarios[i].Id)) continue;
+                // ai_assistant (i==0) — первый элемент списка (дефолт новых профилей);
+                // ActiveScenarioId при этом не трогаем — выбор пользователя сохраняется.
+                var insertAt = i == 0 ? 0 : -1;
                 for (var j = i - 1; j >= 0 && insertAt < 0; j--)
                 {
-                    var pos = config.MultiAgent.Scenarios.FindIndex(s => s.Id == builtins[j].Id);
+                    var pos = config.MultiAgent.Scenarios.FindIndex(s => s.Id == builtinScenarios[j].Id);
                     if (pos >= 0) insertAt = pos + 1;
                 }
                 if (insertAt < 0) insertAt = config.MultiAgent.Scenarios.Count;
-                config.MultiAgent.Scenarios.Insert(insertAt, builtins[i]);
-                _logger.Info($"Migration: scenario '{builtins[i].Id}' added to config", "Config");
+                config.MultiAgent.Scenarios.Insert(insertAt, builtinScenarios[i]);
+                _logger.Info($"Migration: scenario '{builtinScenarios[i].Id}' added to config", "Config");
+            }
+        }
+
+        // Освежение текстов агентов встроенных сценариев (та же мягкая политика,
+        // что у пресетов промпта): хранящийся SystemPrompt, равный любой
+        // канонической редакции агента (до/после контракта Omni — агенты сценариев
+        // из конфигов до схемы 16 несут тексты без него), подтягиваем к актуальному
+        // канону. Правку пользователя и кастомных агентов НЕ трогаем; состав
+        // сценария (добавленные/удалённые агенты) тоже сохраняем. Выбор
+        // ActiveScenarioId не меняется — обновляется только нетронутый текст.
+        foreach (var canon in builtinScenarios)
+        {
+            var stored = config.MultiAgent.Scenarios.FirstOrDefault(s => s.Id == canon.Id);
+            if (stored == null || ReferenceEquals(stored, canon)) continue;
+            foreach (var canonAgent in canon.Agents)
+            {
+                var storedAgent = stored.Agents.FirstOrDefault(a => a.Id == canonAgent.Id);
+                if (storedAgent == null) continue;
+                if (string.Equals(storedAgent.SystemPrompt, canonAgent.SystemPrompt, StringComparison.Ordinal)
+                    || string.Equals(storedAgent.SystemPrompt,
+                           BuiltinPrompts.StripOmniContract(canonAgent.SystemPrompt), StringComparison.Ordinal))
+                {
+                    storedAgent.SystemPrompt = canonAgent.SystemPrompt;
+                }
             }
         }
         // Пустое резюме вырождает фактологичность агентов (нечего цитировать → выдумки).
-        // Восстанавливаем дефолтное выдуманное резюме, если юзер его не заполнил.
+        // Заполняем ТОЛЬКО Summary дефолтным текстом: кейсы/навыки/CannotDo пользователя
+        // не трогаем — раньше весь UserProfile заменялся демо-персонажем и реальные
+        // кейсы юзера затирались вымышленными.
         if (string.IsNullOrWhiteSpace(config.MultiAgent.UserProfile?.Summary))
         {
-            _logger.Warn("UserProfile.Summary пуст → подставляю дефолтное резюме", "Config");
-            config.MultiAgent.UserProfile = UserProfile.CreateDefault();
+            _logger.Warn("UserProfile.Summary пуст → подставляю дефолтное резюме (прочие поля профиля сохраняются)", "Config");
+            config.MultiAgent.UserProfile!.Summary = UserProfile.CreateDefault().Summary;
         }
         // Режим совместимости STT-запроса: неизвестное или пустое значение → «standard»
         // (строгие OpenAI-поля без beam_size/vad_filter). Старые конфиги без поля
@@ -453,5 +626,109 @@ public class ConfigLoader
             _logger.Warn("Invalid MaxResponseTokens, using 25000", "Config");
             config.Advanced.MaxResponseTokens = 25000;
         }
+        if (string.IsNullOrWhiteSpace(config.Voice.TransportMode) ||
+            config.Voice.TransportMode is not ("cloud-omni" or "local-cascade"))
+        {
+            config.Voice.TransportMode = "cloud-omni";
+        }
+        if (string.IsNullOrWhiteSpace(config.Voice.Protocol) ||
+            config.Voice.Protocol is not ("auto" or "openai-realtime" or "gemini-live" or "grok-realtime" or "gpt-live"))
+        {
+            config.Voice.Protocol = "auto";
+        }
+        if (string.IsNullOrWhiteSpace(config.Voice.Model))
+            config.Voice.Model = VoiceConfig.DefaultModel;
+        if (string.IsNullOrWhiteSpace(config.Voice.VoiceName))
+            config.Voice.VoiceName = VoiceConfig.DefaultVoiceName;
+        config.Voice.ContextBudgetTokens = Math.Clamp(config.Voice.ContextBudgetTokens <= 0 ? 3000 : config.Voice.ContextBudgetTokens, 500, 32000);
+        if (!(config.Voice.CostRubPerUsd > 0) || config.Voice.CostRubPerUsd > 1000)
+            config.Voice.CostRubPerUsd = 92.0;
+        if (string.IsNullOrWhiteSpace(config.Voice.DelegationMode) ||
+            config.Voice.DelegationMode is not ("strict" or "balanced" or "custom"))
+        {
+            config.Voice.DelegationMode = "strict";
+        }
+        if (string.IsNullOrWhiteSpace(config.Voice.SystemInstructions))
+            config.Voice.SystemInstructions = VoiceConfig.GetPresetPrompt(config.Voice.DelegationMode);
+        config.Voice.StartupMemoryFactsCount = Math.Clamp(config.Voice.StartupMemoryFactsCount, 0, 50);
+        config.Voice.StartupRecentMeetingsCount = Math.Clamp(config.Voice.StartupRecentMeetingsCount, 0, 20);
+        if (string.IsNullOrWhiteSpace(config.Voice.ListenMode) ||
+            config.Voice.ListenMode is not ("mic_only" or "mic_and_loopback"))
+        {
+            config.Voice.ListenMode = "mic_only";
+        }
+        config.Voice.LoopbackGateTailMs = Math.Clamp(config.Voice.LoopbackGateTailMs, 0, 1000);
+        config.Voice.WindowOpacity = Math.Clamp(
+            config.Voice.WindowOpacity <= 0 ? 1.0 : config.Voice.WindowOpacity, 0.25, 1.0);
+        config.Voice.BargeInRmsThreshold = Math.Clamp(
+            config.Voice.BargeInRmsThreshold <= 0 ? 0.022 : config.Voice.BargeInRmsThreshold, 0.005, 0.15);
+        config.Voice.BargeInMinSpeechMs = Math.Clamp(
+            config.Voice.BargeInMinSpeechMs <= 0 ? 45 : config.Voice.BargeInMinSpeechMs, 20, 200);
+        config.Voice.Local.SpeechSpeed = Math.Clamp(
+            config.Voice.Local.SpeechSpeed <= 0 ? 1.0 : config.Voice.Local.SpeechSpeed, 0.5, 2.0);
+        config.Voice.Local.EndpointSilenceMs = Math.Clamp(
+            config.Voice.Local.EndpointSilenceMs <= 0 ? 550 : config.Voice.Local.EndpointSilenceMs, 300, 2000);
+        if (string.IsNullOrWhiteSpace(config.Hotkeys.ToggleVoiceWindow))
+            config.Hotkeys.ToggleVoiceWindow = "Ctrl+Shift+V";
+
+        // ==== BB-079: BuddyTools — нормализация режимов и команда ====
+        // Валидные режимы актора: AllowAll | AskEach | Deny; неизвестное/пустое → AskEach
+        // (дефолт безопасного согласия, НИКОГДА не AllowAll). Существующие осознанные
+        // значения (AllowAll включительно) сохраняем — только формы приводим к канону.
+        bt.VoicePolicy = NormalizeBuddyPolicyMode(bt.VoicePolicy, allowInherit: false);
+        bt.MainLlmPolicy = NormalizeBuddyPolicyMode(bt.MainLlmPolicy, allowInherit: false);
+        bt.MemoryToolsPolicy = NormalizeBuddyPolicyMode(bt.MemoryToolsPolicy, allowInherit: false);
+        // В групповых override'ах допустим "inherit" (наследовать базовый режим),
+        // в поинструментных — только явные режимы.
+        foreach (var key in bt.GroupOverrides.Keys.ToList())
+            bt.GroupOverrides[key] = NormalizeBuddyPolicyMode(bt.GroupOverrides[key], allowInherit: true);
+        foreach (var key in bt.ToolOverrides.Keys.ToList())
+            bt.ToolOverrides[key] = NormalizeBuddyPolicyMode(bt.ToolOverrides[key], allowInherit: false);
+
+        // Голосовые команды: восстановить null-поля, выбросить null-записи и дедуп
+        // по Id (победитель — первая в списке; конфликт alias → та же первая).
+        var commands = bt.VoiceCommands;
+        var dropped = commands.RemoveAll(c => c == null!);
+        if (dropped > 0)
+            _logger.Warn($"BuddyTools.VoiceCommands: отброшено {dropped} null-записей", "Config");
+        foreach (var cmd in commands)
+        {
+            cmd.Id ??= "";
+            cmd.Title ??= "";
+            cmd.Aliases ??= new List<string>();
+            cmd.ToolId ??= "";
+            cmd.ArgumentsJson ??= "";
+        }
+        // Полностью пустые записи (остаток пустой строки из старых версий) не
+        // несут данных, но блокировали бы валидатор при сохранении любых настроек.
+        var emptyDropped = commands.RemoveAll(c =>
+            string.IsNullOrWhiteSpace(c.Id)
+            && string.IsNullOrWhiteSpace(c.Title)
+            && string.IsNullOrWhiteSpace(c.ToolId)
+            && (string.IsNullOrWhiteSpace(c.ArgumentsJson) || c.ArgumentsJson.Trim() == "{}")
+            && c.Aliases.All(string.IsNullOrWhiteSpace));
+        if (emptyDropped > 0)
+            _logger.Warn($"BuddyTools.VoiceCommands: отброшено {emptyDropped} полностью пустых записей", "Config");
+        var seenCmdIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var dupes = commands.RemoveAll(c => !seenCmdIds.Add(c.Id));
+        if (dupes > 0)
+            _logger.Warn($"BuddyTools.VoiceCommands: дедуп по Id убрал {dupes} повторов (осталась первая)", "Config");
+    }
+
+    // Нормализация режима BuddyTools-политики к канону: AllowAll | AskEach | Deny,
+    // плюс "inherit" там, где оно допустимо. Неизвестное/пустое → "AskEach".
+    private static string NormalizeBuddyPolicyMode(string? mode, bool allowInherit)
+    {
+        if (string.IsNullOrWhiteSpace(mode))
+            return "AskEach";
+        if (allowInherit && string.Equals(mode, "inherit", StringComparison.OrdinalIgnoreCase))
+            return "inherit";
+        return mode.Trim().ToLowerInvariant() switch
+        {
+            "allowall" => "AllowAll",
+            "askeach" => "AskEach",
+            "deny" => "Deny",
+            _ => "AskEach",
+        };
     }
 }

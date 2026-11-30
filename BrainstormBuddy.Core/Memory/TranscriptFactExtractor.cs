@@ -117,6 +117,7 @@ public static class TranscriptFactExtractor
         // Клауза интенсивности (§6.4): управляет ШИРИНОЙ отбора, но не может
         // отменить запрет выдумывания — grounding остаётся при любой строчке.
         sb.Append(Extraction.MemoryPrompts.IntensityClause(intensity));
+        sb.Append(Extraction.MemoryPrompts.MetadataRules);
 
         sb.Append("\n\nТРАНСКРИПТ");
         if (partIndex is > 0 && partCount is > 1)

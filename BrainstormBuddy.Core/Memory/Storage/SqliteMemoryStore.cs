@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.IO;
 using Microsoft.Data.Sqlite;
 using BrainstormBuddy.Services;
 
@@ -115,7 +116,8 @@ public sealed class SqliteMemoryStore : IMemoryStore
         }
 
         foreach (var col in new[] { "source_doc_id", "source_doc_name",
-                                    "source_doc_sha256", "source_anchor" })
+                                    "source_doc_sha256", "source_anchor",
+                                    "source_quote" })
         {
             if (existing.Contains(col)) continue;
             using var alter = _db.CreateCommand();
@@ -127,6 +129,20 @@ public sealed class SqliteMemoryStore : IMemoryStore
 
     // ---------------- meetings / segments ----------------
 
+    // Полный набор колонок mem_meeting (v4): новые тред-поля строго в конец —
+    // позиционное чтение в ReadMeeting завязано на этот порядок.
+    private const string MeetingColumns = """
+        id, title, project_id, started_utc, ended_utc, memory_mode,
+        use_memory, write_memory, summary, journal_path, agenda,
+        thread_kind, pinned_goal_markdown, parent_thread_id, space_routing_mode
+        """;
+
+    private const string MeetingInsertColumns = """
+        title, project_id, started_utc, ended_utc, memory_mode,
+        use_memory, write_memory, summary, journal_path, agenda,
+        thread_kind, pinned_goal_markdown, parent_thread_id, space_routing_mode
+        """;
+
     public long UpsertMeeting(MemoryMeeting m)
     {
         lock (_gate)
@@ -134,10 +150,12 @@ public sealed class SqliteMemoryStore : IMemoryStore
             if (m.Id > 0)
             {
                 using var upd = _db.CreateCommand();
-                upd.CommandText = """
+                upd.CommandText = $"""
                     UPDATE mem_meeting SET title=$title, project_id=$pid, started_utc=$start,
                         ended_utc=$end, memory_mode=$mode, use_memory=$use, write_memory=$write,
-                        summary=$summary, journal_path=$journal, agenda=$agenda
+                        summary=$summary, journal_path=$journal, agenda=$agenda,
+                        thread_kind=$tkind, pinned_goal_markdown=$pgoal,
+                        parent_thread_id=$parent, space_routing_mode=$rmode
                     WHERE id=$id;
                     """;
                 BindMeeting(upd, m);
@@ -147,10 +165,10 @@ public sealed class SqliteMemoryStore : IMemoryStore
             }
 
             using var ins = _db.CreateCommand();
-            ins.CommandText = """
-                INSERT INTO mem_meeting(title, project_id, started_utc, ended_utc, memory_mode,
-                    use_memory, write_memory, summary, journal_path, agenda)
-                VALUES($title, $pid, $start, $end, $mode, $use, $write, $summary, $journal, $agenda);
+            ins.CommandText = $"""
+                INSERT INTO mem_meeting({MeetingInsertColumns})
+                VALUES($title, $pid, $start, $end, $mode, $use, $write, $summary, $journal,
+                       $agenda, $tkind, $pgoal, $parent, $rmode);
                 SELECT last_insert_rowid();
                 """;
             BindMeeting(ins, m);
@@ -171,6 +189,10 @@ public sealed class SqliteMemoryStore : IMemoryStore
         cmd.Parameters.AddWithValue("$summary", m.Summary);
         cmd.Parameters.AddWithValue("$journal", m.JournalPath);
         cmd.Parameters.AddWithValue("$agenda", m.Agenda);
+        cmd.Parameters.AddWithValue("$tkind", m.ThreadKind);
+        cmd.Parameters.AddWithValue("$pgoal", m.PinnedGoalMarkdown);
+        cmd.Parameters.AddWithValue("$parent", (object?)m.ParentThreadId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$rmode", m.SpaceRoutingMode);
     }
 
     public MemoryMeeting? GetMeeting(long id)
@@ -178,9 +200,8 @@ public sealed class SqliteMemoryStore : IMemoryStore
         lock (_gate)
         {
             using var cmd = _db.CreateCommand();
-            cmd.CommandText = """
-                SELECT id, title, project_id, started_utc, ended_utc, memory_mode,
-                       use_memory, write_memory, summary, journal_path, agenda
+            cmd.CommandText = $"""
+                SELECT {MeetingColumns}
                 FROM mem_meeting WHERE id=$id;
                 """;
             cmd.Parameters.AddWithValue("$id", id);
@@ -189,22 +210,134 @@ public sealed class SqliteMemoryStore : IMemoryStore
         }
     }
 
-    public List<MemoryMeeting> ListMeetings(int limit = 200)
+    public List<MemoryMeeting> ListMeetings(int limit = 200, long? projectId = null,
+        bool completedOnly = false, bool excludeIsolated = false)
     {
         lock (_gate)
         {
             using var cmd = _db.CreateCommand();
-            cmd.CommandText = """
-                SELECT id, title, project_id, started_utc, ended_utc, memory_mode,
-                       use_memory, write_memory, summary, journal_path, agenda
-                FROM mem_meeting ORDER BY started_utc DESC, id DESC LIMIT $lim;
+            cmd.CommandText = $"""
+                SELECT {MeetingColumns}
+                FROM mem_meeting
+                WHERE ($project IS NULL OR project_id = $project)
+                  AND ($completed = 0 OR ended_utc IS NOT NULL)
+                  AND ($excludeIsolated = 0 OR NOT EXISTS (
+                      SELECT 1 FROM mem_project p
+                      WHERE p.id = mem_meeting.project_id AND p.is_isolated = 1))
+                ORDER BY started_utc DESC, id DESC LIMIT $lim;
                 """;
             cmd.Parameters.AddWithValue("$lim", limit);
+            cmd.Parameters.AddWithValue("$project", (object?)projectId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$completed", completedOnly ? 1 : 0);
+            cmd.Parameters.AddWithValue("$excludeIsolated", excludeIsolated ? 1 : 0);
             var list = new List<MemoryMeeting>();
             using var r = cmd.ExecuteReader();
             while (r.Read())
                 list.Add(ReadMeeting(r));
             return list;
+        }
+    }
+
+    /// <summary>
+    /// Точечный апдейт title+summary (voice stage 1, §4.4): summary пишется всегда
+    /// (непустой), title — только поверх placeholder
+    /// (<see cref="MemoryMeetingTitleHelper.IsPlaceholderTitle"/>), ручной титул
+    /// пользователя не затирается. Один lock — чтение титула и UPDATE атомарны.
+    /// Возвращает false, если встречи нет.
+    /// </summary>
+    public bool UpdateMeetingTitleAndSummary(long meetingId, string? title, string? summary)
+    {
+        lock (_gate)
+        {
+            string? current;
+            using (var get = _db.CreateCommand())
+            {
+                get.CommandText = "SELECT title FROM mem_meeting WHERE id=$id;";
+                get.Parameters.AddWithValue("$id", meetingId);
+                current = get.ExecuteScalar() as string;
+            }
+            if (current == null) return false;
+
+            var newTitle = (title ?? "").Trim();
+            var newSummary = (summary ?? "").Trim();
+            var updateTitle = newTitle.Length > 0 &&
+                (MemoryMeetingTitleHelper.IsPlaceholderTitle(current) ||
+                 MemoryMeetingTitleHelper.IsGenericThreadTitle(current));
+
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = """
+                UPDATE mem_meeting SET title=$title, summary=$summary WHERE id=$id;
+                """;
+            cmd.Parameters.AddWithValue("$title", updateTitle ? newTitle : current);
+            cmd.Parameters.AddWithValue("$summary", newSummary);
+            cmd.Parameters.AddWithValue("$id", meetingId);
+            cmd.ExecuteNonQuery();
+            return true;
+        }
+    }
+
+    /// <summary>Числа тредов с доступным журналом по пространствам. project_id IS NULL
+    /// («Общий чат») возвращается отдельно в GeneralCount.</summary>
+    public Task<(IReadOnlyDictionary<long, int> ByProject, int GeneralCount)>
+        CountThreadsBySpaceAsync(CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            // Те же строки, что реально грузятся из меню: journal_path записан
+            // И файл на диске (тред без журнала не открыть — «призрак», 2.61.0).
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = """
+                SELECT project_id, journal_path FROM mem_meeting
+                WHERE journal_path IS NOT NULL AND journal_path <> '';
+                """;
+            var byProject = new Dictionary<long, int>();
+            var general = 0;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var path = r.GetString(1);
+                if (!File.Exists(path)) continue;
+                if (r.IsDBNull(0)) general++;
+                else { var pid = r.GetInt64(0); byProject[pid] = byProject.GetValueOrDefault(pid) + 1; }
+            }
+            return Task.FromResult((ByProject: (IReadOnlyDictionary<long, int>)byProject,
+                                    GeneralCount: general));
+        }
+    }
+
+    /// <inheritdoc/>
+    public Task<(IReadOnlyDictionary<long, int> ByProject, int GeneralCount,
+                 IReadOnlyList<MemoryMeeting> SpaceThreads)>
+        ListVisibleSpaceThreadsAsync(long? projectId, int spaceLimit = 10,
+            CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            using var cmd = _db.CreateCommand();
+            // Одним проходом: полные строки + счётчики. journal_path пустые
+            // отсекаем в SQL, файловую проверку — в C# до лимита сферы.
+            cmd.CommandText = $"""
+                SELECT {MeetingColumns} FROM mem_meeting
+                WHERE journal_path IS NOT NULL AND journal_path <> ''
+                ORDER BY started_utc DESC, id DESC;
+                """;
+            var byProject = new Dictionary<long, int>();
+            var general = 0;
+            var space = new List<MemoryMeeting>();
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var path = r.GetString(9); // journal_path по порядку MeetingColumns
+                if (!File.Exists(path)) continue; // «призрак» — не считаем, не отдаём
+                var pid = r.IsDBNull(2) ? (long?)null : r.GetInt64(2);
+                if (pid.HasValue) byProject[pid.Value] = byProject.GetValueOrDefault(pid.Value) + 1;
+                else general++;
+                if (space.Count < spaceLimit && pid == projectId)
+                    space.Add(ReadMeeting(r));
+            }
+            return Task.FromResult((ByProject: (IReadOnlyDictionary<long, int>)byProject,
+                                    GeneralCount: general,
+                                    SpaceThreads: (IReadOnlyList<MemoryMeeting>)space));
         }
     }
 
@@ -221,6 +354,10 @@ public sealed class SqliteMemoryStore : IMemoryStore
         Summary = r.GetString(8),
         JournalPath = r.GetString(9),
         Agenda = r.GetString(10),
+        ThreadKind = r.GetString(11),
+        PinnedGoalMarkdown = r.GetString(12),
+        ParentThreadId = r.IsDBNull(13) ? null : r.GetInt64(13),
+        SpaceRoutingMode = r.GetString(14),
     };
 
     public long AppendSegment(MemorySegment s)
@@ -286,7 +423,8 @@ public sealed class SqliteMemoryStore : IMemoryStore
         id, scope_type, scope_id, type, content, importance, confidence, pinned, status,
         valid_from_utc, valid_until_utc, superseded_by, source_meeting_id, source_segment_id,
         source_start_ms, source_end_ms, speaker, source, created_utc, updated_utc,
-        last_confirmed_utc, source_doc_id, source_doc_name, source_doc_sha256, source_anchor
+        last_confirmed_utc, source_doc_id, source_doc_name, source_doc_sha256, source_anchor,
+        source_quote, person_id
         """;
 
 
@@ -294,13 +432,15 @@ public sealed class SqliteMemoryStore : IMemoryStore
         scope_type, scope_id, type, content, importance, confidence, pinned, status,
         valid_from_utc, valid_until_utc, superseded_by, source_meeting_id, source_segment_id,
         source_start_ms, source_end_ms, speaker, source, created_utc, updated_utc,
-        last_confirmed_utc, source_doc_id, source_doc_name, source_doc_sha256, source_anchor
+        last_confirmed_utc, source_doc_id, source_doc_name, source_doc_sha256, source_anchor,
+        source_quote, person_id
         """;
 
     private const string ItemInsertParams = """
         $scope, $scopeId, $type, $content, $imp, $conf, $pin, $status,
         $vfrom, $vuntil, $supBy, $srcM, $srcS, $srcStart, $srcEnd, $speaker, $src,
-        $created, $updated, $confirmed, $srcDocId, $srcDocName, $srcDocSha, $srcAnchor
+        $created, $updated, $confirmed, $srcDocId, $srcDocName, $srcDocSha, $srcAnchor,
+        $srcQuote, $personId
         """;
 
     public long InsertItem(MemoryItem it)
@@ -336,7 +476,7 @@ public sealed class SqliteMemoryStore : IMemoryStore
                     source=$src, created_utc=$created, updated_utc=$updated,
                     last_confirmed_utc=$confirmed, source_doc_id=$srcDocId,
                     source_doc_name=$srcDocName, source_doc_sha256=$srcDocSha,
-                    source_anchor=$srcAnchor
+                    source_anchor=$srcAnchor, source_quote=$srcQuote, person_id=$personId
                 WHERE id=$id;
                 """;
             BindItem(cmd, it, withId: true);
@@ -372,6 +512,8 @@ public sealed class SqliteMemoryStore : IMemoryStore
         cmd.Parameters.AddWithValue("$srcDocName", (object?)it.SourceDocName ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$srcDocSha", (object?)it.SourceDocSha256 ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$srcAnchor", (object?)it.SourceAnchor ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$srcQuote", (object?)it.SourceQuote ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$personId", (object?)it.PersonId ?? DBNull.Value);
     }
 
     private static MemoryItem ReadItem(SqliteDataReader r) => new()
@@ -401,6 +543,8 @@ public sealed class SqliteMemoryStore : IMemoryStore
         SourceDocName = r.IsDBNull(22) ? null : r.GetString(22),
         SourceDocSha256 = r.IsDBNull(23) ? null : r.GetString(23),
         SourceAnchor = r.IsDBNull(24) ? null : r.GetString(24),
+        SourceQuote = r.IsDBNull(25) ? null : r.GetString(25),
+        PersonId = r.IsDBNull(26) ? null : r.GetInt64(26),
     };
 
     public MemoryItem? GetItem(long id)
@@ -416,7 +560,7 @@ public sealed class SqliteMemoryStore : IMemoryStore
     }
 
     public List<MemoryItem> ListItems(MemoryScopeType? scope = null, long? scopeId = null,
-        MemoryItemStatus? status = null, int limit = 500)
+        MemoryItemStatus? status = null, int limit = 500, long? personId = null)
     {
         lock (_gate)
         {
@@ -438,6 +582,13 @@ public sealed class SqliteMemoryStore : IMemoryStore
                 cmd.Parameters.AddWithValue("$status", status.Value.ToString());
             }
             // limit <= 0 = «без ограничения» (режим «Все», §6.4): SQLite
+            if (personId.HasValue)
+            {
+                // Кросс-сферная связь «факт о человеке»: колонка person_id +
+                // легаси-строки со scope_type='Person' (если вдруг остались).
+                sql += " AND (person_id=$pid OR (scope_type='Person' AND scope_id=$pid))";
+                cmd.Parameters.AddWithValue("$pid", personId.Value);
+            }
             // LIMIT 0 вернул бы ноль строк, а не «все».
             sql += " ORDER BY updated_utc DESC, id DESC";
             if (limit > 0)
@@ -495,30 +646,75 @@ public sealed class SqliteMemoryStore : IMemoryStore
 
     // ---------------- projects / people / tags ----------------
 
+    // Полный набор колонок mem_project (v4): новые space-поля строго в конец —
+    // позиционное чтение в ReadProject завязано на этот порядок.
+    private const string ProjectColumns = """
+        id, name, description, created_utc, archived,
+        kind, is_system_area, workspace_path, playbook_markdown, default_scenario_id,
+        tool_allowlist_json, auto_match_rules_json, is_isolated, last_activity_utc
+        """;
+
+    private const string ProjectInsertColumns = """
+        name, description, created_utc, archived,
+        kind, is_system_area, workspace_path, playbook_markdown, default_scenario_id,
+        tool_allowlist_json, auto_match_rules_json, is_isolated, last_activity_utc
+        """;
+
     public long UpsertProject(MemoryProject p)
     {
         lock (_gate)
         {
+            if (p.Id <= 0 && !string.IsNullOrWhiteSpace(p.Name))
+            {
+                // SQLite UNIQUE(name) чувствителен к регистру кириллицы («здоровье» ≠ «Здоровье»),
+                // поэтому ищем совпадение в .NET через OrdinalIgnoreCase, чтобы не плодить дубли.
+                using var find = _db.CreateCommand();
+                find.CommandText = "SELECT id, name FROM mem_project;";
+                using var fr = find.ExecuteReader();
+                while (fr.Read())
+                {
+                    var existingName = fr.IsDBNull(1) ? "" : fr.GetString(1);
+                    if (string.Equals(existingName.Trim(), p.Name.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        p.Id = fr.GetInt64(0);
+                        break;
+                    }
+                }
+            }
+
             if (p.Id > 0)
             {
                 using var upd = _db.CreateCommand();
                 upd.CommandText = """
                     UPDATE mem_project SET name=$name, description=$desc,
-                        created_utc=$created, archived=$arch WHERE id=$id;
+                        created_utc=$created, archived=$arch,
+                        kind=$kind, is_system_area=$sys, workspace_path=$ws,
+                        playbook_markdown=$play, default_scenario_id=$scen,
+                        tool_allowlist_json=$tools, auto_match_rules_json=$rules,
+                        is_isolated=$iso, last_activity_utc=$act
+                    WHERE id=$id;
                     """;
                 BindProject(upd, p);
                 upd.Parameters.AddWithValue("$id", p.Id);
                 if (upd.ExecuteNonQuery() > 0)
                     return p.Id;
             }
-
             using var ins = _db.CreateCommand();
             // name UNIQUE: повторный upsert по имени возвращает существующую строку.
-            ins.CommandText = """
-                INSERT INTO mem_project(name, description, created_utc, archived)
-                VALUES($name, $desc, $created, $arch)
+            ins.CommandText = $"""
+                INSERT INTO mem_project({ProjectInsertColumns})
+                VALUES($name, $desc, $created, $arch, $kind, $sys, $ws, $play, $scen,
+                       $tools, $rules, $iso, $act)
                 ON CONFLICT(name) DO UPDATE SET
-                    description=excluded.description, archived=excluded.archived
+                    description=excluded.description, archived=excluded.archived,
+                    kind=excluded.kind, is_system_area=excluded.is_system_area,
+                    workspace_path=excluded.workspace_path,
+                    playbook_markdown=excluded.playbook_markdown,
+                    default_scenario_id=excluded.default_scenario_id,
+                    tool_allowlist_json=excluded.tool_allowlist_json,
+                    auto_match_rules_json=excluded.auto_match_rules_json,
+                    is_isolated=excluded.is_isolated,
+                    last_activity_utc=excluded.last_activity_utc
                 RETURNING id;
                 """;
             BindProject(ins, p);
@@ -533,34 +729,188 @@ public sealed class SqliteMemoryStore : IMemoryStore
         cmd.Parameters.AddWithValue("$desc", p.Description);
         cmd.Parameters.AddWithValue("$created", Iso(p.CreatedAtUtc));
         cmd.Parameters.AddWithValue("$arch", p.Archived ? 1 : 0);
+        cmd.Parameters.AddWithValue("$kind", p.Kind);
+        cmd.Parameters.AddWithValue("$sys", p.IsSystemArea ? 1 : 0);
+        cmd.Parameters.AddWithValue("$ws", (object?)p.WorkspacePath ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$play", p.PlaybookMarkdown);
+        cmd.Parameters.AddWithValue("$scen", (object?)p.DefaultScenarioId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$tools", (object?)p.ToolAllowlistJson ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$rules", p.AutoMatchRulesJson);
+        cmd.Parameters.AddWithValue("$iso", p.IsIsolated ? 1 : 0);
+        cmd.Parameters.AddWithValue("$act", (object?)IsoOrNull(p.LastActivityUtc) ?? DBNull.Value);
     }
+
+    private static MemoryProject ReadProject(SqliteDataReader r) => new()
+    {
+        Id = r.GetInt64(0),
+        Name = r.GetString(1),
+        Description = r.GetString(2),
+        CreatedAtUtc = ParseIso(r.GetString(3)),
+        Archived = r.GetInt32(4) != 0,
+        Kind = r.GetString(5),
+        IsSystemArea = r.GetInt32(6) != 0,
+        WorkspacePath = r.IsDBNull(7) ? null : r.GetString(7),
+        PlaybookMarkdown = r.GetString(8),
+        DefaultScenarioId = r.IsDBNull(9) ? null : r.GetString(9),
+        ToolAllowlistJson = r.IsDBNull(10) ? null : r.GetString(10),
+        AutoMatchRulesJson = r.GetString(11),
+        IsIsolated = r.GetInt32(12) != 0,
+        LastActivityUtc = r.IsDBNull(13) ? null : ParseIso(r.GetString(13)),
+    };
 
     public List<MemoryProject> ListProjects(bool includeArchived = false)
     {
         lock (_gate)
         {
             using var cmd = _db.CreateCommand();
-            cmd.CommandText = """
-                SELECT id, name, description, created_utc, archived FROM mem_project
+            cmd.CommandText = $"""
+                SELECT {ProjectColumns} FROM mem_project
                 WHERE ($all = 1 OR archived = 0) ORDER BY name;
                 """;
             cmd.Parameters.AddWithValue("$all", includeArchived ? 1 : 0);
             var list = new List<MemoryProject>();
             using var r = cmd.ExecuteReader();
             while (r.Read())
-            {
-                list.Add(new MemoryProject
-                {
-                    Id = r.GetInt64(0),
-                    Name = r.GetString(1),
-                    Description = r.GetString(2),
-                    CreatedAtUtc = ParseIso(r.GetString(3)),
-                    Archived = r.GetInt32(4) != 0,
-                });
-            }
+                list.Add(ReadProject(r));
             return list;
         }
     }
+
+    // ---------------- BB-083 Spaces / Threads ----------------
+
+    /// <summary>Сид 6 системных сфер жизни. Идемпотентно (name COLLATE NOCASE →
+    /// UPDATE вместо дубля), безопасно вызывать при каждом старте.</summary>
+    public Task EnsureSystemLifeAreasAsync(CancellationToken ct = default)
+    {
+        lock (_gate)
+            MemoryDbMigrator.EnsureSystemLifeAreas(_db);
+        return Task.CompletedTask;
+    }
+
+    public Task<MemoryProject?> GetProjectByIdAsync(long projectId,
+        CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = $"SELECT {ProjectColumns} FROM mem_project WHERE id=$id;";
+            cmd.Parameters.AddWithValue("$id", projectId);
+            using var r = cmd.ExecuteReader();
+            return Task.FromResult<MemoryProject?>(r.Read() ? ReadProject(r) : null);
+        }
+    }
+
+    /// <summary>Полное обновление карточки пространства по id (точечный UPDATE;
+    /// строки нет — тихий no-op, как у остальных апдейтов стора).</summary>
+    public Task UpdateProjectAsync(MemoryProject project, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = """
+                UPDATE mem_project SET name=$name, description=$desc,
+                    created_utc=$created, archived=$arch,
+                    kind=$kind, is_system_area=$sys, workspace_path=$ws,
+                    playbook_markdown=$play, default_scenario_id=$scen,
+                    tool_allowlist_json=$tools, auto_match_rules_json=$rules,
+                    is_isolated=$iso, last_activity_utc=$act
+                WHERE id=$id;
+                """;
+            BindProject(cmd, project);
+            cmd.Parameters.AddWithValue("$id", project.Id);
+            cmd.ExecuteNonQuery();
+        }
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Проставить время последней активности; utc == null → сейчас.</summary>
+    public Task TouchProjectActivityAsync(long projectId, DateTime? utc = null,
+        CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = "UPDATE mem_project SET last_activity_utc=$t WHERE id=$id;";
+            cmd.Parameters.AddWithValue("$t", Iso(utc ?? DateTime.UtcNow));
+            cmd.Parameters.AddWithValue("$id", projectId);
+            cmd.ExecuteNonQuery();
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task<MemoryMeeting?> GetMeetingByIdAsync(long meetingId,
+        CancellationToken ct = default)
+        => Task.FromResult(GetMeeting(meetingId));
+
+    /// <summary>Треды с фильтрами по пространству и типу; свежие сверху.</summary>
+    public Task<IReadOnlyList<MemoryMeeting>> ListThreadsAsync(long? projectId = null,
+        string? threadKind = null, int limit = 50, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = $"""
+                SELECT {MeetingColumns} FROM mem_meeting
+                WHERE ($pid IS NULL OR project_id = $pid)
+                  AND ($tk IS NULL OR thread_kind = $tk)
+                ORDER BY started_utc DESC, id DESC LIMIT $lim;
+                """;
+            cmd.Parameters.AddWithValue("$pid", (object?)projectId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$tk", (object?)threadKind ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$lim", limit);
+            var list = new List<MemoryMeeting>();
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                list.Add(ReadMeeting(r));
+            return Task.FromResult<IReadOnlyList<MemoryMeeting>>(list);
+        }
+    }
+
+    /// <summary>Точечный апдейт метаданных треда; NULL-параметр = «не менять»
+    /// (COALESCE держит старое значение NOT NULL-колонок).</summary>
+    public Task UpdateMeetingThreadMetaAsync(long meetingId, long? projectId,
+        string? threadKind, string? pinnedGoalMarkdown, long? parentThreadId,
+        string? spaceRoutingMode, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = """
+                UPDATE mem_meeting SET
+                    project_id = COALESCE($pid, project_id),
+                    thread_kind = COALESCE($tkind, thread_kind),
+                    pinned_goal_markdown = COALESCE($pgoal, pinned_goal_markdown),
+                    parent_thread_id = COALESCE($parent, parent_thread_id),
+                    space_routing_mode = COALESCE($rmode, space_routing_mode)
+                WHERE id=$id;
+                """;
+            cmd.Parameters.AddWithValue("$pid", (object?)projectId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$tkind", (object?)threadKind ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$pgoal", (object?)pinnedGoalMarkdown ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$parent", (object?)parentThreadId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$rmode", (object?)spaceRoutingMode ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$id", meetingId);
+            cmd.ExecuteNonQuery();
+        }
+        return Task.CompletedTask;
+    }
+    /// <summary>
+    /// Живое переключение пространства: переносит встречу в project_id,
+    /// умеет и ОЧИСТИТЬ привязку (NULL → «Общий чат») — в отличие от
+    /// <see cref="UpdateMeetingThreadMetaAsync"/>, где null = «не менять».
+    /// </summary>
+    public void SetMeetingProject(long meetingId, long? projectId)
+    {
+        lock (_gate)
+        {
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = "UPDATE mem_meeting SET project_id=$pid WHERE id=$id;";
+            cmd.Parameters.AddWithValue("$pid", (object?)projectId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$id", meetingId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
 
     public long UpsertPerson(MemoryPerson p)
     {
@@ -1135,7 +1485,11 @@ public sealed class SqliteMemoryStore : IMemoryStore
                 SELECT id FROM mem_job
                 WHERE (status='pending' AND (run_after_utc IS NULL OR run_after_utc <= $now))
                    OR (status='running' AND started_utc IS NOT NULL AND started_utc < $stale)
-                ORDER BY CASE WHEN status='pending' THEN 0 ELSE 1 END, id
+                ORDER BY CASE WHEN status='pending' THEN 0 ELSE 1 END,
+                         CASE kind WHEN 'summarize_meeting' THEN 0
+                                   WHEN 'extract' THEN 1
+                                   ELSE 2 END,
+                         id
                 LIMIT 1;
                 """;
             pick.Parameters.AddWithValue("$now", nowIso);
@@ -1317,14 +1671,20 @@ public sealed class SqliteMemoryStore : IMemoryStore
         }
     }
 
-    /// <summary>Удалить персону и её scope-items (FTS-триггером).</summary>
+    /// <summary>Удалить персону. Факты о ней НЕ удаляются — снимается связь
+    /// (person_id → NULL; легаси scope=Person → scope=Global), факты остаются
+    /// в своих сферах/поиске (спека 2.59: человек — ортогональная ссылка).</summary>
     public void DeletePerson(long id)
     {
         lock (_gate)
         {
             using var tx = _db.BeginTransaction();
             using var di = _db.CreateCommand();
-            di.CommandText = "DELETE FROM mem_item WHERE scope_type='Person' AND scope_id=$id;";
+            di.CommandText = """
+                UPDATE mem_item SET person_id=NULL WHERE person_id=$id;
+                UPDATE mem_item SET scope_type='Global', scope_id=NULL
+                WHERE scope_type='Person' AND scope_id=$id;
+                """;
             di.Parameters.AddWithValue("$id", id);
             di.ExecuteNonQuery();
 

@@ -107,8 +107,12 @@ public interface IApiClient
     /// content уходит массивом частей text+image_url. Поддерживает только протокол
     /// openai-chat; прочие адаптеры отвечают Failed с префиксом IMG_ADAPTER_UNSUPPORTED.
     /// imageResolver — достаёт payload по ChatImageRef для сообщений истории
-    /// (у которых Images != null); null → история идёт как раньше, строковым content.</summary>
-    Task<AskResult> AskAsync(string userText, string systemPrompt, int maxTokens, List<ChatMessage> history, CancellationToken ct = default, Action<string>? onDelta = null, bool background = false, TimeSpan? requestTimeout = null, string? attachmentsContext = null, IReadOnlyList<Core.Images.ChatImagePayload>? images = null, Func<Core.Images.ChatImageRef, Core.Images.ChatImagePayload?>? imageResolver = null);
+    /// (у которых Images != null); null → история идёт как раньше, строковым content.
+    /// reasoningEffort — per-request override для reasoning-моделей:
+    /// null → глобальный override настроек → effort профиля; "" → поле reasoning
+    /// не шлём; "none" → просим шлюз выключить размышления (короткие фоновые
+    /// классификаторы — иначе CoT съедает весь max_tokens и ответ пуст).</summary>
+    Task<AskResult> AskAsync(string userText, string systemPrompt, int maxTokens, List<ChatMessage> history, CancellationToken ct = default, Action<string>? onDelta = null, bool background = false, TimeSpan? requestTimeout = null, string? attachmentsContext = null, IReadOnlyList<Core.Images.ChatImagePayload>? images = null, Func<Core.Images.ChatImageRef, Core.Images.ChatImagePayload?>? imageResolver = null, string? reasoningEffort = null);
     Task<bool> CheckConnectionAsync(CancellationToken ct = default);
 
     /// <summary>Реальная проверка LLM для кнопки «Проверить подключение»: ключ/URL (GET /models)

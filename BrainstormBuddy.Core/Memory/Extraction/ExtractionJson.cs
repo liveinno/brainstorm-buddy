@@ -11,7 +11,10 @@ public sealed record ParsedMemory(
     double? Confidence,
     string? SpeakerId,
     long? SourceStartMs,
-    long? SourceEndMs);
+    long? SourceEndMs,
+    string? Person,
+    string? Space,
+    string? Status);
 
 /// <summary>Результат разбора ответа memory-модели: summary + candidates или ошибка.</summary>
 public sealed record ExtractionParseResult(
@@ -95,7 +98,10 @@ public static class ExtractionJson
                         Confidence: GetDouble(el, "confidence"),
                         SpeakerId: GetString(el, "speakerId"),
                         SourceStartMs: GetLong(el, "sourceStartMs"),
-                        SourceEndMs: GetLong(el, "sourceEndMs")));
+                        SourceEndMs: GetLong(el, "sourceEndMs"),
+                        Person: GetString(el, "person"),
+                        Space: GetString(el, "space"),
+                        Status: GetString(el, "status")));
                 }
             }
             return (summary, memories, null);

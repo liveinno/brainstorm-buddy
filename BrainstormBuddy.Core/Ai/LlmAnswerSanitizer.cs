@@ -7,9 +7,11 @@ namespace BrainstormBuddy.Ai;
 /// Чистит ответы моделей от протечки разметки функ-вызовов. Некоторые open-source модели
 /// (DeepSeek-R1 и клоны) иногда сливают служебную DSML-разметку (&lt;|DSML|&gt;…&lt;/|DSML|&gt;,
 /// &lt;|invoke|&gt;, &lt;|parameter|&gt;) прямо в текст ответа — юзер видит мусор.
-/// Порядок: 1) всё от первого "&lt;|…DSML" до конца отрезаем; 2) построчно вырезаем
-/// остаточные строки-маячки с этими тегами (строка без маркера не трогается — обычные
-/// скобки/угловые в тексте живут); 3) страховка от утечки «мыслей» модели (баг 2.8.x
+/// Порядок: 0) блоки «мыслей» &lt;think&gt;…&lt;/think&gt; / &lt;｜begin▁of▁thinking｜&gt;…
+/// (и незакрытые хвосты) вырезаем целиком; 1) всё от первого "&lt;|…DSML" до конца
+/// отрезаем; 2) построчно вырезаем остаточные строки-маячки с этими тегами
+/// (строка без маркера не трогается — обычные скобки/угловые в тексте живут);
+/// 3) страховка от утечки «мыслей» модели (баг 2.8.x
 /// п.2): типовые CoT-преамбулы («Okay, the user wants…», «Let me think…», «Мне нужно…»)
 /// режем до первого реального абзаца — ТОЛЬКО если после среза остаётся осмысленный
 /// ответ; ответ-целиком-рассуждение не «чиним» и возвращаем как есть (решение о показе
@@ -27,6 +29,26 @@ public static class LlmAnswerSanitizer
     private static readonly Regex s_markerTag = new(
         @"</?[|｜]+\s*/?\s*(?:DSML|invoke|parameter|string)[^>]*>",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // Закрытый блок «мыслей» модели: <think>…</think> или китайский вариант
+    // <｜begin▁of▁thinking｜>…<｜end▁of▁thinking｜> (reasoning-модели — deepseek-r*,
+    // qwq и клоны — иногда сливают скрытые рассуждения прямо в content; BB-081:
+    // голосовая сессия озвучивала их вслух через TTS).
+    private static readonly Regex s_thinkBlock = new(
+        @"<think\b[^>]*>.*?</think\s*>|<｜begin▁of▁thinking｜>.*?<｜end▁of▁thinking｜>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    // Незакрытый хвост-рассуждение (стрим обрезан/тег не закрыт): от открывающего
+    // <think>/<｜begin▁of▁thinking｜> до конца строки вырезаем целиком.
+    private static readonly Regex s_thinkTail = new(
+        @"<think\b[^>]*>.*$|<｜begin▁of▁thinking｜>.*$",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    // Одиночный закрывающий тег без пары (протечка разметки) — отдельный тег
+    // без соседнего текста не несёт смысла.
+    private static readonly Regex s_thinkStrayTag = new(
+        @"</?think\b[^>]*>|<｜end▁of▁thinking｜>",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     // Голова абзаца, похожая на размышление модели вслух («Okay, so…», «The user wants…»,
     // «I need to…», «Мне нужно…», «Сначала подумаем…»). Список — как у эвристики
@@ -50,6 +72,17 @@ public static class LlmAnswerSanitizer
     public static string? Sanitize(string? text, Action<string>? debug = null)
     {
         if (string.IsNullOrEmpty(text)) return text;
+
+        // 0) Блоки «мыслей» (<think>…</think>, <｜begin▁of▁thinking｜>…): reasoning
+        // не должен доходить до экрана/TTS ни целиком, ни обрезанным хвостом.
+        if (s_thinkBlock.IsMatch(text) || s_thinkTail.IsMatch(text))
+        {
+            var cleaned = s_thinkStrayTag.Replace(
+                s_thinkTail.Replace(s_thinkBlock.Replace(text, ""), ""), "");
+            debug?.Invoke($"LlmAnswerSanitizer: вырезаны блоки reasoning <think> ({text.Length}→{cleaned.Trim().Length} chars)");
+            text = cleaned;
+            if (string.IsNullOrWhiteSpace(text)) return null;
+        }
 
         var start = s_dsmlStart.Match(text);
         if (start.Success) text = text[..start.Index];

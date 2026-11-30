@@ -7,7 +7,14 @@
     <LangVersion>12</LangVersion>
     <RootNamespace>BrainstormBuddy</RootNamespace>
     <AssemblyName>BrainstormBuddy.Core</AssemblyName>
-    <Version>2.42.1</Version>
+    <Version>2.61.0</Version>
+    <!-- 2.61.0: Qwen3-TTS снят с рантайма — в Release-сборках (publish/installer)
+         бинарные assets пакетов ElBruno.* стрипаются из выхода и deps-графа
+         (ExcludeAssets="runtime"), compile-ссылки и исходники движка сохраняются
+         для ре-энейбла. Полноценная dev-сборка с бинарями Qwen:
+         -p:BuddyQwenTtsShip=true (+ переменная BUDDY_QWEN_TTS=1 в рантайме). -->
+    <BuddyQwenTtsStrip Condition="'$(Configuration)' == 'Release' and '$(BuddyQwenTtsShip)' != 'true'">true</BuddyQwenTtsStrip>
+    <BuddyQwenTtsExcludeAssets Condition="'$(BuddyQwenTtsStrip)' == 'true'">runtime</BuddyQwenTtsExcludeAssets>
   </PropertyGroup>
 
   <ItemGroup>
@@ -32,12 +39,55 @@
     <!-- Исходящие MCP-подключения чата: SDK-клиент (stdio + Streamable HTTP/SSE). -->
     <PackageReference Include="ModelContextProtocol" Version="2.2.0" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
-    <!-- DirectML-пакет штатно кладёт onnxruntime.dll в runtimes\win-x64\native;
-         копия в корень выхода нужна старым native-загрузчикам, которые ищут её рядом
-         с exe (и чтобы её не мог перетереть чужой native-пакет). -->
-    <None Include="$(PkgMicrosoft_ML_OnnxRuntime_DirectML)\runtimes\win-x64\native\onnxruntime.dll"
-          Condition="Exists('$(PkgMicrosoft_ML_OnnxRuntime_DirectML)\runtimes\win-x64\native\onnxruntime.dll')"
-          CopyToOutputDirectory="PreserveNewest" />
+    <!-- Локальный голосовой TTS внутри процесса (Этап 2, 2.44.0, без Python):
+         - Qwen3-TTS 0.6B ONNX через ElBruno.QwenTTS + VoiceCloning 1.11.0 (VoiceCloning 1.11.0
+           требует ElBruno.QwenTTS >= 1.11.0, поэтому оба пакета зафиксированы на 1.11.0);
+         - Silero v4 RU (v4_ru.pt) на чистом CPU через TorchSharp + libtorch-cpu-win-x64;
+         - Microsoft.ML.OnnxRuntime пиннингован на 1.24.4 с ExcludeAssets, чтобы
+           транзитивный CPU-only onnxruntime.dll из ElBruno.QwenTTS не затёр DML-сборку;
+        - корневой onnxruntime.dll — ТОЛЬКО из DirectML-пакета: комбинированной
+          официальной CUDA+DirectML сборки у ORT нет, а CUDA-сборка в корне/
+          runtimes\win-x64 ломала DirectML STT (нет экспорта
+          OrtSessionOptionsAppendExecutionProvider_DML);
+        - CUDA для Qwen3-TTS — через ИЗОЛИРОВАННЫЙ AssemblyLoadContext
+          (QwenCudaHost/QwenIsolatedBridge): вторая копия Core.dll + CUDA-сборка
+          ort-cuda\onnxruntime.dll (+providers_shared/providers_cuda из Gpu.Windows,
+          Link в ort-cuda\). Generic-API shared-provider мост на DML-сборке не
+          принят: по одному экспорту OrtSessionOptionsAppendExecutionProvider
+          нельзя считать CUDA добавленной — в DML-сборке CUDA в реестре EP может
+          отсутствовать; реальный InferenceSession — единственная честная проба,
+          она и выполняется внутри ALC (OnnxLocalTtsEngine.ChooseBackend);
+        - из Gpu.Windows берём только dll (ExcludeAssets="all"): managed/native
+          assets пакета в граф не идут, копии ниже — чистая выкладка payload. -->
+    <PackageReference Include="ElBruno.QwenTTS" Version="1.11.0" ExcludeAssets="$(BuddyQwenTtsExcludeAssets)" />
+    <PackageReference Include="ElBruno.QwenTTS.VoiceCloning" Version="1.11.0" ExcludeAssets="$(BuddyQwenTtsExcludeAssets)" />
+    <!-- Транзитивная зависимость только пакетов ElBruno.* — стрипается тем же
+         флагом; compile-asset остаётся для EnsureQwenAsync. -->
+    <PackageReference Include="ElBruno.HuggingFace.Downloader" Version="1.6.2" ExcludeAssets="$(BuddyQwenTtsExcludeAssets)" />
+    <PackageReference Include="TorchSharp" Version="0.105.2" />
+    <PackageReference Include="libtorch-cpu-win-x64" Version="2.7.1" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.24.4"
+                      ExcludeAssets="runtime;native;build;buildTransitive"
+                      PrivateAssets="all" />
+    <!-- Пакет — только источник dll для изолированного CUDA-контекста. -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.Gpu.Windows" Version="1.24.4"
+                      Condition="'$(BuddyQwenTtsStrip)' != 'true'"
+                      ExcludeAssets="all"
+                      GeneratePathProperty="true"
+                      PrivateAssets="all" />
+    <!-- ort-cuda\ — payload только Qwen-CUDA-контекста: со стрипом ElBruno не выкладывается. -->
+    <None Include="$(PkgMicrosoft_ML_OnnxRuntime_Gpu_Windows)\runtimes\win-x64\native\onnxruntime.dll"
+          Condition="'$(BuddyQwenTtsStrip)' != 'true' and Exists('$(PkgMicrosoft_ML_OnnxRuntime_Gpu_Windows)\runtimes\win-x64\native\onnxruntime.dll')"
+          Link="ort-cuda\onnxruntime.dll"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(PkgMicrosoft_ML_OnnxRuntime_Gpu_Windows)\runtimes\win-x64\native\onnxruntime_providers_shared.dll"
+          Condition="'$(BuddyQwenTtsStrip)' != 'true' and Exists('$(PkgMicrosoft_ML_OnnxRuntime_Gpu_Windows)\runtimes\win-x64\native\onnxruntime_providers_shared.dll')"
+          Link="ort-cuda\onnxruntime_providers_shared.dll"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(PkgMicrosoft_ML_OnnxRuntime_Gpu_Windows)\runtimes\win-x64\native\onnxruntime_providers_cuda.dll"
+          Condition="'$(BuddyQwenTtsStrip)' != 'true' and Exists('$(PkgMicrosoft_ML_OnnxRuntime_Gpu_Windows)\runtimes\win-x64\native\onnxruntime_providers_cuda.dll')"
+          Link="ort-cuda\onnxruntime_providers_cuda.dll"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

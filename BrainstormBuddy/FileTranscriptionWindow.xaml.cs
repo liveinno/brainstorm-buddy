@@ -116,14 +116,9 @@ public partial class FileTranscriptionWindow : Window
         };
     }
 
-    // Фактическая версия GigaAM, с которой будет работать файловая транскрибация:
-    // "native" → жёстко v2; "native3"/пусто → v3 при наличии файлов, иначе откат на v2
-    // (та же логика, что в App.CreateGigaamEngineForVersion — без загрузки движка).
+    // GigaAM в файловой транскрибации — только v3 (v2 удалён из кодовой базы).
     private static string GigaamVersionTag()
-    {
-        var eng = App.Current.Config.Audio.SttEngine?.ToLowerInvariant();
-        return (eng != "native" && App.Current.HasGigaamV3Model()) ? "v3" : "v2";
-    }
+        => "v3";
 
     private void UpdateEngineChip()
     {
@@ -488,6 +483,16 @@ public partial class FileTranscriptionWindow : Window
             return;
         }
 
+        // «LLM выкл» (чистый транскрибатор): саммари не запускаем — запрос в
+        // основной LLM всё равно был бы отклонён; та же подсказка, что у чата.
+        if (App.Current.Config.Ui.LlmDisabled)
+        {
+            item.ProgressText = L("L_Toast_LlmOffSummary");
+            StatusText.Text = L("L_Toast_LlmOffSummary");
+            App.Current.Notifier?.ShowInfo(L("L_Toast_LlmOff"), L("L_Toast_LlmOffSummary"));
+            return;
+        }
+
         SetBusy(true);
         item.SummaryBusy = true;
         Progress.IsIndeterminate = true;
@@ -568,8 +573,10 @@ public partial class FileTranscriptionWindow : Window
             App.Current.Notifier?.ShowInfo(L("L_FileTr_ExtractToastTitle"), L("L_FileTr_TranscribeFirstShort"));
             return;
         }
-        var dlg = new TranscriptExtractDialog(transcript) { Owner = this };
-        dlg.ShowDialog();
+        TranscriptExtractDialog.ShowFor(transcript, this, null,
+            new BrainstormBuddy.Memory.MemorySourceContext("Транскрибация файла", item.FileName,
+                item.FilePath, MessageDate: item.Record?.CreatedAt,
+                Duration: item.Record is { } record ? TimeSpan.FromSeconds(record.DurationSeconds) : null));
     }
 
     /// <summary>

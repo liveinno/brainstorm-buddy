@@ -39,7 +39,7 @@ public class OverlayScenario
     public async Task RunAsync(AppLauncher launcher, VisionClient vision, HtmlReportBuilder report)
     {
         Console.WriteLine("=== OVERLAY: looking for main window ===");
-        Window overlay = null;
+        Window? overlay = null;
         for (int i = 0; i < 10 && overlay == null; i++)
         {
             overlay = launcher.GetAllTopLevelWindows()
@@ -112,7 +112,7 @@ public class OverlayScenario
         {
             var b64 = CaptureBase64(overlay);
             var fb = await vision.AskAboutImageAsync(b64, OVERLAY_PROMPT);
-            report.AddStep("Overlay: главное окно", b64, fb);
+            report.AddStep("Overlay: главное окно", b64, fb ?? "Vision не ответил");
         }
         finally
         {

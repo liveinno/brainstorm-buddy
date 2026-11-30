@@ -79,7 +79,7 @@ public sealed class PreprocessingRecognizer : ITextRecognizer, IDisposable
         // без апскейла мажут (15,6 % против 0,0 с ×2). Поэтому апскейл делается ВТОРЫМ проходом
         // и только когда первый результат слаб: быстрый путь остаётся быстрым, трудный —
         // точным.
-        if (options.EnhanceSmallText && scale == 1 && IsWeak(result))
+        if (options.EnhanceSmallText && scale == 1 && IsWeak(result) && IsRetryUpscaleWorthIt(image))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -100,6 +100,20 @@ public sealed class PreprocessingRecognizer : ITextRecognizer, IDisposable
 
         return result;
     }
+
+    /// <summary>
+    /// Размеры исходного кадра, при которых повторный проход с ×2 апскейлом ещё
+    /// имеет смысл. На больших кадрах (FullHD 1920×1080 и больше) второй проход
+    /// строит растр ≥4–16 МП: только Lanczos-апскейл жрёт 4+ секунды (замер —
+    /// ~7 с на 8,3 МП), затем ещё столько же распознавание, а качество на
+    /// и так крупном экранном тексте не растёт. Апскейл оставляем для реально
+    /// мелких кропов/окон (меньше 1200×900), где глифы действительно мелкие.
+    /// </summary>
+    private const int RetryUpscaleMaxWidth = 1200;
+    private const int RetryUpscaleMaxHeight = 900;
+
+    private static bool IsRetryUpscaleWorthIt(PixelBuffer image)
+        => image.Width < RetryUpscaleMaxWidth && image.Height < RetryUpscaleMaxHeight;
 
     /// <summary>
     /// Конвейер ТЗ §2.3 в порядке: серый → апскейл → автоинверсия.

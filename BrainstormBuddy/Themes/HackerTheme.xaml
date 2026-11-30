@@ -68,6 +68,8 @@
     <SolidColorBrush x:Key="SuccessIconBrush" Color="#7fe0ae"/>
     <SolidColorBrush x:Key="WarnBrush" Color="#f0a860"/>
     <SolidColorBrush x:Key="ErrorBrush" Color="#e07a8a"/>
+    <SolidColorBrush x:Key="ErrorSurfaceBrush" Color="#B3392B3A"/>
+    <SolidColorBrush x:Key="ErrorOnSurfaceBrush" Color="#ffdce2"/>
     <SolidColorBrush x:Key="CloseIconBrush" Color="#e88a95"/>
     <SolidColorBrush x:Key="BoltBrush" Color="#ffd769"/>
     <SolidColorBrush x:Key="IconBrush" Color="#9fb0cc"/>
@@ -87,5 +89,9 @@
     <SolidColorBrush x:Key="MarkdownQuoteTextBrush" Color="#9fb0cc"/>
     <SolidColorBrush x:Key="MarkdownTableBorderBrush" Color="#2f3c5a"/>
     <SolidColorBrush x:Key="MarkdownTableHeaderBgBrush" Color="#1b2540"/>
+    <SolidColorBrush x:Key="MarkdownTableAltRowBgBrush" Color="#182238"/>
+    <!-- Чипы Пространств (BB-083): фон и рамка мини-бейджа space в шапке чата/окон. -->
+    <SolidColorBrush x:Key="SpaceChipBgBrush" Color="#1a2745"/>
+    <SolidColorBrush x:Key="SpaceChipBorderBrush" Color="#3d5080"/>
     <SolidColorBrush x:Key="MarkdownLinkBrush" Color="#8fa8ff"/>
 </ResourceDictionary>

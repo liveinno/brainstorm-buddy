@@ -144,6 +144,11 @@
         <Image Source="{DynamicResource BuddyV2.Icon.MicOff.Default}"/>
     </Viewbox>
 
+    <!-- Голосовой режим (шапка оверлея, VoiceWindow) -->
+    <Viewbox x:Key="IconVoice" x:Shared="False" Stretch="Uniform">
+        <Image Source="{DynamicResource BuddyV2.Icon.Waveform.Default}"/>
+    </Viewbox>
+
     <!-- «LLM выкл» (чистый транскрибатор): перечёркнутый робот; ставится RefreshLlmOffButton
          вместе с золотым IconBrush. -->
     <Viewbox x:Key="IconLlmOff" x:Shared="False" Stretch="Uniform">

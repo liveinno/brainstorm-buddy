@@ -7,7 +7,7 @@
 ; ============================================================================
 
 #define MyAppName "BrainstormBuddy"
-#define MyAppVersion "2.42.1"
+#define MyAppVersion "2.61.0"
 #define MyAppPublisher "BrainstormBuddy"
 #define MyAppExeName "BrainstormBuddy.exe"
 ; MCP-хост — отдельный stdio-процесс, который запускают внешние ИИ-агенты
@@ -73,6 +73,9 @@ ShowLanguageDialog=yes
 ; Быстрая сборка: lzma2/normal вместо max + без solid → жмётся в несколько потоков (все ядра).
 ; Инсталлятор чуть больше (~+10-15%), но сборка в разы быстрее. Для финального релиза
 ; при желании вернуть max + solid ради минимального размера.
+; 2.61.0: Qwen3-TTS (~5.6 ГБ) и ort-cuda (~277 МБ) сняты с установки — обе сборки
+; влезают в лимит одного PE .exe на Windows: DiskSpanning и внешний .bin-том
+; больше не нужны, единый Compression для Lite и Full.
 Compression=lzma2/normal
 SolidCompression=no
 LZMANumBlockThreads=4
@@ -111,13 +114,13 @@ english.CompactType=Compact installation (without Whisper/e5 — downloaded from
 russian.ModelComp=Доп. офлайн-модели: Whisper (англ. речь) + e5-эмбеддинги памяти (~1 ГБ)
 english.ModelComp=Additional offline models: Whisper (English speech) + e5 memory embeddings (~1 GB)
 #else
-russian.FullType=Установка BrainstormBuddy (GigaAM v3+v2 включены, ~1.2 ГБ)
-english.FullType=Install BrainstormBuddy (GigaAM v3+v2 included, ~1.2 GB)
+russian.FullType=Установка BrainstormBuddy (GigaAM v3 включена, ~1.2 ГБ)
+english.FullType=Install BrainstormBuddy (GigaAM v3 included, ~1.2 GB)
 #endif
 russian.CustomType=Выборочная установка
 english.CustomType=Custom installation
-russian.AppComp=Приложение BrainstormBuddy (включая модели GigaAM v3+v2)
-english.AppComp=BrainstormBuddy application (including GigaAM v3+v2 models)
+russian.AppComp=Приложение BrainstormBuddy (включая модель GigaAM v3)
+english.AppComp=BrainstormBuddy application (including GigaAM v3 model)
 russian.FfmpegComp=ffmpeg — поддержка webm/mkv/opus (иначе докачается в приложении)
 english.FfmpegComp=ffmpeg — webm/mkv/opus support (otherwise downloaded in-app)
 russian.AutostartTask=Запускать BrainstormBuddy при входе в Windows
@@ -152,7 +155,7 @@ Name: "compact"; Description: "{cm:CompactType}"
 Name: "custom";  Description: "{cm:CustomType}"; Flags: iscustom
 
 [Components]
-; "app" — фиксированная база: само приложение + ОБЯЗАТЕЛЬНЫЕ модели GigaAM v3+v2
+; "app" — фиксированная база: само приложение + ОБЯЗАТЕЛЬНАЯ модель GigaAM v3
 ; (дефолтный SttEngine=native3; качать их из настроек нельзя). Никакой тип установки
 ; не должен отдавать пользователю приложение без них. Тип "compact" объявлен только
 ; под IncludeWhisper — в Lite его имя в Types: нельзя упоминать (ISCC ошибка).
@@ -177,13 +180,14 @@ Name: "autostart";   Description: "{cm:AutostartTask}"; GroupDescription: "{cm:A
 ; сгенерит дефолты сам. Сюда попадает и THIRD-PARTY-NOTICES.txt — build-installer.sh
 ; кладёт его в publish\app-inno\ (обязательство MIT — приложить копирайты). Отдельная
 ; запись Source не использовалась: при относительном пути ISCC молча не паковал файл.
-Source: "..\..\publish\app-inno\*"; DestDir: "{app}"; Excludes: "models\*,tessdata\*,nemo-speech\*,config.json,*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: app
+Source: "..\..\publish\app-inno\*"; DestDir: "{app}"; Excludes: "models\*,tessdata\*,nemo-speech\*,browser-extension\*,ort-cuda\*,config.json,*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: app
+; Browser Relay extension (MV3, unpacked): ставится всегда в {app}\browser-extension —
+; владелец подключает его через chrome://extensions → «Загрузить распакованное».
+Source: "..\..\publish\app-inno\browser-extension\*"; DestDir: "{app}\browser-extension"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: app
 ; Офлайн-модели GigaAM — в ФИКСИРОВАННОМ компоненте "app": ставятся при ЛЮБОМ типе
 ; установки (включая compact/custom без "model"). Это обязательные файлы:
 ; дефолтный движок — v3 (Audio.SttEngine="native3"), а скачать их из приложения
 ; нельзя — без них свежая установка молча уходила бы в remote-STT.
-Source: "..\..\publish\app-inno\models\v2_ctc.onnx"; DestDir: "{app}\models"; Flags: ignoreversion; Components: app
-Source: "..\..\publish\app-inno\models\labels.json"; DestDir: "{app}\models"; Flags: ignoreversion; Components: app
 ; GigaAM v3 (v3_e2e_ctc.int8.onnx + vocab, ~215 МБ) — без skipifsourcedoesntexist:
 ; отсутствие должно ронять сборку ещё в build-installer.sh.
 Source: "..\..\publish\app-inno\models\v3_e2e_ctc.int8.onnx"; DestDir: "{app}\models"; Flags: ignoreversion; Components: app
@@ -200,10 +204,21 @@ Source: "..\..\publish\app-inno\models\Nemotron-3-Diarization.q8_0.gguf"; DestDi
 ; TesseractRecognizer ищет их только в {app}\tessdata. Из свипа исключены (см. Excludes),
 ; чтобы зависимость OCR была видна в инсталляторе явно, а не «где-то в свипе».
 Source: "..\..\publish\app-inno\tessdata\*"; DestDir: "{app}\tessdata"; Flags: ignoreversion; Components: app
+
+; Локальный TTS-каскад (голос Omni без облака). Silero v4 (~39 МБ) — в ЛЮБОЙ
+; сборке: дешёвый «голос из коробки», CPU-only. Референс-голоса (~1.3 МБ) —
+; тоже везде: нужны Qwen и при докачанном позже движке. skipifsourcedoesntexist:
+; artifacts\tts опционален — при отсутствии первый прогрев докачает модели
+; (LocalTtsModelDownloader, прогресс виден в настройках).
+Source: "..\..\publish\app-inno\models\tts\silero-v4\*"; DestDir: "{app}\models\tts\silero-v4"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: app
+Source: "..\..\publish\app-inno\models\tts\voices\*"; DestDir: "{app}\models\tts\voices"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: app
 #ifdef IncludeWhisper
 ; Whisper large-v3-turbo — только в полной «Full»-сборке (офлайн-транскрибация файлов + английский).
 Source: "..\..\publish\app-inno\models\ggml-large-v3-turbo-q5_0.bin"; DestDir: "{app}\models"; Flags: ignoreversion; Components: model
 #endif
+; 2.61.0: Qwen3-TTS 0.6B ONNX снят с рантайма и из инсталлятора (реализация
+; сохранена в репозитории для ре-энейбла; докачка в рантайме заблокирована —
+; LocalTtsManager._qwenEnabled). Веса не кладём ни в Lite, ни в Full.
 #ifdef IncludeWhisper
 ; E5-эмбеддинги памяти (multilingual-e5-small, FP32 ~470 МБ) — только в Full
 ; («память из коробки», с 2.16.0). Бандл опционален: если build-installer.sh не
@@ -406,6 +421,28 @@ begin
     Result := V;
 end;
 
+{ Имя легаси-тестового каталога (инцидент 2026-11-22): такой путь не должен
+  предлагаться как дефолт ни при установке, ни при обновлении. }
+function IsLegacyBbtestDir(const S: String): Boolean;
+var P: String;
+begin
+  P := Uppercase(RemoveBackslashUnlessRoot(Trim(S)));
+  Result := (Pos('\BBTEST', P) > 0) or (P = 'BBTEST') or (Copy(P, Length(P) - 5, 6) = 'BBTEST');
+end;
+
+procedure ClearLegacyBbtestDir;
+var Saved: String;
+begin
+  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppGuid}_is1',
+       'Inno Setup: Data Directory', Saved) and IsLegacyBbtestDir(Saved) then
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppGuid}_is1',
+      'Inno Setup: Data Directory');
+  if RegQueryStringValue(HKLM, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppGuid}_is1',
+       'Inno Setup: Data Directory', Saved) and IsLegacyBbtestDir(Saved) then
+    RegDeleteValue(HKLM, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppGuid}_is1',
+      'Inno Setup: Data Directory');
+end;
+
 { Умное поведение при повторном запуске: обновление / переустановка / попытка даунгрейда. }
 function InitializeSetup(): Boolean;
 var Cmp: Integer;
@@ -421,6 +458,11 @@ begin
     Exit;
   end;
   PrevVersion := GetInstalledVersion();
+  { Инцидент 2026-11-22 («bbtest»): тестовая установка оставила прежний каталог
+    в реестре, а UsePreviousAppDir=yes навязывал его как дефолт. Если сохранённый
+    Inno-каталог содержит «bbtest» — стираем ключ: мастер и апгрейд получат
+    DefaultDirName. Любой другой прежний путь сохраняем (in-place — норма). }
+  ClearLegacyBbtestDir;
   if PrevVersion = '' then Exit;   { чистая установка — обычный мастер }
 
   Cmp := CompareVer('{#MyAppVersion}', PrevVersion);
@@ -456,6 +498,10 @@ end;
 { Создаём страницу выбора судьбы старого конфига (показывается только если он есть). }
 procedure InitializeWizard();
 begin
+  { Подстраховка: если движок успел прочитать легаси bbtest-путь до удаления
+    ключа (InitializeSetup), поле каталога возвращаем на дефолт. }
+  if IsLegacyBbtestDir(WizardForm.DirEdit.Text) then
+    WizardForm.DirEdit.Text := ExpandConstant('{autopf}\{#MyAppName}');
   OldConfigPath := ExpandConstant('{userappdata}\{#MyAppName}\config.json');
   ConfigResetPage := CreateInputOptionPage(wpSelectDir,
     'Настройки предыдущей версии',

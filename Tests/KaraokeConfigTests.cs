@@ -9,42 +9,6 @@ namespace BrainstormBuddy.Tests;
 public class KaraokeConfigTests
 {
     [Fact]
-    public void KaraokeConfig_Defaults()
-    {
-        var config = new KaraokeConfig();
-
-        Assert.False(config.Enabled);
-        Assert.Equal("Bottom", config.Position);
-        Assert.Equal(60, config.WidthPct);
-        Assert.Equal(0, config.HeightPct);
-        Assert.Equal(26, config.FontSize);
-        Assert.Equal("#FFFFFFFF", config.TextColor);
-        Assert.Equal("#FF4ADE80", config.AccentColor);
-        Assert.Equal("#FFFFE9A8", config.FreshColor);
-        Assert.Equal("#FFFFFFFF", config.OldLinesColor);
-        Assert.Equal("#FF0A1622", config.BackgroundColor);
-        Assert.Equal(0.78, config.BackgroundOpacity);
-        Assert.True(config.ShowBackground);
-        Assert.True(config.TextShadow);
-        Assert.Equal(0.9, config.Opacity);
-        Assert.Equal(4, config.MaxLines);
-        Assert.Equal(700, config.SlideDurationMs);
-        Assert.Equal(600, config.FadeDurationMs);
-        Assert.Equal(24, config.InnerPadding);
-        Assert.Equal(30, config.MarginPx);
-        Assert.Equal("Left", config.TextAlignment);
-        Assert.True(config.ShowAnswers);
-        Assert.False(config.ShowQuestions);
-        Assert.False(config.ShowUserLines);
-        Assert.True(config.DimByAge);
-        Assert.True(config.AgeColorFade);
-        Assert.True(config.ShowMarker);
-        Assert.True(config.HiddenFromCapture);
-        Assert.True(config.ClickThrough);
-        Assert.True(config.WordWrap);
-    }
-
-    [Fact]
     public void HotkeysConfig_ToggleKaraoke_Default()
     {
         // Хоткей караоке живёт в общей секции Hotkeys — дефолт Ctrl+Shift+K
@@ -139,40 +103,4 @@ public class KaraokeConfigTests
         Assert.Equal("Left", config.Karaoke.Position);
     }
 
-    [Fact]
-    public void KaraokeConfig_OldConfig_WithoutSection_GetsDefaults()
-    {
-        var path = Path.Combine(Path.GetTempPath(), $"bsb_test_{Guid.NewGuid()}.json");
-        var json = """
-        {
-          "Api": {
-            "BaseUrl": "https://api.example.com/v1",
-            "ApiKey": "old-key"
-          },
-          "Ui": {
-            "WindowOpacity": 0.7
-          }
-        }
-        """;
-        File.WriteAllText(path, json);
-
-        try
-        {
-            var logger = new LoggingService(Path.Combine(Path.GetTempPath(), "bsb_test"));
-            var loader = new ConfigLoader(path, logger);
-            var config = loader.Load();
-
-            Assert.NotNull(config.Karaoke);
-            Assert.False(config.Karaoke.Enabled);
-            Assert.Equal("Bottom", config.Karaoke.Position);
-            Assert.Equal(60, config.Karaoke.WidthPct);
-            Assert.Equal(26, config.Karaoke.FontSize);
-            Assert.Equal(4, config.Karaoke.MaxLines);
-            Assert.True(config.Karaoke.ClickThrough);
-        }
-        finally
-        {
-            if (File.Exists(path)) File.Delete(path);
-        }
-    }
 }

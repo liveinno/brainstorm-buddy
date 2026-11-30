@@ -49,6 +49,7 @@ public sealed class AttachmentFactExtractor
     private readonly Func<int>? _maxTokensSource;
     private readonly Func<int>? _maxTotalCharsSource;
     private readonly Func<string>? _intensitySource;
+    private readonly Func<long?>? _activeProjectSource;
     /// <summary>Внешний учёт расхода фонового извлечения (§8.1): один вызов на
     /// реальный LLM-запрос. Null → счётчик токенов не ведётся.</summary>
     private readonly Action<AskResult>? _onUsage;
@@ -70,7 +71,7 @@ public sealed class AttachmentFactExtractor
         LoggingService? logger = null, Func<string?>? rulesSource = null,
         MemoryConsolidator? consolidator = null, Func<int>? maxTokensSource = null,
         Func<int>? maxTotalCharsSource = null, Func<string>? intensitySource = null,
-        Action<AskResult>? onUsage = null)
+        Action<AskResult>? onUsage = null, Func<long?>? activeProjectSource = null)
     {
         _api = api ?? throw new ArgumentNullException(nameof(api));
         _store = store ?? throw new ArgumentNullException(nameof(store));
@@ -81,6 +82,7 @@ public sealed class AttachmentFactExtractor
         _maxTotalCharsSource = maxTotalCharsSource;
         _intensitySource = intensitySource;
         _onUsage = onUsage;
+        _activeProjectSource = activeProjectSource;
     }
 
     /// <summary>
@@ -174,7 +176,7 @@ public sealed class AttachmentFactExtractor
             var intensity = _intensitySource?.Invoke();
             var forcePending = string.Equals(reviewMode ?? job.VerifyMode, "review",
                 StringComparison.OrdinalIgnoreCase);
-            var writer = new MemoryWriter(_store, _log, _consolidator);
+            var writer = new MemoryWriter(_store, _log, _consolidator, _activeProjectSource);
 
             for (var i = startIndex; i < plan.Count; i++)
             {

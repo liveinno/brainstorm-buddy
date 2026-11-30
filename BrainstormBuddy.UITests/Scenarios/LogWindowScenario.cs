@@ -27,7 +27,7 @@ public class LogWindowScenario
         
         Thread.Sleep(2000);
 
-        Window logWindow = null;
+        Window? logWindow = null;
         var windows = launcher.GetAllTopLevelWindows();
         foreach (var win in windows)
         {
@@ -51,7 +51,7 @@ public class LogWindowScenario
         var base64 = CaptureBase64(logWindow);
         Console.WriteLine("Sending LogWindow screenshot to Vision API...");
         var fb = await vision.AskAboutImageAsync(base64, UI_CHECK_PROMPT + "Это окно логов (LogWindow). Видны ли иконки на кнопках 'Очистить', 'Копировать', 'Открыть папку' внизу? Выглядят ли они ровно и отцентрированно? Как выглядят чекбоксы 'Автопрокрутка' и 'Пауза' с иконками сверху?");
-        report.AddStep("LogWindow", base64, fb);
+        report.AddStep("LogWindow", base64, fb ?? "Vision не ответил");
 
         Keyboard.Press(VirtualKeyShort.ALT);
         Keyboard.Type(VirtualKeyShort.F4);

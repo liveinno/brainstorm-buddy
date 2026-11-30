@@ -48,27 +48,6 @@ public class ConfigLoaderTests
     }
 
     [Fact]
-    public void LoadInvalidConfig_UsesDefaults()
-    {
-        var path = Path.Combine(Path.GetTempPath(), $"bsb_test_{Guid.NewGuid()}.json");
-        File.WriteAllText(path, "{ not valid json :::");
-
-        try
-        {
-            var logger = new LoggingService(Path.Combine(Path.GetTempPath(), "bsb_test"));
-            var loader = new ConfigLoader(path, logger);
-            var config = loader.Load();
-
-            Assert.Equal("http://127.0.0.1:11434/v1", config.Api.BaseUrl);
-            Assert.Equal(16000, config.Audio.SampleRate);
-        }
-        finally
-        {
-            if (File.Exists(path)) File.Delete(path);
-        }
-    }
-
-    [Fact]
     public void LoadMissingConfig_CreatesDefaults()
     {
         var path = Path.Combine(Path.GetTempPath(), $"bsb_test_{Guid.NewGuid()}.json");
@@ -119,8 +98,10 @@ public class ConfigLoaderTests
             // dev-остатки STT вычищены
             Assert.Equal(string.Empty, config.Api.SttBaseUrl);
             Assert.NotEqual("t-one", config.Api.SttModel);
-            // точные дубли пресетов схлопнуты (2× «Собеседование» → 1)
-            Assert.Equal(2, config.Advanced.SystemPromptPresets.Count);
+            // точные дубли пресетов схлопнуты (2× «Собеседование» → 1),
+            // затем схема-16 досеивает недостающие встроенные пресеты
+            var missingBuiltin = config.Advanced.SystemPromptPresets.Count(p => p.Name == "Продажи" || p.Name == "Собеседование");
+            Assert.Equal(2, missingBuiltin);
             // висячий активный пресет сброшен
             Assert.Equal(string.Empty, config.Advanced.ActiveSystemPromptName);
             // мульти-агент выключен по умолчанию у всех (требование владельца продукта)

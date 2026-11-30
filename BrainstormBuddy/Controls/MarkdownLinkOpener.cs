@@ -5,14 +5,21 @@ namespace BrainstormBuddy;
 
 /// <summary>Открытие ссылок из markdown-текста. Общий помощник для окон
 /// (история встреч, «Спросить память», транскрибация файлов, оверлей):
-/// открываем только безопасные схемы (http/https/mailto) и только по явному
-/// клику пользователя — сам компонент никаких схем не исполняет.</summary>
+/// открываем http/https/mailto и внутренние ссылки настроек только по явному
+/// клику пользователя. Внутренние ссылки не передаём оболочке ОС.</summary>
 internal static class MarkdownLinkOpener
 {
     public static void Open(string? url)
     {
         if (string.IsNullOrWhiteSpace(url)) return;
         if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)) return;
+        if (uri.Scheme == "buddy" && uri.Host == "settings")
+        {
+            var setting = SettingsCatalog.Resolve(Uri.UnescapeDataString(uri.AbsolutePath.Trim('/')));
+            if (setting != null)
+                App.Current.OpenSettingsAndHighlight(setting.Id);
+            return;
+        }
         if (uri.Scheme is not ("http" or "https" or "mailto")) return;
         try
         {

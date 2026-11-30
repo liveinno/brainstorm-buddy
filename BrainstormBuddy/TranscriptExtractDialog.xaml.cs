@@ -6,17 +6,27 @@ using BrainstormBuddy.Memory.Extraction;
 
 namespace BrainstormBuddy;
 
-/// <summary>
-/// Диалог «Извлечь в память» из окна файловой транскрибации: правила извлечения
-/// (необязательные, запоминаются в Config.Memory.TranscriptExtractRules) ->
-/// TranscriptFactExtractor.ExtractAsync (чанкинг всего транскрипта, прогресс по
-/// частям) -> список директив с чекбоксами -> TranscriptFactSaver.SaveAsync
-/// (идемпотентно, привязка к исходной встрече) -> тост + AppMessageBox.
-/// Память выключена (MemoryStore == null / Config.Memory.Enabled == false) -
-/// показывает заглушку вместо запуска, не падает.
-/// </summary>
+/// <summary>Немодальное извлечение памяти с привязкой к выбранному источнику.</summary>
 public partial class TranscriptExtractDialog : Window
 {
+    private static readonly Dictionary<Window, TranscriptExtractDialog> _openByOwner = new();
+
+    public static TranscriptExtractDialog ShowFor(string transcript, Window owner,
+        MemoryMeeting? sourceMeeting, MemorySourceContext source)
+    {
+        if (_openByOwner.TryGetValue(owner, out var existing))
+        {
+            if (existing.WindowState == WindowState.Minimized)
+                existing.WindowState = WindowState.Normal;
+            existing.Activate();
+            return existing;
+        }
+        var dialog = new TranscriptExtractDialog(transcript, sourceMeeting, source) { Owner = owner };
+        _openByOwner.Add(owner, dialog);
+        dialog.Closed += (_, _) => _openByOwner.Remove(owner);
+        dialog.Show();
+        return dialog;
+    }
     /// <summary>Строка списка: директива + галочка «сохранять».</summary>
     public sealed class FactRow
     {
@@ -26,7 +36,8 @@ public partial class TranscriptExtractDialog : Window
     }
 
     private readonly string _transcript;
-    private readonly long? _meetingId;
+    private readonly MemoryMeeting? _sourceMeeting;
+    private readonly MemorySourceContext _source;
     private readonly ObservableCollection<FactRow> _facts = new();
     private CancellationTokenSource? _cts;
 
@@ -53,13 +64,12 @@ public partial class TranscriptExtractDialog : Window
     private string T(string key, string ruFallback) => TryFindResource(key) as string ?? ruFallback;
     private bool _busy;
 
-    public TranscriptExtractDialog(string transcript)
+    private TranscriptExtractDialog(string transcript, MemoryMeeting? sourceMeeting, MemorySourceContext source)
     {
         InitializeComponent();
         _transcript = transcript;
-        // Факты привязываются к встрече, открытой в момент извлечения, а не к той,
-        // что случайно станет активной к моменту «Сохранить» (спека §6).
-        _meetingId = App.Current.CurrentMeetingId;
+        _sourceMeeting = sourceMeeting;
+        _source = source;
         FactsList.ItemsSource = _facts;
         RulesBox.Text = App.Current.Config.Memory.TranscriptExtractRules ?? "";
         UpdateRulesHint();
@@ -118,9 +128,22 @@ public partial class TranscriptExtractDialog : Window
     // Canceled без внешней отмены = таймаут запроса -> понятная ошибка части.
     private static async Task<string> CallLlmAsync(string prompt, CancellationToken ct)
     {
-        var r = await App.Current.ApiClient.AskAsync(
+        // Клиент извлечения — уже сконфигурированный memory-клиент, если он
+        // доступен по текущему API; сейчас из диалога доступен только основной
+        // (поле _memoryApi в App — private, новый клиент здесь не создаём).
+        var client = App.Current.ApiClient;
+        var isMain = ReferenceEquals(client, App.Current.ApiClient);
+        // «LLM выкл» (чистый транскрибатор) — только для основной LLM: запрос в
+        // модель не уходит, часть честно падает с понятной причиной («Повторить
+        // ошибки» остаётся). Отдельную memory-модель этот флаг не касается.
+        if (isMain && App.Current.Config.Ui.LlmDisabled)
+            throw new InvalidOperationException(App.TT("L_LlmDisabledMark", "LLM выключен"));
+        var r = await client.AskAsync(
             "Извлеки факты из транскрибации по инструкциям выше.",
-            prompt, App.Current.Config.Memory.ExtractMaxTokens, new List<ChatMessage>(), ct,
+            // Клауза голосового режима — только основной LLM (как в AskMemoryWindow);
+            // dedicated memory-клиент контекст чат-сессии не получает.
+            isMain ? App.Current.ApplyVoiceSessionContextToPrompt(prompt) : prompt,
+            App.Current.Config.Memory.ExtractMaxTokens, new List<ChatMessage>(), ct,
             background: true, requestTimeout: PartTimeout);
         if (r.Canceled)
         {
@@ -339,8 +362,25 @@ public partial class TranscriptExtractDialog : Window
         var ct = _cts.Token;
         try
         {
-            // Идемпотентно: дубли по тексту отсекаются внутри сейвера; встреча - исходная.
-            var result = await TranscriptFactSaver.SaveAsync(store, selected, _meetingId, ct);
+            // SQLite и подготовка записей не удерживают UI. Источник фиксируется
+            // при открытии окна; переключение активного чата его не меняет.
+            var result = await Task.Run(async () =>
+            {
+                long? meetingId = _sourceMeeting?.Id is > 0 ? _sourceMeeting.Id : null;
+                if (meetingId == null && _sourceMeeting != null)
+                {
+                    var existing = store.ListMeetings(limit: int.MaxValue).FirstOrDefault(m =>
+                        string.Equals(m.JournalPath, _sourceMeeting.JournalPath, StringComparison.OrdinalIgnoreCase));
+                    meetingId = existing?.Id ?? store.UpsertMeeting(_sourceMeeting);
+                }
+                var previous = MemoryWriter.CurrentSourceContext.Value;
+                MemoryWriter.CurrentSourceContext.Value = _source;
+                try
+                {
+                    return await TranscriptFactSaver.SaveAsync(store, selected, meetingId, ct).ConfigureAwait(false);
+                }
+                finally { MemoryWriter.CurrentSourceContext.Value = previous; }
+            }, ct);
             if (result.Added > 0)
             {
                 App.Current.ShowMemoryAddedToast(new List<string> { string.Format(L("L_Extr_SavedFmt"), result.Added) });
@@ -350,7 +390,9 @@ public partial class TranscriptExtractDialog : Window
                         : "");
                 AppMessageBox.Show(this, StateText.Text, L("L_Extr_MsgTitle"),
                     MessageBoxButton.OK, MessageBoxImage.Information);
-                DialogResult = true;
+                // Немодальное окно: после сохранения просто закрываемся
+                // (DialogResult существует только у ShowDialog-окон).
+                Close();
             }
             else
             {
@@ -374,10 +416,20 @@ public partial class TranscriptExtractDialog : Window
         }
     }
 
-    // Человекочитаемая строка кандидата в списке (с таймкодом-якорем части, если есть).
-    private string Describe(FactCandidate c) =>
-        (c.TimeAnchor != null ? $"[≈{c.TimeAnchor}] " : "") + "＋ " + c.Directive.Old;
-
+    // Человекочитаемая строка кандидата в списке (таймкод-якорь части, если есть).
+    private static string Describe(FactCandidate c)
+    {
+        var sb = new System.Text.StringBuilder(c.Directive.Old.Length + 24);
+        if (!string.IsNullOrWhiteSpace(c.Directive.Type) &&
+            !string.Equals(c.Directive.Type, "fact", StringComparison.OrdinalIgnoreCase))
+        {
+            sb.Append('[').Append(c.Directive.Type.Trim()).Append("] ");
+        }
+        if (!string.IsNullOrWhiteSpace(c.Directive.Person))
+            sb.Append('(').Append(c.Directive.Person.Trim()).Append(") ");
+        sb.Append(c.Directive.Old);
+        return (c.TimeAnchor != null ? $"[{c.TimeAnchor}] " : "") + sb;
+    }
     protected override void OnClosed(EventArgs e)
     {
         try { _cts?.Cancel(); } catch { /* уже закрыто */ }

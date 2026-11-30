@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace BrainstormBuddy.Memory.Extraction;
 
 /// <summary>
@@ -7,9 +9,27 @@ namespace BrainstormBuddy.Memory.Extraction;
 /// </summary>
 public static class MemoryPrompts
 {
-    /// <summary>Версия промпта/JSON-схемы. Сохранять в metadata job/result.
-    /// v2 (аудит 2026-10-15, §6.4): добавлена клауза интенсивности извлечения.</summary>
-    public const int PromptVersion = 2;
+    /// <summary>Версия промпта/JSON-схемы. Сохранять в метадата job/result.
+    /// v2 (аудит 2026-10-15, §6.4): добавлена клауза интенсивности извлечения.
+    /// v3 (BB-085): правило канонического имени человека — без глаголов в имени.
+    /// v5 (2.59): единые типы, статусы и независимые связи человека и сферы.</summary>
+    public const int PromptVersion = 5;
+
+    public const string MetadataRules =
+        "\nМЕТАДАННЫЕ ПАМЯТИ:\n" +
+        "Для каждой записи выбирай точный type: decision — принятое решение; action_item — действие или обязательство; " +
+        "deadline — срок; open_question — нерешённый вопрос; risk — риск; idea — предложение; " +
+        "preference — предпочтение; constraint — ограничение; correction — исправление; " +
+        "person — сведения о человеке; project — сведения о проекте; fact — остальные утверждения. " +
+        "Не записывай все элементы как fact.\n" +
+        "Укажи status: active — актуальное; pending — требует проверки; superseded — явно заменено; " +
+        "invalidated — явно опровергнуто или отменено. Не объявляй вопрос решённым без подтверждения.\n" +
+        "person — каноническое имя человека без глаголов и ролей; если человек не назван, пропусти person. " +
+        "Связь с человеком не заменяет сферу. space — существующая сфера по смыслу записи; " +
+        "если другая сфера не указана, используй сферу текущего треда или встречи. Не создавай названия сфер.\n" +
+        "Передавай эти поля инструменту сохранения. В директивах используй атрибуты: " +
+        "[[MEMORY_ADD type=\"idea\" status=\"active\" space=\"Работа\"]]текст[[/MEMORY_ADD]]. " +
+        "Атрибуты type, status, person и space поддерживаются также в MEMORY_UPDATE.\n";
 
     /// <summary>
     /// Извлечение: краткое саммари встречи + массив memories по строгой JSON-схеме.
@@ -27,12 +47,15 @@ public static class MemoryPrompts
         "    {\n" +
         "      \"type\": \"decision|action_item|deadline|open_question|risk|idea|preference|" +
         "constraint|correction|person|project|fact\",\n" +
+        "      \"status\": \"active|pending|superseded|invalidated\",\n" +
         "      \"content\": \"одно конкретное утверждение\",\n" +
         "      \"importance\": 0.0-1.0,\n" +
         "      \"confidence\": 0.0-1.0,\n" +
         "      \"speakerId\": \"S1 (если понятно, кто сказал/принял, иначе null)\",\n" +
         "      \"sourceStartMs\": 0,\n" +
-        "      \"sourceEndMs\": 0\n" +
+        "      \"sourceEndMs\": 0,\n" +
+        "      \"person\": \"каноническое имя человека, которого касается факт — ТОЛЬКО если факт именно о человеке, иначе null\",\n" +
+        "      \"space\": \"название сферы жизни/проекта («Здоровье», «Работа», «Хобби», «Финансы», «Дом», «Отношения» или пользовательский проект) — ТОЛЬКО если факт явно относится к ней, иначе null\"\n" +
         "    }\n" +
         "  ]\n" +
         "}\n\n" +
@@ -51,7 +74,45 @@ public static class MemoryPrompts
         "confidence — насколько транскрипт однозначно его подтверждает.\n" +
         "6. Каждый content — атомарное самодостаточное утверждение, понятное без контекста " +
         "встречи (вместо «он» — роль/имя, если известно).\n" +
-        "7. Если извлекать нечего — верни пустой массив memories, summary всё равно заполни.";
+        "7. Имя человека — это ТОЛЬКО каноническое «Имя Фамилия» (или «Имя», " +
+        "если фамилия не названа). ЗАПРЕЩЕНО приписывать к имени действия и " +
+        "глаголы: не «Есения заявила» и не «Yesenia Romanova хочет», а " +
+        "«Есения Романова: заявила, что…» — действие отделяй от имени " +
+        "двоеточием или переноси в суть факта. Одного и того же человека всегда " +
+        "называй одинаково, тем написанием, которым он представлен/назван.\n" +
+        "8. Поле person заполняй ТОЛЬКО для фактов о конкретном человеке " +
+        "(type=person или факт напрямую описывает его). Поле space заполняй " +
+        "по смыслу записи; если другая сфера не определена, используй сферу встречи. " +
+        "Оба поля — существующие имена, не придумывай новые сферы.\n" +
+        "9. Если извлекать нечего — верни пустой массив memories, summary всё равно заполни.\n" +
+        MetadataRules;
+
+    /// <summary>
+    /// Живой список существующих сфер для prompt извлечения (#19/#20): LLM
+    /// видит реальные имена пространств и сферу текущей встречи — значение
+    /// «space» становится достоверным существующим именем, а не выдуманным.
+    /// </summary>
+    /// <param name="spaces">Имена не-архивных пространств (ListProjects).</param>
+    /// <param name="currentSpace">Имя сферы встречи (её проект) — подсказка
+    /// «иначе null» в схеме: пустой space трактуется как сфера встречи.</param>
+    public static string SpaceListBlock(IReadOnlyList<string> spaces, string? currentSpace)
+    {
+        var sb = new StringBuilder("\nСУЩЕСТВУЮЩИЕ СФЕРЫ (выбирай значение space ТОЛЬКО из этого списка):\n");
+        if (spaces.Count == 0)
+        {
+            sb.Append("(пространств нет — поле space оставляй null)\n");
+        }
+        else
+        {
+            foreach (var s in spaces) sb.Append("- ").Append(s).Append('\n');
+        }
+        if (!string.IsNullOrWhiteSpace(currentSpace))
+            sb.Append("Сфера текущей встречи: ").Append(currentSpace.Trim())
+              .Append(" — подставляй её, когда другая сфера по смыслу не определена.\n");
+        else
+            sb.Append("У встречи нет проекта-сферы: если другая сфера не определена, оставляй space = null.\n");
+        return sb.ToString();
+    }
 
 
     /// <summary>
@@ -142,7 +203,7 @@ public static class MemoryPrompts
     public const string Repair =
         "Ответ на прошлое сообщение должен был быть JSON по схеме extraction " +
         "(поля \"summary\" и \"memories\": type, content, importance, confidence, " +
-        "speakerId, sourceStartMs, sourceEndMs), но он сломан. " +
+        "speakerId, sourceStartMs, sourceEndMs, person, space, status), но он сломан. " +
         "Исправь его и верни ТОЛЬКО валидный JSON по той же схеме — без markdown, " +
         "без пояснений, без обрамления в ```. Не меняй смысл и не добавляй новых фактов.";
 }

@@ -69,7 +69,37 @@ public sealed class MeetingContextState
     public bool EarlyContextDropped { get; set; }
     /// <summary>Идёт ли сейчас фоновая сводка (не более 1 задания на встречу).</summary>
     [System.Text.Json.Serialization.JsonIgnore] public bool SummaryInFlight { get; set; }
+    /// <summary>Полный счётчик сообщений текущей встречи (архив + хвост).
+    /// Персистится: после рестарта нумерация продолжается с N+1, а read/search
+    /// честно видят суммарную длину чата, даже если загружен только хвост.</summary>
+    public int TotalMessages { get; set; }
+    /// <summary>Абсолютный индекс (1-based) последнего сообщения, покрытого
+    /// RollingSummary; 0 — сводка ещё ничего не покрыла.</summary>
+    public int SummarizedThroughIndex { get; set; }
+    /// <summary>Якорь начала чата: краткое превью самого первого сообщения
+    /// встречи (~300 симв.) — переживает любое сжатие и рестарт.</summary>
+    public string? FirstMessagePreview { get; set; }
+    /// <summary>UTC-метка (unix ms) первого сообщения встречи.</summary>
+    public long? FirstMessageUnixMs { get; set; }
 }
+
+/// <summary>Неизменяемая запись полного архива текущего чата: каждое сообщение
+/// встречи с абсолютным номером (1..N), меткой времени, ролью, ПОЛНЫМ текстом и
+/// признаком вложений. Архив не усекается при compaction — он живёт вне
+/// дословного хвоста и сбрасывается только вместе со встречей (Reset).</summary>
+public sealed record MeetingArchiveEntry(
+    /// <summary>Абсолютный номер сообщения в чате (1-based, монотонно 1..N).</summary>
+    int Index,
+    /// <summary>user / assistant / system / tool.</summary>
+    string Role,
+    /// <summary>UTC-метка в unix ms; null — время неизвестно (восстановленный хвост).</summary>
+    long? TimestampUnixMs,
+    /// <summary>Полный текст сообщения (никогда не урезается).</summary>
+    string Content,
+    /// <summary>Есть ли изображения/вложения.</summary>
+    bool HasAttachments,
+    /// <summary>Имена файлов вложений (для сниппетов/вех).</summary>
+    string[] AttachmentNames);
 
 /// <summary>План входного контекста для одного LLM-запроса.</summary>
 public sealed record ContextPlan(
@@ -110,8 +140,38 @@ public sealed class MeetingContextManager
 
     private readonly object _lock = new();
     private readonly List<ChatMessage> _tail = new();
+    // BB-2.56: полный неизменяемый архив ТЕКУЩЕГО чата (#1..#N). Не усекается
+    // при compaction/trimming — это почтовый ящик для chat_* инструментов и
+    // якорь «первого сообщения» анти-галлюцинационного баннера.
+    private readonly List<MeetingArchiveEntry> _archive = new();
     private readonly string? _meetingKey;
     private MeetingContextState _state;
+    // Сколько сообщений до загруженного архива (после Restore — только хвост
+    // журнала в памяти, префикс живёт в jsonl). Номера продолжаются с N+1.
+    private int _archiveBase;
+    // Абсолютный индекс последнего сообщения, покрытого RollingSummary.
+    private int _summarizedThrough;
+    // Абсолютный индекс первого сообщения последнего собранного дословного
+    // окна (из BuildPlan); 0 — окна ещё не было.
+    private int _lastWindowFrom;
+
+    /// <summary>Приложить сообщение к полному архиву (вызывается только под _lock).</summary>
+    private void ArchiveAppend(ChatMessage m)
+    {
+        var names = m.Images is { Count: > 0 } imgs
+            ? imgs.Select(i => i.FileName).ToArray()
+            : Array.Empty<string>();
+        _archive.Add(new MeetingArchiveEntry(
+            _archiveBase + _archive.Count + 1,
+            m.Role,
+            m.Timestamp,
+            m.Content ?? "",
+            names.Length > 0,
+            names));
+        _state.FirstMessagePreview ??=
+            ((m.Content ?? "").Length <= 300 ? m.Content ?? "" : (m.Content ?? "")[..300]);
+        _state.FirstMessageUnixMs ??= m.Timestamp;
+    }
 
     public MeetingContextManager(string? meetingKey = null, MeetingContextState? restored = null)
     {
@@ -125,10 +185,14 @@ public sealed class MeetingContextManager
     /// <summary>Добавить завершённую пару (вопрос+ответ) в хвост встречи.</summary>
     public void AddPair(string userText, string answerText)
     {
+        var user = ChatMessage.User(userText);
+        var assistant = ChatMessage.Assistant(answerText);
         lock (_lock)
         {
-            _tail.Add(ChatMessage.User(userText));
-            _tail.Add(ChatMessage.Assistant(answerText));
+            _tail.Add(user);
+            _tail.Add(assistant);
+            ArchiveAppend(user);
+            ArchiveAppend(assistant);
             _state.PairsSinceSummary++;
         }
     }
@@ -137,10 +201,13 @@ public sealed class MeetingContextManager
     /// в хвосте встречи живут ссылки, payload резолвится при отправке).</summary>
     public void AddPair(ChatMessage user, string answerText)
     {
+        var assistant = ChatMessage.Assistant(answerText);
         lock (_lock)
         {
             _tail.Add(user);
-            _tail.Add(ChatMessage.Assistant(answerText));
+            _tail.Add(assistant);
+            ArchiveAppend(user);
+            ArchiveAppend(assistant);
             _state.PairsSinceSummary++;
         }
     }
@@ -160,17 +227,36 @@ public sealed class MeetingContextManager
 
         lock (_lock)
         {
-            var summary = _state.RollingSummary;
-            var summaryTokens = ContextBudgetResolver.EstimateTokens(summary);
+            var totalMessages = _archiveBase + _archive.Count;
+            var capacity = budget - reserve - fixedTokens;
+            // Пробный прогон без summary-токенов — нужен только для границ окна;
+            // реальный capacity вычитаем уже после сборки баннера покрытия.
+            var tail = TakeTailWithin(capacity);
+            _lastWindowFrom = totalMessages - tail.Count + 1;
+            var coverage = ContextSummarizer.BuildCoverageBlock(
+                totalMessages,
+                _lastWindowFrom,
+                _archive.Count > 0 ? _archive.Count - tail.Count : 0,
+                _summarizedThrough,
+                _state.RollingSummary,
+                _state.FirstMessagePreview,
+                _state.FirstMessageUnixMs,
+                _archiveBase,
+                _state.EarlyContextDropped);
+            // Баннер покрытия ПОЛНОСТЬЮ заменяет голую сводку в system-блоке:
+            // модель видит «видишь #K..#N из N» вместо ложного «вижу всё».
+            var summaryBlock = coverage ?? _state.RollingSummary;
+            var summaryTokens = ContextBudgetResolver.EstimateTokens(summaryBlock);
             // Хвост: последние сообщения, но не меньше VerbatimTailPairs*2
             // (пока они покрыты сводкой — дословный хвост только сверх покрытого).
-            int capacity = budget - reserve - fixedTokens - summaryTokens;
-            var tail = TakeTailWithin(capacity);
+            capacity = budget - reserve - fixedTokens - summaryTokens;
+            tail = TakeTailWithin(capacity);
+            _lastWindowFrom = totalMessages - tail.Count + 1;
             var estimated = fixedTokens + summaryTokens + Estimate(tail);
             // Триггер фоновой сводки: заполнение >60% ИЛИ непокрытые пары хвоста
             // сами не влезают в бюджет — сворачиваем старое заранее.
             var schedule = ShouldSummarize(estimated, budget);
-            return new ContextPlan(summary, tail, estimated, budget, schedule);
+            return new ContextPlan(summaryBlock, tail, estimated, budget, schedule);
         }
     }
 
@@ -218,6 +304,12 @@ public sealed class MeetingContextManager
                 _tail.RemoveRange(0, drop);
                 _coveredFrontMsgs = 0;
             }
+            // Абсолютная граница сводки: _tail — суффикс _archive, значит
+            // последнее удалённое сообщение = конец архива минус живой хвост.
+            _summarizedThrough = Math.Max(_summarizedThrough,
+                _archiveBase + _archive.Count - _tail.Count);
+            _state.SummarizedThroughIndex = _summarizedThrough;
+            _state.SummaryCoveredPairs += Math.Max(0, coveredPairs);
             // Сводка покрыла ранний контекст → «недоступной» части больше нет.
             _state.EarlyContextDropped = false;
         }
@@ -242,10 +334,22 @@ public sealed class MeetingContextManager
         {
             if (state != null) _state = state;
             _tail.Clear();
+            _archive.Clear();
+            _summarizedThrough = Math.Max(0, _state.SummarizedThroughIndex);
+            _lastWindowFrom = 0;
+            // Нумерация продолжается: в память загружается только дословный
+            // хвост журнала, а TotalMessages в state — полная длина прошлой
+            // сессии. Префикс остаётся в jsonl-журнале; инструменты честно
+            // показывают «загружено X из N».
+            _archiveBase = Math.Max(0, _state.TotalMessages - tailPairs.Count * 2);
             foreach (var (q, a) in tailPairs)
             {
-                _tail.Add(ChatMessage.User(q));
-                _tail.Add(ChatMessage.Assistant(a));
+                var user = new ChatMessage("user", q, null);
+                var assistant = new ChatMessage("assistant", a, null);
+                _tail.Add(user);
+                _tail.Add(assistant);
+                ArchiveAppend(user);
+                ArchiveAppend(assistant);
             }
             // Восстановленный хвост не считаем «новыми парами» — иначе первая
             // же пара после рестарта триггered бы сводку по старому материалу.
@@ -267,6 +371,10 @@ public sealed class MeetingContextManager
         lock (_lock)
         {
             _tail.Clear();
+            _archive.Clear();
+            _archiveBase = 0;
+            _summarizedThrough = 0;
+            _lastWindowFrom = 0;
             _coveredFrontMsgs = 0;
             _state = new MeetingContextState();
         }
@@ -346,6 +454,50 @@ public sealed class MeetingContextManager
         return s;
     }
 
+    // ===== BB-2.56: публичный доступ к полному архиву (read-only) =====
+
+    /// <summary>Полная длина текущего чата (включая выгруженный после рестарта
+    /// префикс журнала): абсолютный номер последнего сообщения N.</summary>
+    public int TotalMessageCount { get { lock (_lock) return _archiveBase + _archive.Count; } }
+
+    /// <summary>Абсолютный индекс последнего сообщения, покрытого RollingSummary (0 — сводки нет).</summary>
+    public int SummarizedThroughIndex { get { lock (_lock) return _summarizedThrough; } }
+
+    /// <summary>Сколько сообщений предшествует загруженному в память архиву
+    /// (после рестарта — хвост журнала). 0 — архив с самого начала.</summary>
+    public int ArchiveBaseIndex { get { lock (_lock) return _archiveBase; } }
+
+    /// <summary>Абсолютный индекс первого сообщения последнего дословного окна
+    /// (собран в BuildPlan); 0 — окна ещё не собиралось.</summary>
+    public int PromptWindowFrom { get { lock (_lock) return _lastWindowFrom; } }
+
+    /// <summary>Разметила ли встреча потерю раннего контекста до первой сводки.</summary>
+    public bool EarlyContextDropped { get { lock (_lock) return _state.EarlyContextDropped; } }
+
+    /// <summary>Снимок всего загруженного архива (копия под lock). Неизменяемый,
+    /// с абсолютной нумерацией — для chat_search_current / chat_get_outline.</summary>
+    public IReadOnlyList<MeetingArchiveEntry> ArchiveSnapshot()
+    {
+        lock (_lock) return _archive.ToArray();
+    }
+
+    /// <summary>Вернуть записи архива по абсолютным индексам [fromIndex..fromIndex+count-1]
+    /// (обе границы clamp'ятся к загруженному диапазону). Сообщения раньше
+    /// ArchiveBaseIndex живут в журнале и сюда не попадают.</summary>
+    public IReadOnlyList<MeetingArchiveEntry> ArchiveRange(int fromIndex, int count)
+    {
+        lock (_lock)
+        {
+            var first = _archiveBase + 1;
+            var last = _archiveBase + _archive.Count;
+            if (count <= 0 || _archive.Count == 0 || fromIndex > last || fromIndex + count - 1 < first)
+                return Array.Empty<MeetingArchiveEntry>();
+            var start = Math.Max(fromIndex, first) - _archiveBase;
+            var take = Math.Min(count, last - Math.Max(fromIndex, first) + 1);
+            return _archive.GetRange(start - 1, take).ToArray();
+        }
+    }
+
     private MeetingContextState Snapshot() => new()
     {
         RollingSummary = _state.RollingSummary,
@@ -353,6 +505,10 @@ public sealed class MeetingContextManager
         PairsSinceSummary = _state.PairsSinceSummary,
         LastSummaryUtc = _state.LastSummaryUtc,
         EarlyContextDropped = _state.EarlyContextDropped,
+        TotalMessages = _archiveBase + _archive.Count,
+        SummarizedThroughIndex = _summarizedThrough,
+        FirstMessagePreview = _state.FirstMessagePreview,
+        FirstMessageUnixMs = _state.FirstMessageUnixMs,
     };
 }
 

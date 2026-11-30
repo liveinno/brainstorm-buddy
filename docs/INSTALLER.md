@@ -31,7 +31,7 @@
 | Текст лицензии | `packaging/inno/LICENSE.txt` (в git, UTF-8 **с BOM**) |
 | Иконка | `BrainstormBuddy/Resources/Icons/app.ico` |
 | Публикация приложения | `publish/app-inno/` (gitignore) |
-| Модели STT/OCR/диаризации | `publish/app-inno/models/` — обязательные GigaAM v3+v2 (`v3_e2e_ctc.int8.onnx`, `v3_e2e_ctc_vocab.txt`, `v2_ctc.onnx`, `labels.json`) и Nemotron GGUF (`Nemotron-3-Diarization.q8_0.gguf`); `publish/app-inno/nemo-speech/` — обязательный бандл движка диаризации (c-shim + реализация + ggml-сателлиты); `publish/app-inno/tessdata/` — обязательные модели OCR (rus/eng/osd); опциональные Whisper (`ggml-large-v3-turbo-q5_0.bin`, только Full) и e5 (`models/e5/`, только Full) |
+| Модели STT/OCR/диаризации | `publish/app-inno/models/` — обязательные GigaAM v3 (`v3_e2e_ctc.int8.onnx`, `v3_e2e_ctc_vocab.txt`) и Nemotron GGUF (`Nemotron-3-Diarization.q8_0.gguf`); `publish/app-inno/nemo-speech/` — обязательный бандл движка диаризации (c-shim + реализация + ggml-сателлиты); `publish/app-inno/tessdata/` — обязательные модели OCR (rus/eng/osd); опциональные Whisper (`ggml-large-v3-turbo-q5_0.bin`, только Full) и e5 (`models/e5/`, только Full) |
 | Готовый установщик | `installer-inno/BrainstormBuddy-Setup-{Lite,Full}.exe` + `SHA256SUMS.txt` (всё gitignore) |
 
 ---
@@ -56,7 +56,7 @@ dotnet publish BrainstormBuddy\BrainstormBuddy.csproj -c Release -r win-x64 `
 dotnet publish BrainstormBuddy.McpHost\BrainstormBuddy.McpHost.csproj -c Release -r win-x64 `
   --self-contained true -o publish\app-inno
 
-# 2) модели: GigaAM v3+v2, Nemotron GGUF и бандл nemo-speech обязательны
+# 2) модели: GigaAM v3, Nemotron GGUF и бандл nemo-speech обязательны
 #    (nemo-speech кладёт packaging/fetch-nemo.sh; без него build-installer.sh
 #    падает, а не собирает инсталлятор без диаризации); Whisper/e5 — только Full;
 #    tessdata rus/eng/osd приезжает из BrainstormBuddy.csproj
@@ -110,7 +110,7 @@ dotnet publish BrainstormBuddy.McpHost\BrainstormBuddy.McpHost.csproj -c Release
 - **Приложение** → `{app}` (`Program Files\BrainstormBuddy` или
   `%LocalAppData%\Programs\BrainstormBuddy`). Каталог только на чтение —
   приложение туда ничего не пишет (проверено).
-- **Модели** → `{app}\models\{v3_e2e_ctc.int8.onnx, v3_e2e_ctc_vocab.txt}` (дефолтный движок v3) + `v2_ctc.onnx` (+`labels.json`).
+- **Модели** → `{app}\models\{v3_e2e_ctc.int8.onnx, v3_e2e_ctc_vocab.txt}` (дефолтный движок v3).
 - **Настройки/логи/история** → `%APPDATA%\BrainstormBuddy` (Roaming). Установка и
   удаление их **не трогают** — конфиг переживает переустановку.
 - **`config.json` НЕ кладётся в `{app}`** — приложение читает конфиг только из
@@ -159,7 +159,7 @@ Start-Process "$env:LOCALAPPDATA\Programs\BrainstormBuddy\unins000.exe" -Wait `
 ```
 Проверить после установки:
 - [ ] `{app}\BrainstormBuddy.exe`, `{app}\models\v3_e2e_ctc.int8.onnx` (+`v3_e2e_ctc_vocab.txt`),
-      `{app}\models\v2_ctc.onnx` есть; `config.json`
+       `config.json`
       и `*.pdb` — **нет**.
 - [ ] `{app}\nemo-speech\nemo_speech_asr_c.dll`, `{app}\nemo-speech\nemo_speech_asr.dll`,
       `{app}\nemo-speech\ggml-vulkan.dll` и `{app}\models\Nemotron-3-Diarization.q8_0.gguf`

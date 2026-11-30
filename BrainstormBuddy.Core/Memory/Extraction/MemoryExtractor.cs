@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using BrainstormBuddy.Ai;
 using BrainstormBuddy.Services;
 
@@ -54,12 +55,49 @@ public sealed class MemoryExtractor : IMemoryExtractionService
     /// это уже непреднамеренный расход, поэтому потолок.</summary>
     private const int MaxRequests = 96;
 
+    /// <summary>Компактный прогон «только title+summary» (§4.4 voice stage 1):
+    /// один запрос без массива memories — ответ и так мал, бюджет можно резать.</summary>
+    private const int SummaryOnlyMaxTokens = 1500;
+
+    /// <summary>Транскрипт для title+summary ужимается до этого размера
+    /// (голова 60% + хвост 40%): встреча часами не должна жечь бюджет ради саммари.</summary>
+    private const int SummaryOnlyTranscriptChars = 20_000;
+
+    /// <summary>Дописка к extract-промпту: просим title (3-7 слов) в том же JSON.
+    /// Парсер схемы title игнорирует — он достаётся отдельным проходом по raw JSON.</summary>
+    private const string TitleClause =
+        "\n8. Добавь в корень ответа поле \"title\": осмысленное название встречи " +
+        "из 3-7 значимых слов на языке транскрипта (без даты/времени и слов " +
+        "«встреча»/«звонок»). Если понять тему нельзя — пустая строка.";
+
+    /// <summary>Отдельный промпт для SummarizeOnly-прогона (§4.4): title+summary,
+    /// ноль фактов. Используется при SaveMode=off и ReviewMode=manual.</summary>
+    private const string SummaryTitleSystem =
+        "Ты — модуль памяти ассистента. По транскрипту встречи верни ТОЛЬКО валидный " +
+        "JSON — без markdown, без пояснений, без обрамления в ```.\n\n" +
+        "СХЕМА ОТВЕТА:\n" +
+        "{\n" +
+        "  \"title\": \"осмысленное название встречи — 3-7 значимых слов, " +
+        "без даты/времени и слов «встреча»/«звонок»\",\n" +
+        "  \"summary\": \"краткое саммари встречи: 2-4 пункта/предложения, по-русски\"\n" +
+        "}\n\n" +
+        "ПРАВИЛА:\n" +
+        "1. Пиши только то, что явно поддержано транскриптом — не додумывай.\n" +
+        "2. Если тема неясна — title = \"\" (пустая строка), summary всё равно заполни.";
+
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(120);
 
     private readonly IApiClient _api;
     private readonly LoggingService? _logger;
     private readonly Func<int>? _maxTokensSource;
     private readonly Func<string>? _intensitySource;
+    /// <summary>Стор для резолва person/space-атрибутов и сферы встречи в scope
+    /// кандидатов (<see cref="MemoryScopeResolver"/>); null → Global/Meeting-фолбэк.</summary>
+    private readonly IMemoryStore? _scopeStore;
+    /// <summary>Пространство активного треда (MemoryConfig.ActiveProjectId) —
+    /// фолбэк сферы #20 в Resolve, когда space-атрибут, проект встречи и
+    /// смысловая инференция не дали сферу. Null → Global.</summary>
+    private readonly Func<long?>? _activeProjectSource;
     /// <summary>Внешний учёт фонового расхода памяти (§8.1): один вызов на
     /// реальный LLM-запрос (каждая часть и каждый repair — даже обрезанный,
     /// токены за него провайдер уже списал). Null → без учёта.</summary>
@@ -70,15 +108,23 @@ public sealed class MemoryExtractor : IMemoryExtractionService
     /// <param name="onUsage">Внешний учёт расхода (§8.1 аудита 15.10): вызов на
     /// каждый РЕАЛЬНЫЙ запрос — фоновый spend «Документы и память» идёт в отдельный
     /// счётчик. null → без учёта.</param>
+    /// <param name="scopeStore">Стор для резолва scope кандидатов (person/space
+    /// атрибуты JSON, проект встречи, инференция, активное пространство);
+    /// null — старый Global-фолбэк.</param>
+    /// <param name="activeProjectSource">Пространство активного треда для
+    /// фолбэка сферы кандидатов (см. <see cref="MemoryScopeResolver.Resolve"/>).</param>
     public MemoryExtractor(IApiClient api, LoggingService? logger = null,
         Func<int>? maxTokensSource = null, Func<string>? intensitySource = null,
-        Action<AskResult>? onUsage = null)
+        Action<AskResult>? onUsage = null, IMemoryStore? scopeStore = null,
+        Func<long?>? activeProjectSource = null)
     {
         _api = api;
         _logger = logger;
         _maxTokensSource = maxTokensSource;
         _intensitySource = intensitySource;
         _onUsage = onUsage;
+        _scopeStore = scopeStore;
+        _activeProjectSource = activeProjectSource;
     }
 
     public async Task<MemoryExtractionResult> ExtractAsync(MemoryMeeting m,
@@ -95,7 +141,7 @@ public sealed class MemoryExtractor : IMemoryExtractionService
             // настройки посреди прогона не должна менять промпты у оставшихся
             // частей/подчастей и repair-запросов.
             var intensityClause = MemoryPrompts.IntensityClause(_intensitySource?.Invoke());
-            var system = MemoryPrompts.Extract + intensityClause;
+            var system = MemoryPrompts.Extract + SpaceListBlock(m) + intensityClause + TitleClause;
             var repairSystem = MemoryPrompts.Repair + intensityClause;
 
             // Части — изменяемый список: обрезанная часть заменяется подчастями
@@ -104,6 +150,7 @@ public sealed class MemoryExtractor : IMemoryExtractionService
             var candidates = new List<MemoryItem>();
             var summaries = new List<string>();
             var seenFact = new HashSet<string>(StringComparer.Ordinal);
+            var titles = new List<string>();
             var failedParts = new List<string>();
             var okParts = 0;
             var requests = 0;
@@ -171,7 +218,10 @@ public sealed class MemoryExtractor : IMemoryExtractionService
                 okParts++;
                 if (!string.IsNullOrWhiteSpace(ask.Parsed!.Summary))
                     summaries.Add(ask.Parsed.Summary);
-                foreach (var c in ToCandidates(ask.Parsed.Memories, m.Id))
+                if (!string.IsNullOrWhiteSpace(ask.Title))
+                    titles.Add(ask.Title!);
+                foreach (var c in ToCandidates(ask.Parsed.Memories, m.Id, _scopeStore,
+                    _activeProjectSource?.Invoke()))
                 {
                     // Дедуп между частями и подчастями: факт, прозвучавший дважды
                     // (граница частей/re-split), не должен попадать в память дважды.
@@ -206,7 +256,8 @@ public sealed class MemoryExtractor : IMemoryExtractionService
 
             _logger?.Info($"Memory extraction done: meeting={m.Id}, items={candidates.Count}" +
                 (parts.Count > 1 ? $", частей с фактами {okParts}/{parts.Count}" : ""), LogCategory);
-            return new MemoryExtractionResult(string.Join("\n", summaries), candidates, null);
+            return new MemoryExtractionResult(string.Join("\n", summaries), candidates, null,
+                titles.FirstOrDefault() ?? "");
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
@@ -219,6 +270,153 @@ public sealed class MemoryExtractor : IMemoryExtractionService
         {
             _logger?.Warn($"Memory extraction error: {error}", LogCategory);
             return new MemoryExtractionResult("", new List<MemoryItem>(), error);
+        }
+    }
+    /// <summary>Живой блок сфер в system-prompt: реальные имена не-архивных
+    /// пространств + сфера самой встречи (её проект) — значение space в JSON
+    /// становится достоверным существующим именем (#19/#20).</summary>
+    private string SpaceListBlock(MemoryMeeting m)
+    {
+        if (_scopeStore == null) return "";
+        try
+        {
+            var projects = _scopeStore.ListProjects();
+            var names = projects
+                .Where(p => !p.Archived)
+                .Select(p => p.Name.Trim())
+                .Where(n => n.Length > 0)
+                .ToList();
+            var current = m.ProjectId is { } pid
+                ? projects.FirstOrDefault(p => p.Id == pid)?.Name
+                : null;
+            return MemoryPrompts.SpaceListBlock(names, current);
+        }
+        catch { return ""; } // стор без проектов — промпт без списка, старое поведение
+    }
+
+
+    /// <summary>
+    /// «Только title+summary» (voice stage 1, §4.4): один компактный LLM-запрос,
+    /// БЕЗ извлечения фактов (Candidates всегда пуст). Для SaveMode=off и
+    /// ReviewMode=manual встреч — саммари/название независимы от режима фактов.
+    /// Транскрипт ужимается до <see cref="SummaryOnlyTranscriptChars"/> (голова+хвост);
+    /// обрезка ответа/битый JSON → «fatal:»-ошибка (повтор джобой бессмыслен),
+    /// транспорт → обычная ошибка (джоба ретраит).
+    /// </summary>
+    public async Task<MemoryExtractionResult> ExtractSummaryAndTitleOnlyAsync(
+        long meetingId, IReadOnlyList<MemorySegment> segs, CancellationToken ct)
+    {
+        try
+        {
+            var transcript = LimitTranscript(BuildTranscript(segs));
+            if (transcript.Length == 0)
+                return new MemoryExtractionResult("", new List<MemoryItem>(), EmptyTranscriptError);
+
+            var maxTokens = Math.Min(SummaryOnlyMaxTokens,
+                Math.Max(256, _maxTokensSource?.Invoke() ?? DefaultMaxTokens));
+            var user = $"ТРАНСКРИПТ ВСТРЕЧИ:\n\n{transcript}";
+
+            var resp = await _api.AskAsync(user, SummaryTitleSystem, maxTokens,
+                new List<ChatMessage>(), ct, background: true,
+                requestTimeout: RequestTimeout).ConfigureAwait(false);
+            if (resp.Canceled && !ct.IsCancellationRequested)
+                return new MemoryExtractionResult("", new List<MemoryItem>(),
+                    "memory model: запрос отменён клиентом");
+            if (resp.Canceled) ct.ThrowIfCancellationRequested();
+            _onUsage?.Invoke(resp);
+
+            if (resp.Error != null)
+                return new MemoryExtractionResult("", new List<MemoryItem>(),
+                    $"memory model: {resp.Error}");
+            if (resp.WasTruncated
+                || string.Equals(resp.FinishReason, "length", StringComparison.OrdinalIgnoreCase)
+                || resp.EmptyKind is EmptyAnswerKind.LengthExhausted or EmptyAnswerKind.ProviderCap)
+                return new MemoryExtractionResult("", new List<MemoryItem>(),
+                    "fatal: summarize-only ответ обрезан лимитом токенов");
+            if (string.IsNullOrWhiteSpace(resp.Content))
+                return new MemoryExtractionResult("", new List<MemoryItem>(),
+                    $"fatal: memory model: пустой ответ (finish={resp.FinishReason ?? "null"}, kind={resp.EmptyKind})");
+
+            var (title, summary, error) = ReadTitleSummary(resp.Content);
+            if (error != null)
+                return new MemoryExtractionResult("", new List<MemoryItem>(),
+                    $"fatal: summarize-only JSON не читается: {error}");
+
+            _logger?.Info($"Memory summarize-only done: meeting={meetingId}, " +
+                $"title='{title}', summary={summary.Length} симв.", LogCategory);
+            return new MemoryExtractionResult(summary, new List<MemoryItem>(), null, title);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            _logger?.Error("Memory summarize-only failed", ex, LogCategory);
+            return new MemoryExtractionResult("", new List<MemoryItem>(), ex.Message);
+        }
+    }
+
+    /// <summary>Голова+хвост транскрипта для summarize-only прогона: начало встречи
+    /// (тема/агенда) и конец (решения/итоги) информативнее середины.</summary>
+    private static string LimitTranscript(string transcript)
+    {
+        if (transcript.Length <= SummaryOnlyTranscriptChars)
+            return transcript;
+        var head = (int)(SummaryOnlyTranscriptChars * 0.6);
+        var tail = SummaryOnlyTranscriptChars - head;
+        return transcript[..head] + "\n…[пропущена середина]…\n" + transcript[^tail..];
+    }
+
+    /// <summary>Вытащить "title" из raw JSON-ответа extract-прогона (схемный парсер
+    /// его игнорирует). Нестрого: пробуем как есть, потом RepairText. null → нет поля.</summary>
+    private static string? ReadTitle(string? content)
+    {
+        var (title, _, _) = ReadTitleSummary(content);
+        return string.IsNullOrWhiteSpace(title) ? null : title;
+    }
+
+    /// <summary>Разобрать {title,summary}-JSON summarize-only ответа (и любого ответа
+    /// с title): strict → RepairText → lenient. Ошибка = нечитаемый JSON.</summary>
+    private static (string Title, string Summary, string? Error) ReadTitleSummary(string? content)
+    {
+        if (string.IsNullOrWhiteSpace(content))
+            return ("", "", "пустой ответ");
+        var (t, s, err) = TryRead(content.Trim(), LenientJson);
+        if (err != null)
+        {
+            var repaired = ExtractionJson.RepairText(content);
+            if (!string.Equals(repaired, content.Trim(), StringComparison.Ordinal))
+                (t, s, err) = TryRead(repaired, LenientJson);
+        }
+        return err != null ? ("", "", err) : (t ?? "", s ?? "", null);
+    }
+
+    private static readonly JsonDocumentOptions LenientJson = new()
+    {
+        AllowTrailingCommas = true,
+        CommentHandling = JsonCommentHandling.Skip
+    };
+
+    private static (string? Title, string? Summary, string? Error) TryRead(
+        string json, JsonDocumentOptions opts)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json, opts);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return (null, null, "корень JSON не объект");
+            string? title = null, summary = null;
+            foreach (var p in doc.RootElement.EnumerateObject())
+            {
+                if (p.Value.ValueKind != JsonValueKind.String) continue;
+                if (string.Equals(p.Name, "title", StringComparison.OrdinalIgnoreCase))
+                    title = p.Value.GetString();
+                else if (string.Equals(p.Name, "summary", StringComparison.OrdinalIgnoreCase))
+                    summary = p.Value.GetString();
+            }
+            return (title?.Trim(), summary?.Trim(), null);
+        }
+        catch (JsonException ex)
+        {
+            return (null, null, $"невалидный JSON: {ex.Message}");
         }
     }
 
@@ -258,7 +456,7 @@ public sealed class MemoryExtractor : IMemoryExtractionService
 
         var parsed = ExtractionJson.Parse(resp.Content);
         if (parsed.Ok)
-            return new PartAsk(parsed, false, false, null, 1);
+            return new PartAsk(parsed, false, false, null, 1, ReadTitle(resp.Content));
 
         // 1 retry с repair-инструкцией; повторный фейл → часть закрыта с ошибкой.
         // Repair получает ту же клаузу интенсивности (§6.4): она применяется
@@ -278,7 +476,7 @@ public sealed class MemoryExtractor : IMemoryExtractionService
                 $"memory model (repair): пустой ответ (finish={repair.FinishReason ?? "null"}, kind={repair.EmptyKind})", 2);
         parsed = ExtractionJson.Parse(repair.Content);
         if (parsed.Ok)
-            return new PartAsk(parsed, false, false, null, 2);
+            return new PartAsk(parsed, false, false, null, 2, ReadTitle(repair.Content));
         return new PartAsk(null, false, false, $"extraction JSON не читается после repair: {parsed.Error}", 2);
     }
 
@@ -328,10 +526,10 @@ public sealed class MemoryExtractor : IMemoryExtractionService
     /// <see cref="Requests"/> — сколько реальных LLM-запросов сделано (1 или 2).
     /// </summary>
     private sealed record PartAsk(ExtractionParseResult? Parsed, bool Truncated, bool Transport,
-        string? Error, int Requests);
+        string? Error, int Requests, string? Title = null);
 
     /// <summary>Транскрипт вида «[S1 00:12:03] текст»; без метки спикера — Role.</summary>
-    internal static string BuildTranscript(List<MemorySegment> segs)
+    internal static string BuildTranscript(IReadOnlyList<MemorySegment> segs)
     {
         var sb = new StringBuilder(segs.Count * 80);
         foreach (var s in segs)
@@ -359,8 +557,12 @@ public sealed class MemoryExtractor : IMemoryExtractionService
             : string.Create(CultureInfo.InvariantCulture, $"{t.Minutes:00}:{t.Seconds:00}");
     }
 
-    /// <summary>DTO → MemoryItem-кандидаты; кладём provenance (meeting/ms/speaker).</summary>
-    internal static List<MemoryItem> ToCandidates(List<ParsedMemory> memories, long meetingId)
+    /// <summary>DTO → MemoryItem-кандидаты; кладём provenance (meeting/ms/speaker)
+    /// и scope: person/space из JSON-атрибутов (<see cref="MemoryScopeResolver"/>),
+    /// иначе цепочка резолвера: проект встречи → инференция → активное
+    /// пространство → общая сфера-резерв (Global только при пустом сторе).</summary>
+    internal static List<MemoryItem> ToCandidates(List<ParsedMemory> memories, long meetingId,
+        IMemoryStore? scopeStore = null, long? activeProjectId = null)
     {
         var list = new List<MemoryItem>(memories.Count);
         foreach (var p in memories)
@@ -369,14 +571,20 @@ public sealed class MemoryExtractor : IMemoryExtractionService
             if (content.Length == 0) continue;                 // пустой факт не сохраняем
             if (p.SourceStartMs == null && p.SourceEndMs == null)
                 continue;                                      // provenance обязателен
+            var res = scopeStore != null
+                ? MemoryScopeResolver.Resolve(scopeStore, p.Person, p.Space, meetingId,
+                    inferText: content, activeProjectId: activeProjectId)
+                : new MemoryScopeResolution((MemoryScopeType.Global, null), null);
             list.Add(new MemoryItem
             {
-                ScopeType = MemoryScopeType.Global,
+                ScopeType = res.Scope.Type,
+                ScopeId = res.Scope.Id,
+                PersonId = res.PersonId,
                 Type = MapType(p.Type),
                 Content = content,
                 Importance = Clamp01(p.Importance ?? 0.5),
                 Confidence = Clamp01(p.Confidence ?? 0.5),
-                Status = MemoryItemStatus.Active,
+                Status = MapStatus(p.Status) ?? MemoryItemStatus.Active,
                 Source = "extraction",
                 SourceMeetingId = meetingId,
                 SourceStartMs = p.SourceStartMs,
@@ -388,7 +596,7 @@ public sealed class MemoryExtractor : IMemoryExtractionService
     }
 
     /// <summary>Тип из JSON → MemoryItemType; русские/английские алиазы, fallback Fact.</summary>
-    internal static MemoryItemType MapType(string? type)
+    public static MemoryItemType MapType(string? type)
     {
         switch ((type ?? "").Trim().ToLowerInvariant().Replace('-', '_').Replace(' ', '_'))
         {
@@ -442,6 +650,40 @@ public sealed class MemoryExtractor : IMemoryExtractionService
                 return MemoryItemType.Correction;
             default:
                 return MemoryItemType.Fact;   // fact | факт | неизвестное
+        }
+    }
+
+    /// <summary>Статус из JSON/директивы → MemoryItemStatus; null — не задан
+    /// (вызывающий решает дефолт: Active для экстракции, ForcePending для ревью).
+    /// Алиасы: resolved → Superseded, archived → Invalidated.</summary>
+    public static MemoryItemStatus? MapStatus(string? status)
+    {
+        switch ((status ?? "").Trim().ToLowerInvariant().Replace('-', '_').Replace(' ', '_'))
+        {
+            case "active":
+            case "активный":
+            case "актуальный":
+                return MemoryItemStatus.Active;
+            case "pending":
+            case "review":
+            case "на_ревью":
+                return MemoryItemStatus.Pending;
+            case "resolved":
+            case "superseded":
+            case "заменён":
+            case "заменен":
+            case "устарел":
+                return MemoryItemStatus.Superseded;
+            case "archived":
+            case "invalidated":
+            case "invalid":
+            case "архив":
+            case "архивный":
+            case "отклонён":
+            case "отклонен":
+                return MemoryItemStatus.Invalidated;
+            default:
+                return null;   // не задан/неизвестен — дефолт вызывающего
         }
     }
 

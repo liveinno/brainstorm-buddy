@@ -1,0 +1,377 @@
+<Window x:Class="BrainstormBuddy.VoiceWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:BrainstormBuddy.Controls"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        Width="380" Height="520"
+        MinWidth="320" MinHeight="460"
+        ResizeMode="CanResizeWithGrip"
+        ShowInTaskbar="False"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        FontFamily="{DynamicResource UiFontFamily}"
+        Title="BrainstormBuddy Voice">
+
+    <!--
+      Голосовое окно Omni (Этап 1):
+      - прозрачный корень + скруглённая панель BgLayer (r16) — стиль KaraokeWindow/OverlayWindow;
+      - шапка: логотип Omni (3 белых бара на акцентном квадрате), название + пилюля состояния,
+        бейдж фоновых задач, кнопка захвата (IconScreenshot), свернуть/развернуть (BodyPanel), скрыть окно и закрыть;
+      - центр: 3D-сфера VoiceSphereControl;
+      - баннер ошибки с кнопкой переподключения;
+      - субтитры: прежняя реплика уходит наверх и плавно гаснет, текущая переносится
+        максимум в две строки, хвост обрезается по границам предложений;
+      - нижняя панель: 5 иконочных контролов (Mic, Loopback, Stop, Settings, EndSession).
+      Всё ниже шапки живёт внутри BodyPanel; «свернуть до шапки» переводит окно
+      в pet-режим: на экране остаётся только 3D-голова — drag по голове таскает
+      окно, края/грип растягивают 140..520, двойной клик разворачивает обратно.
+      Иконки — только Icon*Viewbox-алиасы (не сырые BuddyV2 DrawingImage: ContentPresenter
+      иначе рисует имя типа «System.Windows.Media.DrawingImage»).
+    -->
+    <Window.Resources>
+        <!-- Кнопки нижней панели: 40×40, скруглённый квадрат, состояния hover/ring
+             через шаблонный Border x:Name="Bd" + ContentPresenter x:Name="Cp". -->
+        <Style x:Key="VoiceIconButton" TargetType="Button">
+            <Setter Property="Width" Value="40"/>
+            <Setter Property="Height" Value="40"/>
+            <Setter Property="Margin" Value="3,0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{DynamicResource PanelBrush}"
+                                BorderBrush="{DynamicResource BorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="10"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter x:Name="Cp" Width="20" Height="20"
+                                              HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource HoverBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BgMediumBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentSoftBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Мини-кнопки шапки (стелс, закрыть): 26×26 без заливки. -->
+        <Style x:Key="VoiceHeaderButton" TargetType="Button">
+            <Setter Property="Width" Value="26"/>
+            <Setter Property="Height" Value="26"/>
+            <Setter Property="Margin" Value="2,0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="Transparent"
+                                BorderBrush="Transparent"
+                                BorderThickness="0"
+                                CornerRadius="7"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter x:Name="Cp" Width="15" Height="15"
+                                              HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource HoverBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BgMediumBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Border x:Name="BgLayer"
+            Background="{DynamicResource PanelBrush}"
+            BorderBrush="{DynamicResource BorderBrush}"
+            BorderThickness="1"
+            CornerRadius="16"
+            MouseLeftButtonDown="OnPetAreaMouseDown"
+            Loaded="OnFaceThemeHostLoaded" Unloaded="OnFaceThemeHostUnloaded"
+            SnapsToDevicePixels="True">
+        <!-- Тема 3D-головы: автоподстройка под фон за окном или ручной фикс. -->
+        <Border.ContextMenu>
+            <ContextMenu>
+                <MenuItem Header="{DynamicResource L_Voice_FaceThemeMenu}"
+                          SubmenuOpened="OnFaceThemeMenuOpened">
+                    <MenuItem x:Name="FaceThemeAutoItem" Header="{DynamicResource L_Voice_FaceTheme_Auto}"
+                              Tag="auto" IsCheckable="True" Click="OnFaceThemeMenuClick"/>
+                    <MenuItem x:Name="FaceThemeDarkItem" Header="{DynamicResource L_Voice_FaceTheme_Dark}"
+                              Tag="dark" IsCheckable="True" Click="OnFaceThemeMenuClick"/>
+                    <MenuItem x:Name="FaceThemeLightItem" Header="{DynamicResource L_Voice_FaceTheme_Light}"
+                              Tag="light" IsCheckable="True" Click="OnFaceThemeMenuClick"/>
+                </MenuItem>
+            </ContextMenu>
+        </Border.ContextMenu>
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>   <!-- шапка -->
+                <RowDefinition Height="*"/>      <!-- BodyPanel: сфера + ошибка + субтитры + нижняя панель -->
+            </Grid.RowDefinitions>
+
+            <!-- ===== Шапка: drag-зона, лого, название+пилюля, бейдж, кнопки ===== -->
+            <Border x:Name="HeaderPanel" Grid.Row="0"
+                    Background="Transparent"
+                    Padding="10,8"
+                    MouseLeftButtonDown="OnHeaderMouseDown">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Логотип Omni: акцентный квадрат + 3 белых бара (стиль OverlayWindow). -->
+                    <Border Grid.Column="0" Width="28" Height="28" CornerRadius="8"
+                            Background="{DynamicResource AccentGradientBrush}"
+                            VerticalAlignment="Center" Margin="0,0,8,0">
+                        <Canvas Width="24" Height="24">
+                            <Rectangle Canvas.Left="7"    Canvas.Top="7"  Width="2.4" Height="10" RadiusX="1.2" RadiusY="1.2" Fill="#FFFFFF"/>
+                            <Rectangle Canvas.Left="10.8" Canvas.Top="4"  Width="2.4" Height="16" RadiusX="1.2" RadiusY="1.2" Fill="#FFFFFF"/>
+                            <Rectangle Canvas.Left="14.6" Canvas.Top="9"  Width="2.4" Height="6"  RadiusX="1.2" RadiusY="1.2" Fill="#FFFFFF"/>
+                        </Canvas>
+                    </Border>
+
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Text="{DynamicResource L_Voice_Title}"
+                                   Foreground="{DynamicResource TextBrightBrush}"
+                                   FontSize="13" FontWeight="SemiBold"
+                                   TextTrimming="CharacterEllipsis"/>
+                        <!-- Пилюли ограничены шириной колонки (MaxWidth от ActualWidth
+                             родителя): длинный статус/имя движка обрезается многоточием,
+                             а не налезает на кнопки шапки в соседней колонке. -->
+                        <Border x:Name="StatePill" HorizontalAlignment="Left" Margin="0,2,0,0"
+                                Padding="7,1" CornerRadius="8"
+                                MaxWidth="{Binding ActualWidth, RelativeSource={RelativeSource AncestorType=StackPanel}}"
+                                Background="{DynamicResource BgMediumBrush}"
+                                BorderBrush="{DynamicResource AccentSoftBrush}" BorderThickness="1">
+                            <TextBlock x:Name="VoiceStateText"
+                                       Text="{DynamicResource L_Voice_State_Idle}"
+                                       Foreground="{DynamicResource AccentSoftBrush}"
+                                       FontSize="11" FontWeight="Medium"
+                                       TextTrimming="CharacterEllipsis"/>
+                        </Border>
+                        <!-- Пилюля локального движка (Этап 2): видна только в режиме
+                             local-cascade — активный TTS/STT-бэкенд; в Cloud Omni скрыта. -->
+                        <Border x:Name="LocalEnginePill" HorizontalAlignment="Left" Margin="0,3,0,0"
+                                Padding="7,1" CornerRadius="8" Visibility="Collapsed"
+                                MaxWidth="{Binding ActualWidth, RelativeSource={RelativeSource AncestorType=StackPanel}}"
+                                Background="{DynamicResource BgMediumBrush}"
+                                BorderBrush="{DynamicResource AccentBrush}" BorderThickness="1">
+                            <TextBlock x:Name="LocalEngineText" Text=""
+                                       Foreground="{DynamicResource AccentBrush}"
+                                       FontSize="10" FontWeight="Medium"
+                                       TextTrimming="CharacterEllipsis"/>
+                        </Border>
+                        <!-- Пилюля расхода текущего разговора (токены + $/₽ по тарифу
+                             модели; скрыта до первого usage-репорта, «Новый чат» обнуляет). -->
+                        <Border x:Name="UsagePill" HorizontalAlignment="Left" Margin="0,3,0,0"
+                                Padding="7,1" CornerRadius="8" Visibility="Collapsed"
+                                MaxWidth="{Binding ActualWidth, RelativeSource={RelativeSource AncestorType=StackPanel}}"
+                                Background="{DynamicResource BgMediumBrush}"
+                                BorderBrush="{DynamicResource AccentSoftBrush}" BorderThickness="1"
+                                ToolTip="{x:Null}">
+                            <TextBlock x:Name="UsageText" Text=""
+                                       Foreground="{DynamicResource AccentSoftBrush}"
+                                       FontSize="10" FontWeight="Medium"
+                                       TextTrimming="CharacterEllipsis"/>
+                        </Border>
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                        <!-- Бейдж фоновых задач (делегирование в основную LLM / память). -->
+                        <Border x:Name="JobsBadge" Visibility="Collapsed" VerticalAlignment="Center"
+                                Padding="6,1" CornerRadius="8" Margin="0,0,4,0"
+                                Background="{DynamicResource BgMediumBrush}"
+                                BorderBrush="{DynamicResource WarnBrush}" BorderThickness="1">
+                            <TextBlock x:Name="JobsBadgeText" Text=""
+                                       Foreground="{DynamicResource WarnBrush}"
+                                       FontSize="11" FontWeight="Medium"/>
+                        </Border>
+                        <Button x:Name="StealthButton" Style="{StaticResource VoiceHeaderButton}"
+                                AutomationProperties.AutomationId="VoiceStealthButton"
+                                AutomationProperties.Name="{DynamicResource L_Voice_PrivacyTooltip}"
+                                Content="{DynamicResource IconScreenshot}"
+                                Click="OnStealthClick" ToolTip="{DynamicResource L_Voice_PrivacyTooltip}"/>
+                        <Button x:Name="CollapseButton" Style="{StaticResource VoiceHeaderButton}"
+                                AutomationProperties.AutomationId="VoiceCollapseButton"
+                                AutomationProperties.Name="{DynamicResource L_Voice_Collapse}"
+                                Content="{DynamicResource IconMinimize}"
+                                Click="OnCollapseClick" ToolTip="{DynamicResource L_Voice_Collapse}"/>
+                        <Button x:Name="HideWindowButton" Style="{StaticResource VoiceHeaderButton}"
+                                AutomationProperties.AutomationId="VoiceHideButton"
+                                AutomationProperties.Name="{DynamicResource L_Voice_Hide}"
+                                Content="{DynamicResource IconChevronDown}"
+                                Click="OnHideWindowClick" ToolTip="{DynamicResource L_Voice_Hide}"/>
+                        <Button x:Name="CloseHeaderButton" Style="{StaticResource VoiceHeaderButton}"
+                                AutomationProperties.AutomationId="VoiceCloseHeaderButton"
+                                AutomationProperties.Name="{DynamicResource L_Voice_EndSession}"
+                                Content="{DynamicResource IconClose}"
+                                Click="OnHeaderCloseClick" ToolTip="{DynamicResource L_Voice_EndSession}"/>
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- ===== Тело окна: сворачивается кнопкой CollapseButton ===== -->
+            <Grid x:Name="BodyPanel" Grid.Row="1">
+                <Grid.RowDefinitions>
+                    <!-- MinHeight на строке (не только на контроле): при нехватке
+                         высоты строка гарантированно держит место, сфера не
+                         налезает на баннер ошибки/субтитры. -->
+                    <RowDefinition x:Name="SphereRow" Height="*" MinHeight="150"/>  <!-- сфера -->
+                    <RowDefinition Height="Auto"/> <!-- баннер ошибки -->
+                    <RowDefinition Height="Auto"/> <!-- баннер прогрева TTS -->
+                    <RowDefinition Height="Auto"/> <!-- субтитры -->
+                    <RowDefinition Height="Auto"/> <!-- нижняя панель -->
+                </Grid.RowDefinitions>
+
+                <!-- 3D-сфера состояния -->
+                <controls:VoiceSphereControl x:Name="Sphere" Grid.Row="0"
+                                             AutomationProperties.AutomationId="VoiceSphere"
+                                             Margin="8"/>
+
+                <!-- Баннер ошибки + переподключение -->
+                <Border x:Name="ErrorBanner" Grid.Row="1" Visibility="Collapsed"
+                        AutomationProperties.AutomationId="VoiceErrorBanner"
+                        Margin="12,0,12,8" Padding="10,8" CornerRadius="10"
+                        Background="{DynamicResource ErrorSurfaceBrush}"
+                        BorderBrush="{DynamicResource ErrorBrush}" BorderThickness="1">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="ErrorText" Grid.Column="0"
+                                   AutomationProperties.AutomationId="VoiceErrorText"
+                                   Foreground="{DynamicResource ErrorOnSurfaceBrush}"
+                                   FontSize="12" TextWrapping="Wrap"
+                                   VerticalAlignment="Center"/>
+                        <Button x:Name="ReconnectButton" Grid.Column="1"
+                                Style="{StaticResource PrimaryButton}"
+                                AutomationProperties.AutomationId="VoiceReconnectButton"
+                                Content="{DynamicResource L_Voice_Reconnect}"
+                                Click="OnReconnectClick"
+                                ToolTip="Переподключить голосовую сессию с сохранением контекста"
+                                Padding="12,5" Margin="10,0,0,0" FontSize="12"/>
+                    </Grid>
+                </Border>
+
+                <!-- Баннер прогрева локального TTS (первый запуск 1-2 мин):
+                     сидит над субтитрами, не перекрывает кнопки управления. -->
+                <Border x:Name="WarmupBanner" Grid.Row="2" Visibility="Collapsed"
+                        AutomationProperties.AutomationId="VoiceWarmupBanner"
+                        Margin="12,0,12,8" Padding="10,8" CornerRadius="10"
+                        Background="{DynamicResource BgDarkerBrush}"
+                        BorderBrush="{DynamicResource AccentBrush}" BorderThickness="1">
+                    <StackPanel>
+                        <TextBlock x:Name="WarmupText"
+                                   AutomationProperties.AutomationId="VoiceWarmupText"
+                                   Foreground="{DynamicResource TextBrush}"
+                                   FontSize="12" TextWrapping="Wrap"
+                                   Text="Подготавливаю голос…"/>
+                        <ProgressBar x:Name="WarmupProgress" Margin="0,6,0,0"
+                                     Height="4" Minimum="0" Maximum="100"
+                                     IsIndeterminate="True"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Живые субтитры: верхняя строка — предыдущая реплика (приглушённая,
+                     плавно затухает и уходит), нижняя — текущая реплика: переносится
+                     максимум в две строки, хвост обрезается в code-behind по границам
+                     предложений, чтобы свежий текст был виден целиком. -->
+                <Border x:Name="SubtitleStrip" Grid.Row="3"
+                        AutomationProperties.AutomationId="VoiceSubtitleStrip"
+                        Margin="12,0,12,8" Padding="10,5" CornerRadius="10"
+                        Background="{DynamicResource BgDarkerBrush}"
+                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
+                    <StackPanel>
+                        <TextBlock x:Name="SubtitlePrevText"
+                                   AutomationProperties.AutomationId="VoiceSubtitlePrev"
+                                   Foreground="{DynamicResource TextDimBrush}"
+                                   FontSize="11" TextWrapping="NoWrap"
+                                   TextTrimming="CharacterEllipsis"
+                                   Margin="0,0,0,2"
+                                   Visibility="Collapsed"/>
+                        <TextBlock x:Name="SubtitleText"
+                                   AutomationProperties.AutomationId="VoiceSubtitle"
+                                   Foreground="{DynamicResource TextBrush}"
+                                   FontSize="12" TextWrapping="Wrap" MaxHeight="36"
+                                   TextTrimming="CharacterEllipsis"
+                                   Text="{DynamicResource L_Voice_SubtitleEmpty}"/>
+                        <!-- Секундомеры стадий последнего оборота (2.54.0): короткая
+                             mono-строка «STT · LLM · TTS · Σ», красится по узкому месту.
+                             Появляется на завершении хода (CommitStageTimings). -->
+                        <StackPanel x:Name="VoiceStagePill" Orientation="Horizontal"
+                                    HorizontalAlignment="Left" Margin="0,3,0,0"
+                                    Visibility="Collapsed"
+                                    AutomationProperties.AutomationId="VoiceStagePill">
+                            <Ellipse x:Name="StageDot" Width="6" Height="6"
+                                     Fill="{DynamicResource AccentBrush}"
+                                     VerticalAlignment="Center" Margin="0,0,5,0"/>
+                            <TextBlock x:Name="StageText" FontSize="10"
+                                       FontFamily="{DynamicResource MonoFont}"
+                                       Foreground="{DynamicResource TextMutedBrush}"
+                                       VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- Нижняя панель: 5 контролов -->
+                <Border x:Name="BottomBar" Grid.Row="4" BorderThickness="0,1,0,0"
+                        BorderBrush="{DynamicResource BorderBrush}"
+                        Padding="0,8" Margin="0,2,0,0">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                        <Button x:Name="MicButton" Style="{StaticResource VoiceIconButton}"
+                                AutomationProperties.AutomationId="VoiceMicButton"
+                                AutomationProperties.Name="{DynamicResource L_Voice_MuteMic}"
+                                Content="{DynamicResource IconMic}"
+                                Click="OnMicClick" ToolTip="{DynamicResource L_Voice_MuteMic}"/>
+                        <Button x:Name="LoopbackButton" Style="{StaticResource VoiceIconButton}"
+                                AutomationProperties.AutomationId="VoiceLoopbackButton"
+                                AutomationProperties.Name="{DynamicResource L_Voice_ToggleLoopback}"
+                                Content="{DynamicResource IconSpeakerOff}"
+                                Click="OnLoopbackClick" ToolTip="{DynamicResource L_Voice_ToggleLoopback}"/>
+                        <Button x:Name="InterruptButton" Style="{StaticResource VoiceIconButton}"
+                                AutomationProperties.AutomationId="VoiceInterruptButton"
+                                AutomationProperties.Name="{DynamicResource L_Voice_Interrupt}"
+                                Content="{DynamicResource IconStop}"
+                                Click="OnInterruptClick" ToolTip="{DynamicResource L_Voice_Interrupt}"/>
+                        <Button x:Name="SettingsButton" Style="{StaticResource VoiceIconButton}"
+                                AutomationProperties.AutomationId="VoiceSettingsButton"
+                                AutomationProperties.Name="{DynamicResource L_Voice_OpenSettings}"
+                                Content="{DynamicResource IconSettings}"
+                                Click="OnSettingsClick" ToolTip="{DynamicResource L_Voice_OpenSettings}"/>
+                        <Button x:Name="CloseBottomButton" Style="{StaticResource VoiceIconButton}"
+                                AutomationProperties.AutomationId="VoiceEndSessionButton"
+                                AutomationProperties.Name="{DynamicResource L_Voice_EndSession}"
+                                Content="{DynamicResource IconClose}"
+                                Click="OnBottomCloseClick" ToolTip="{DynamicResource L_Voice_EndSession}"/>
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>

@@ -24,6 +24,13 @@ public sealed class MemoryJobWorker
     private readonly LoggingService? _log;
     private readonly TimeSpan _idleDelay;
 
+    /// <summary>Будильник для <see cref="WakeUp"/>: один TCS на ожидание, swap+complete.</summary>
+    private readonly object _wakeGate = new();
+    private TaskCompletionSource _wakeTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Текущий сигнал пробуждения (новый TCS после каждого WakeUp).</summary>
+    private Task WakeSignal { get { lock (_wakeGate) return _wakeTcs.Task; } }
+
     /// <summary>
     /// <paramref name="handlers"/> — dispatch по Kind; handler возвращает null при
     /// успехе или строку ошибки (worker сам решает retry/fail).
@@ -62,7 +69,11 @@ public sealed class MemoryJobWorker
 
             if (!didWork)
             {
-                try { await Task.Delay(_idleDelay, ct).ConfigureAwait(false); }
+                try
+                {
+                    // WakeUp() (новая джоба/exit-flush) прерывает idle-сон мгновенно.
+                    await Task.WhenAny(Task.Delay(_idleDelay, ct), WakeSignal).ConfigureAwait(false);
+                }
                 catch (OperationCanceledException) { break; }
             }
         }
@@ -147,5 +158,51 @@ public sealed class MemoryJobWorker
                 $"повтор через {delay.TotalSeconds:0}s — {error}", LogCategory);
         }
         return true;
+    }
+
+    /// <summary>
+    /// Разбудить фоновый луп досрочно (§4.4: свежепоставленная summarize/extract
+    /// джоба не должна ждать _idleDelay). Безопасно из любого потока; no-op,
+    /// если worker не ждёт.
+    /// </summary>
+    public void WakeUp()
+    {
+        TaskCompletionSource tcs;
+        lock (_wakeGate)
+        {
+            tcs = _wakeTcs;
+            _wakeTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        tcs.TrySetResult();
+    }
+
+    /// <summary>
+    /// Дождаться дренажа очереди (§4.4: exit-flush на закрытии/новой встрече):
+    /// прогоняет pending-джобы сам (тот же claim/handler/finish путь), пока
+    /// pending+running не опустеет или не истечёт timeout. Фоновый RunAsync
+    /// при этом может работать параллельно — оба делят очередь через ClaimJob.
+    /// Возвращает true, если очередь пуста к дедлайну; ct — отмена ожидания.
+    /// </summary>
+    public async Task<bool> WaitForPendingJobsAsync(TimeSpan timeout, CancellationToken ct = default)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (true)
+        {
+            try { await ProcessNextAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return false; }
+
+            var pending = PendingCount();
+            if (pending == 0) return true;
+            var left = deadline - DateTime.UtcNow;
+            if (left <= TimeSpan.Zero) return false;
+            try { await Task.Delay(left > TimeSpan.FromMilliseconds(100) ? TimeSpan.FromMilliseconds(100) : left, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return PendingCount() == 0; }
+        }
+    }
+
+    private int PendingCount()
+    {
+        try { return _store.ListJobs("pending").Count + _store.ListJobs("running").Count; }
+        catch { return 0; }
     }
 }

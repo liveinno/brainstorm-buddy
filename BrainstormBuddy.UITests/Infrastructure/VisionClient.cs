@@ -84,7 +84,7 @@ public class VisionClient
         return true;
     }
 
-    public async Task<string> AskAboutImageAsync(string base64Image, string prompt)
+    public async Task<string?> AskAboutImageAsync(string base64Image, string prompt)
     {
         var errors = new StringBuilder();
         LastCallAllFailed = false;

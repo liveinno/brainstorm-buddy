@@ -1,6 +1,8 @@
 using System.Threading;
 
 namespace BrainstormBuddy.Ai;
+using BrainstormBuddy.Voice;
+
 
 /// <summary>
 /// Раздельный учёт LLM-расхода (§8.1 аудита 15.10).
@@ -29,6 +31,8 @@ namespace BrainstormBuddy.Ai;
 public sealed class TokenLedger
 {
     private int _meetingPrompt, _meetingCompletion, _bgPrompt, _bgCompletion;
+    private int _voiceInputText, _voiceOutputText, _voiceInputAudio, _voiceOutputAudio;
+    private long _voiceSessionMillis;
     private int _usageUnknown;
     // Ключ активной встречи (memory-встреча): spend ask'а, стартовавшего в ней,
     // попадает в счётчик встречи только пока ключ совпадает (см. Add).
@@ -41,6 +45,13 @@ public sealed class TokenLedger
     public int BackgroundCompletionTokens => Volatile.Read(ref _bgCompletion);
     public int BackgroundTokens => BackgroundPromptTokens + BackgroundCompletionTokens;
     /// <summary>Провайдер не сообщил usage хотя бы раз (ответы при этом были).</summary>
+    public int VoiceInputTextTokens => Volatile.Read(ref _voiceInputText);
+    public int VoiceOutputTextTokens => Volatile.Read(ref _voiceOutputText);
+    public int VoiceInputAudioTokens => Volatile.Read(ref _voiceInputAudio);
+    public int VoiceOutputAudioTokens => Volatile.Read(ref _voiceOutputAudio);
+    public int VoiceTotalTokens =>
+        VoiceInputTextTokens + VoiceOutputTextTokens + VoiceInputAudioTokens + VoiceOutputAudioTokens;
+    public double VoiceSessionSeconds => Volatile.Read(ref _voiceSessionMillis) / 1000.0;
     public bool UsageUnknown => Volatile.Read(ref _usageUnknown) != 0;
     /// <summary>Счётчики показывать как «расход недоступен»: usage неизвестен, а цифр нет.</summary>
     public bool UsageNotReported => UsageUnknown && MeetingTokens == 0 && BackgroundTokens == 0;
@@ -54,6 +65,11 @@ public sealed class TokenLedger
         Volatile.Write(ref _meetingCompletion, 0);
         Volatile.Write(ref _bgPrompt, 0);
         Volatile.Write(ref _bgCompletion, 0);
+        Volatile.Write(ref _voiceInputText, 0);
+        Volatile.Write(ref _voiceOutputText, 0);
+        Volatile.Write(ref _voiceInputAudio, 0);
+        Volatile.Write(ref _voiceOutputAudio, 0);
+        Volatile.Write(ref _voiceSessionMillis, 0);
         Volatile.Write(ref _usageUnknown, 0);
         Volatile.Write(ref _currentMeetingKey, key);
     }
@@ -107,5 +123,34 @@ public sealed class TokenLedger
             if (completion != 0) Interlocked.Add(ref _meetingCompletion, completion);
         }
         return prompt != 0 || completion != 0;
+    }
+
+    /// <summary>
+    /// Отдельный учёт голосового фулл-дуплекс режима (Cloud Omni): текстовые и аудиотокены
+    /// плюс длительность сессии, не смешиваемые со счётчиком текстовой основной LLM.
+    /// </summary>
+    public bool AddVoice(VoiceUsageReport? report)
+    {
+        if (report == null) return false;
+        if (!report.UsageReported
+            && report.InputTextTokens == 0
+            && report.OutputTextTokens == 0
+            && report.InputAudioTokens == 0
+            && report.OutputAudioTokens == 0
+            && report.SessionSeconds <= 0)
+        {
+            return false;
+        }
+
+        if (report.InputTextTokens > 0) Interlocked.Add(ref _voiceInputText, report.InputTextTokens);
+        if (report.OutputTextTokens > 0) Interlocked.Add(ref _voiceOutputText, report.OutputTextTokens);
+        if (report.InputAudioTokens > 0) Interlocked.Add(ref _voiceInputAudio, report.InputAudioTokens);
+        if (report.OutputAudioTokens > 0) Interlocked.Add(ref _voiceOutputAudio, report.OutputAudioTokens);
+        if (report.SessionSeconds > 0)
+        {
+            var ms = (long)Math.Round(report.SessionSeconds * 1000.0);
+            if (ms > 0) Interlocked.Add(ref _voiceSessionMillis, ms);
+        }
+        return true;
     }
 }

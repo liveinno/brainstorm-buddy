@@ -11,21 +11,35 @@
 
     <Window.Resources>
 
-        <!-- Адаптивные пороги волны 04 (конвертеры переиспользованы из
-             FileTranscriptionWindow.xaml.cs): FtThreshold — ActualWidth ≥ param
-             (580 — перенос панелей кнопок под заголовок); FtHistoryWidth —
-             колонка истории 256/224 по ширине окна (порог 1000, param=40). -->
-        <local:FtWidthThresholdConverter x:Key="FtThreshold"/>
+        <!-- Адаптивная ширина колонки истории (FtHistoryWidth: 256/224 по ширине
+             окна, порог 1000, param=40). Шапки секций — фиксированные два ряда:
+             заголовок сверху, кнопки второй строкой (WrapPanel), поэтому они
+             никогда не перекрывают текст и не сжимаются в один символ. -->
         <local:FtHistoryColumnWidthConverter x:Key="FtHistoryWidth"/>
 
+        <!-- BoolVis — конвертер видимости превью-строки элемента истории
+             (Visibility=...{StaticResource BoolVis} в ItemTemplate ниже);
+             без объявления окно падало XamlParseException при открытии. -->
+        <BooleanToVisibilityConverter x:Key="BoolVis"/>
+
         <!-- Кнопка — глобальный шаблон волны 02 (r8, HoverBrush-hover, BgBrush-press,
-             фокус-рамка 2px); тут только размер текста. PrimaryButton — глобальный. -->
+             фокус-рамка 2px); тут размер текста, единая высота, центрирование
+             контента и явные отступы между соседями (снизу — для переноса
+             WrapPanel; родитель компенсирует отрицательным Margin). -->
         <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
             <Setter Property="Background" Value="{DynamicResource BgMediumBrush}"/>
             <Setter Property="Foreground" Value="{DynamicResource TextBrightBrush}"/>
-            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontSize" Value="13"/>
             <Setter Property="FontWeight" Value="Medium"/>
             <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Padding" Value="12,0"/>
+            <Setter Property="Margin" Value="0,0,8,8"/>
+            <Setter Property="MinHeight" Value="32"/>
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
         </Style>
 
         <!-- ListBox (тёмный, свой шаблон — иначе ПУСТОЙ список рисуется белым дефолтным шаблоном) -->
@@ -59,8 +73,8 @@
             <Setter Property="FontSize" Value="14"/>
             <Setter Property="BorderThickness" Value="0"/>
             <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-            <Setter Property="ToolTip" Value="{Binding ListTitle}"/>
-            <Setter Property="AutomationProperties.Name" Value="{Binding ListTitle}"/>
+            <Setter Property="ToolTip" Value="{Binding DisplayTitle}"/>
+            <Setter Property="AutomationProperties.Name" Value="{Binding DisplayTitle}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ListBoxItem">
@@ -108,6 +122,7 @@
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
             <TextBlock Grid.Row="0" Text="{DynamicResource L_Meet_SidebarHeader}" Style="{StaticResource LabelText}"
@@ -119,7 +134,14 @@
                      ToolTip="{DynamicResource L_Meet_SearchToolTip}"
                      AutomationProperties.Name="{DynamicResource L_Meet_SearchLabel}"
                      TextChanged="OnMeetSearchChanged"/>
-            <Border Grid.Row="2" Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
+            <!-- BB-083: фильтр списка по Пространству (mem_meeting.project_id).
+                 Элементы и подписи заполняет code-behind: без IMemoryStore
+                 комбобокс отключён и показывает «Все пространства». -->
+            <ComboBox Grid.Row="2" x:Name="HistorySpaceFilterCombo" Height="30"
+                      Margin="0,0,0,10" Padding="8,2" FontSize="13" IsEnabled="False"
+                      AutomationProperties.AutomationId="HistorySpaceFilterCombo"
+                      SelectionChanged="OnSpaceFilterChanged"/>
+            <Border Grid.Row="3" Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
                     BorderThickness="1" CornerRadius="10" Padding="4">
                 <Grid>
                     <ListBox x:Name="MeetingList" Background="Transparent" BorderThickness="0"
@@ -150,23 +172,29 @@
                                         <TextBlock Text="{Binding AttachmentCount, Mode=OneWay}" FontSize="12"
                                                    Foreground="{DynamicResource TextDimBrush}"/>
                                     </StackPanel>
-                                    <TextBlock Text="{Binding ListTitle}" FontSize="14" FontWeight="Medium"
+                                    <TextBlock Text="{Binding DisplayTitle, Mode=OneWay}" FontSize="14" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource TextBrightBrush}"
                                                LineHeight="20" LineStackingStrategy="BlockLineHeight"
                                                TextTrimming="CharacterEllipsis"/>
                                 </DockPanel>
-                                <TextBlock FontSize="12" LineHeight="18" LineStackingStrategy="BlockLineHeight" Margin="0,4,0,0"
-                                           Text="{Binding ListSubtitle, Mode=OneWay}" TextTrimming="CharacterEllipsis">
-                                    <TextBlock.Style>
-                                        <Style TargetType="TextBlock">
-                                            <Setter Property="Foreground" Value="{DynamicResource TextBrightBrush}"/>
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
-                                                    <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
-                                                </DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </TextBlock.Style>
-                                </TextBlock>
+                                <!-- Строка 2: дата · длительность · реплик · вложения (приглушённая). -->
+                                <TextBlock FontSize="11.5" LineHeight="16" LineStackingStrategy="BlockLineHeight" Margin="0,3,0,0"
+                                           Foreground="{DynamicResource TextMutedBrush}"
+                                           Text="{Binding MetaLine, Mode=OneWay}" TextTrimming="CharacterEllipsis"/>
+                                <!-- Строка бейджа Пространства и типа треда (BB-083):
+                                     «Работа · Чат», «Финансы · Звонок», «🔒 NDA · Чат».
+                                     Скрыта, когда у записи нет привязки к треду
+                                     (IMemoryStore не задан — список истории не меняется). -->
+                                <TextBlock FontSize="10.5" FontWeight="Medium" LineHeight="15"
+                                           LineStackingStrategy="BlockLineHeight" Margin="0,2,0,0"
+                                           Foreground="{DynamicResource AccentBrush}"
+                                           Visibility="{Binding HasSpaceBadge, Converter={StaticResource BoolVis}, Mode=OneWay}"
+                                           Text="{Binding SpaceBadge, Mode=OneWay}" TextTrimming="CharacterEllipsis"/>
+                                <!-- Строка 3: превью первой реплики — только когда отличается от титула. -->
+                                <TextBlock FontSize="11" LineHeight="15" LineStackingStrategy="BlockLineHeight" Margin="0,2,0,0"
+                                           Foreground="{DynamicResource TextDimBrush}"
+                                           Visibility="{Binding HasPreview, Converter={StaticResource BoolVis}, Mode=OneWay}"
+                                           Text="{Binding PreviewLine, Mode=OneWay}" TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
                         </DataTemplate>
                     </ListBox.ItemTemplate>
@@ -225,6 +253,11 @@
                                Foreground="{DynamicResource AccentBrush}"/>
                     <TextBlock Text="{DynamicResource L_Meet_Subtitle}" Style="{StaticResource BodyText}"
                                Foreground="{DynamicResource TextMutedBrush}" Margin="0,6,0,0"/>
+                    <!-- BB-083: закреплённая «Цель треда» (mem_meeting.pinned_goal_md)
+                         — одна строка-превью в шапке, текст задаёт code-behind. -->
+                    <TextBlock x:Name="ThreadGoalText" Visibility="Collapsed" FontSize="12"
+                               Foreground="{DynamicResource TextDimBrush}"
+                               TextTrimming="CharacterEllipsis" Margin="0,4,0,0"/>
                 </StackPanel>
             </DockPanel>
 
@@ -245,31 +278,40 @@
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
-                        <!-- Ответы ИИ из журнала (сворачиваемый раздел). -->
-                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="2*" MinHeight="184" x:Name="TranscriptRow"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="1*" MinHeight="186" x:Name="SummaryRow"/>
                     </Grid.RowDefinitions>
 
-                    <!-- Прикреплённые файлы встречи: сворачиваемая секция «Файлы (N)».
-                         Скрыта целиком, пока у встречи нет вложений (FilesSection). -->
-                    <Border Grid.Row="0" x:Name="FilesSection" Visibility="Collapsed" Margin="0,0,0,10"
+                    <!-- «Файлы (N)» + «Ответы ИИ (N)»: кнопки-раскрывашки в ОДНОЙ
+                         строке (экономия вертикали, Image #2); их спойлер-панели
+                         раскрываются независимо прямо под строкой кнопок.
+                         Общий бордер виден, пока есть хотя бы одна секция. -->
+                    <Border Grid.Row="0" x:Name="FilesAiSection" Visibility="Collapsed" Margin="0,0,0,10"
                             BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
                             CornerRadius="8" Padding="8" Background="{DynamicResource BgDarkerBrush}">
                         <StackPanel>
-                            <Button x:Name="FilesToggleBtn" Click="OnFilesToggle" HorizontalContentAlignment="Left"
-                                    AutomationProperties.AutomationId="MeetingFilesToggle">
-                                <StackPanel Orientation="Horizontal">
-                                    <!-- Та же векторная скрепка (GeoPaperclip), что в списке встреч. -->
-                                    <Path Data="{DynamicResource GeoPaperclip}" Width="13" Height="13"
-                                          Stretch="Uniform" Stroke="{DynamicResource TextDimBrush}"
-                                          StrokeThickness="1.8" Margin="0,0,5,0"
-                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                                          VerticalAlignment="Center"/>
-                                    <TextBlock x:Name="FilesHeaderText" Text="{DynamicResource L_Att_FilesHeaderFmt}"/>
-                                </StackPanel>
-                            </Button>
+                            <WrapPanel Orientation="Horizontal">
+                                <Button x:Name="FilesToggleBtn" Click="OnFilesToggle"
+                                        HorizontalContentAlignment="Left" Margin="0,0,12,0"
+                                        AutomationProperties.AutomationId="MeetingFilesToggle">
+                                    <StackPanel Orientation="Horizontal">
+                                        <!-- Та же векторная скрепка (GeoPaperclip), что в списке встреч. -->
+                                        <Path Data="{DynamicResource GeoPaperclip}" Width="13" Height="13"
+                                              Stretch="Uniform" Stroke="{DynamicResource TextDimBrush}"
+                                              StrokeThickness="1.8" Margin="0,0,5,0"
+                                              StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                              VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="FilesHeaderText" Text="{DynamicResource L_Att_FilesHeaderFmt}"/>
+                                    </StackPanel>
+                                </Button>
+                                <Button x:Name="AiAnswersToggleBtn" Click="OnAiAnswersToggle"
+                                        HorizontalContentAlignment="Left" Margin="0"
+                                        AutomationProperties.AutomationId="MeetingAiAnswersToggle">
+                                    <TextBlock x:Name="AiAnswersHeaderText" Text=""
+                                               VerticalAlignment="Center"/>
+                                </Button>
+                            </WrapPanel>
                             <ItemsControl x:Name="FilesList" ItemsSource="{Binding AttachFiles}"
                                           Margin="0,8,0,0" Visibility="Collapsed">
                                 <ItemsControl.ItemTemplate>
@@ -291,27 +333,49 @@
                                             </StackPanel>
                                             <WrapPanel Grid.Row="1" Orientation="Horizontal" Margin="0,4,0,0">
                                                 <Button Tag="{Binding Doc}" Click="OnAttachmentOpen"
-                                                        ToolTip="{DynamicResource L_Att_OpenFile}" Margin="0,0,4,0" Padding="6,2">
+                                                        ToolTip="{DynamicResource L_Att_OpenFile}" Margin="0,0,8,0" Padding="10,3">
                                                     <TextBlock Text="{DynamicResource L_Att_OpenFile}"/>
                                                 </Button>
                                                 <Button Tag="{Binding Doc}" Click="OnAttachmentSaveAs"
-                                                        ToolTip="{DynamicResource L_Att_SaveAs}" Margin="0,0,4,0" Padding="6,2">
+                                                        ToolTip="{DynamicResource L_Att_SaveAs}" Margin="0,0,8,0" Padding="10,3">
                                                     <TextBlock Text="{DynamicResource L_Att_SaveAs}"/>
                                                 </Button>
                                                 <Button Tag="{Binding Doc}" Click="OnAttachmentUseInCurrent"
-                                                        ToolTip="{DynamicResource L_Att_UseInCurrent}" Margin="0,0,4,0" Padding="6,2">
+                                                        ToolTip="{DynamicResource L_Att_UseInCurrent}" Margin="0,0,8,0" Padding="10,3">
                                                     <TextBlock Text="{DynamicResource L_Att_UseInCurrent}"/>
                                                 </Button>
                                                 <Button Tag="{Binding Doc}" Click="OnAttachmentExtractFacts"
-                                                        ToolTip="{DynamicResource L_Att_ExtractFactsBtn}" Margin="0,0,4,0" Padding="6,2">
+                                                        ToolTip="{DynamicResource L_Att_ExtractFactsBtn}" Margin="0,0,8,0" Padding="10,3">
                                                     <TextBlock Text="{DynamicResource L_Att_ExtractFactsBtn}"/>
                                                 </Button>
                                                 <Button Tag="{Binding Doc}" Click="OnAttachmentDelete"
-                                                        ToolTip="{DynamicResource L_Att_DeleteFile}" Margin="0,0,4,0" Padding="6,2">
+                                                        ToolTip="{DynamicResource L_Att_DeleteFile}" Margin="0,0,8,0" Padding="10,3">
                                                     <TextBlock Text="{DynamicResource L_Att_DeleteFile}"/>
                                                 </Button>
                                             </WrapPanel>
                                         </Grid>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <!-- Ответы ИИ из журнала встречи (роль «answer»): спойлер
+                                 под той же строкой кнопок, раскрытие независимое. -->
+                            <ItemsControl x:Name="AiAnswersList" ItemsSource="{Binding AiAnswers}"
+                                          Margin="0,8,0,0" Visibility="Collapsed">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Margin="0,0,0,8" Padding="8" CornerRadius="6"
+                                                Background="{DynamicResource PanelBrush}"
+                                                BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
+                                            <StackPanel>
+                                                <TextBlock Text="{Binding Header}" FontSize="12"
+                                                           Foreground="{DynamicResource TextMutedBrush}"
+                                                           TextTrimming="CharacterEllipsis" Margin="0,0,0,4"/>
+                                                <ScrollViewer MaxHeight="240" VerticalScrollBarVisibility="Auto"
+                                                              HorizontalScrollBarVisibility="Disabled" Focusable="False">
+                                                    <controls:MarkdownView Text="{Binding Text}" BaseFontSize="14"/>
+                                                </ScrollViewer>
+                                            </StackPanel>
+                                        </Border>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
@@ -324,7 +388,8 @@
                             BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
                             CornerRadius="8" Padding="8" Background="{DynamicResource BgDarkerBrush}">
                         <StackPanel>
-                            <Button x:Name="ImagesToggleBtn" Click="OnImagesToggle" HorizontalContentAlignment="Left">
+                            <Button x:Name="ImagesToggleBtn" Click="OnImagesToggle" HorizontalContentAlignment="Left"
+                                    HorizontalAlignment="Left" Margin="0">
                                 <TextBlock x:Name="ImagesHeaderText" Text="{DynamicResource L_ImgSection}"/>
                             </Button>
                             <ItemsControl x:Name="MeetingImagesList" Margin="0,8,0,0" Visibility="Collapsed">
@@ -367,123 +432,55 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- Ответы ИИ из журнала встречи: сворачиваемый раздел со
-                         списком сохранённых ответов модели (роль «answer»).
-                         Реплики участников остаются в транскрипте обычным текстом.
-                         Секция скрыта, пока у встречи нет ответов. -->
-                    <Border Grid.Row="2" x:Name="AiAnswersSection" Visibility="Collapsed" Margin="0,0,0,10"
-                            BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                            CornerRadius="8" Padding="8" Background="{DynamicResource BgDarkerBrush}">
-                        <StackPanel>
-                            <Button x:Name="AiAnswersToggleBtn" Click="OnAiAnswersToggle" HorizontalContentAlignment="Left"
-                                    AutomationProperties.AutomationId="MeetingAiAnswersToggle">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock x:Name="AiAnswersHeaderText" Text=""
-                                               VerticalAlignment="Center"/>
-                                </StackPanel>
-                            </Button>
-                            <ItemsControl x:Name="AiAnswersList" ItemsSource="{Binding AiAnswers}"
-                                          Margin="0,8,0,0" Visibility="Collapsed">
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate>
-                                        <Border Margin="0,0,0,8" Padding="8" CornerRadius="6"
-                                                Background="{DynamicResource PanelBrush}"
-                                                BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
-                                            <StackPanel>
-                                                <TextBlock Text="{Binding Header}" FontSize="12"
-                                                           Foreground="{DynamicResource TextMutedBrush}"
-                                                           TextTrimming="CharacterEllipsis" Margin="0,0,0,4"/>
-                                                <ScrollViewer MaxHeight="240" VerticalScrollBarVisibility="Auto"
-                                                              HorizontalScrollBarVisibility="Disabled" Focusable="False">
-                                                    <controls:MarkdownView Text="{Binding Text}" BaseFontSize="14"/>
-                                                </ScrollViewer>
-                                            </StackPanel>
-                                        </Border>
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
-                        </StackPanel>
-                    </Border>
-
                     <!-- Транскрипт -->
-                    <Grid Grid.Row="3">
+                    <Grid Grid.Row="2">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="*"/>
                         </Grid.RowDefinitions>
-                        <!-- Шапка: заголовок слева, кнопки справа в той же строке.
-                             При ширине правой области <580 кнопки переходят под заголовок
-                             (вторая строка, зазор 8) — переключение стилем по ActualWidth,
-                             как у FileTranscriptionWindow (пороги 760/680). -->
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                            </Grid.RowDefinitions>
-                            <TextBlock Grid.Row="0" Grid.Column="0"
-                                       Text="{DynamicResource L_Meet_TranscriptHeader}"
-                                       Foreground="{DynamicResource TextDimBrush}" VerticalAlignment="Center">
-                                <TextBlock.Style>
-                                    <Style TargetType="TextBlock" BasedOn="{StaticResource LabelText}">
-                                        <Style.Triggers>
-                                            <DataTrigger Value="False">
-                                                <DataTrigger.Binding>
-                                                    <Binding Path="ActualWidth" ElementName="WorkArea"
-                                                             Converter="{StaticResource FtThreshold}" ConverterParameter="580"/>
-                                                </DataTrigger.Binding>
-                                                <Setter Property="Grid.ColumnSpan" Value="2"/>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
-                            <WrapPanel>
-                                <WrapPanel.Style>
-                                    <Style TargetType="WrapPanel">
-                                        <Setter Property="Grid.Row" Value="0"/>
-                                        <Setter Property="Grid.Column" Value="1"/>
-                                        <Setter Property="Margin" Value="0,0,0,-8"/>
-                                        <Style.Triggers>
-                                            <DataTrigger Value="False">
-                                                <DataTrigger.Binding>
-                                                    <Binding Path="ActualWidth" ElementName="WorkArea"
-                                                             Converter="{StaticResource FtThreshold}" ConverterParameter="580"/>
-                                                </DataTrigger.Binding>
-                                                <Setter Property="Grid.Row" Value="1"/>
-                                                <Setter Property="Grid.Column" Value="0"/>
-                                                <Setter Property="Grid.ColumnSpan" Value="2"/>
-                                                <Setter Property="Margin" Value="0,8,0,-8"/>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </WrapPanel.Style>
-                                <Button Margin="0,0,8,8" Click="OnCopyTranscript">
+                        <!-- Шапка: заголовок первой строкой, кнопки — второй
+                             (WrapPanel переносит их при нехватке ширины). Ряды
+                             независимы: кнопки никогда не наезжают на текст и
+                             не сжимаются в один символ при 920px+. -->
+                        <StackPanel>
+                            <TextBlock Text="{DynamicResource L_Meet_TranscriptHeader}"
+                                       Style="{StaticResource LabelText}"
+                                       Foreground="{DynamicResource TextDimBrush}"/>
+                            <WrapPanel Margin="0,8,0,-8">
+                                <!-- BB-083: «Продолжить тред» — вернуться в этот тред
+                                     в главном окне (ContinueThreadRequested в code-behind).
+                                     Текст задаётся в конструкторе через UiText.Tr. -->
+                                <Button x:Name="ContinueThreadButton" IsEnabled="False"
+                                        AutomationProperties.AutomationId="ContinueThreadButton"
+                                        Click="OnContinueThread">
                                     <StackPanel Orientation="Horizontal">
-                                        <Image Source="{DynamicResource BuddySettings.Icon.Copy.Default}" Width="16" Height="16" Margin="0,0,6,0"/>
-                                        <TextBlock Text="{DynamicResource L_Meet_CopyAllBtn}"/>
+                                        <TextBlock Text="↩" FontSize="15" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="ContinueThreadLabel" VerticalAlignment="Center"/>
                                     </StackPanel>
                                 </Button>
-                                <Button Margin="0,0,8,8" Click="OnDownloadTranscript">
+                                <Button Click="OnCopyTranscript">
                                     <StackPanel Orientation="Horizontal">
-                                        <Image Source="{DynamicResource BuddySettings.Icon.BrowseFolder.Default}" Width="16" Height="16" Margin="0,0,6,0"/>
-                                        <TextBlock Text="{DynamicResource L_Meet_DownloadBtn}"/>
+                                        <Image Source="{DynamicResource BuddySettings.Icon.Copy.Default}" Width="16" Height="16" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                        <TextBlock Text="{DynamicResource L_Meet_CopyAllBtn}" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+                                <Button Click="OnDownloadTranscript">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Image Source="{DynamicResource BuddySettings.Icon.BrowseFolder.Default}" Width="16" Height="16" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                        <TextBlock Text="{DynamicResource L_Meet_DownloadBtn}" VerticalAlignment="Center"/>
                                     </StackPanel>
                                 </Button>
                                 <Button x:Name="ExtractBtn" Margin="0,0,0,8"
                                         ToolTip="{DynamicResource L_Meet_ExtractToMemoryToolTip}"
                                         Click="OnExtractToMemory" IsEnabled="False">
                                     <StackPanel Orientation="Horizontal">
-                                        <Image Source="{DynamicResource BuddyExtra.Icon.Brain.Default}" Width="16" Height="16" Margin="0,0,6,0"/>
-                                        <TextBlock Text="{DynamicResource L_Meet_ExtractToMemory}"/>
+                                        <Image Source="{DynamicResource BuddyExtra.Icon.Brain.Default}" Width="16" Height="16" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                        <TextBlock Text="{DynamicResource L_Meet_ExtractToMemory}" VerticalAlignment="Center"/>
                                     </StackPanel>
                                 </Button>
                             </WrapPanel>
-                        </Grid>
+                        </StackPanel>
                         <Grid x:Name="TranscriptSearchPanel" Grid.Row="1" Margin="0,8,0,0">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
@@ -533,81 +530,42 @@
                         </TextBox>
                     </Grid>
 
-                    <GridSplitter Grid.Row="4" Height="4" HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                    <GridSplitter Grid.Row="3" Height="4" HorizontalAlignment="Stretch" VerticalAlignment="Center"
                                   Margin="0,4" Background="{DynamicResource BorderBrush}" ResizeBehavior="PreviousAndNext"/>
 
                     <!-- Саммари -->
-                    <Grid Grid.Row="5">
+                    <Grid Grid.Row="4">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="*"/>
                         </Grid.RowDefinitions>
-                        <Grid Margin="0,2,0,0">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                            </Grid.RowDefinitions>
-                            <TextBlock Grid.Row="0" Grid.Column="0"
-                                       Text="{DynamicResource L_Meet_SummaryHeader}"
-                                       Foreground="{DynamicResource TextDimBrush}" VerticalAlignment="Center">
-                                <TextBlock.Style>
-                                    <Style TargetType="TextBlock" BasedOn="{StaticResource LabelText}">
-                                        <Style.Triggers>
-                                            <DataTrigger Value="False">
-                                                <DataTrigger.Binding>
-                                                    <Binding Path="ActualWidth" ElementName="WorkArea"
-                                                             Converter="{StaticResource FtThreshold}" ConverterParameter="580"/>
-                                                </DataTrigger.Binding>
-                                                <Setter Property="Grid.ColumnSpan" Value="2"/>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
-                            <WrapPanel>
-                                <WrapPanel.Style>
-                                    <Style TargetType="WrapPanel">
-                                        <Setter Property="Grid.Row" Value="0"/>
-                                        <Setter Property="Grid.Column" Value="1"/>
-                                        <Setter Property="Margin" Value="0,0,0,-8"/>
-                                        <Style.Triggers>
-                                            <DataTrigger Value="False">
-                                                <DataTrigger.Binding>
-                                                    <Binding Path="ActualWidth" ElementName="WorkArea"
-                                                             Converter="{StaticResource FtThreshold}" ConverterParameter="580"/>
-                                                </DataTrigger.Binding>
-                                                <Setter Property="Grid.Row" Value="1"/>
-                                                <Setter Property="Grid.Column" Value="0"/>
-                                                <Setter Property="Grid.ColumnSpan" Value="2"/>
-                                                <Setter Property="Margin" Value="0,8,0,-8"/>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </WrapPanel.Style>
+                        <!-- Шапка саммари: заголовок первой строкой, кнопки — второй
+                             (WrapPanel переносит их при нехватке ширины). -->
+                        <StackPanel Margin="0,2,0,0">
+                            <TextBlock Text="{DynamicResource L_Meet_SummaryHeader}"
+                                       Style="{StaticResource LabelText}"
+                                       Foreground="{DynamicResource TextDimBrush}"/>
+                            <WrapPanel Margin="0,8,0,-8">
                                 <Button x:Name="SummaryBtn" Content="{DynamicResource L_Meet_SummaryBtn}" Style="{StaticResource PrimaryButton}"
-                                        Click="OnGenerateSummary" IsEnabled="False" Margin="0,0,8,8"/>
+                                        Click="OnGenerateSummary" IsEnabled="False"/>
                                 <!-- §5: остановка долгой генерации. Видна всегда, активна
                                      только пока резюме строится; отмена не стирает старое. -->
                                 <Button x:Name="SummaryStopBtn" Content="{DynamicResource L_Meet_SummaryStopBtn}"
-                                        Click="OnStopSummary" IsEnabled="False" Margin="0,0,8,8"/>
-                                <Button Click="OnCopySummary" Margin="0,0,8,8">
+                                        Click="OnStopSummary" IsEnabled="False"/>
+                                <Button Click="OnCopySummary">
                                     <StackPanel Orientation="Horizontal">
-                                        <Image Source="{DynamicResource BuddySettings.Icon.Copy.Default}" Width="16" Height="16" Margin="0,0,6,0"/>
-                                        <TextBlock Text="{DynamicResource L_Meet_CopyAllBtn}"/>
+                                        <Image Source="{DynamicResource BuddySettings.Icon.Copy.Default}" Width="16" Height="16" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                        <TextBlock Text="{DynamicResource L_Meet_CopyAllBtn}" VerticalAlignment="Center"/>
                                     </StackPanel>
                                 </Button>
                                 <Button Click="OnDownloadSummary" Margin="0,0,0,8">
                                     <StackPanel Orientation="Horizontal">
-                                        <Image Source="{DynamicResource BuddySettings.Icon.BrowseFolder.Default}" Width="16" Height="16" Margin="0,0,6,0"/>
-                                        <TextBlock Text="{DynamicResource L_Meet_DownloadBtn}"/>
+                                        <Image Source="{DynamicResource BuddySettings.Icon.BrowseFolder.Default}" Width="16" Height="16" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                        <TextBlock Text="{DynamicResource L_Meet_DownloadBtn}" VerticalAlignment="Center"/>
                                     </StackPanel>
                                 </Button>
                             </WrapPanel>
-                        </Grid>
+                        </StackPanel>
                         <!-- Саммари — markdown-компонент: форматирование применяется
                              при отрисовке, исходный текст с разметкой хранится. -->
                         <Border Grid.Row="1" Margin="0,8,0,0" MinHeight="140"

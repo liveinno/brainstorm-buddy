@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Сборка инсталляторов BrainstormBuddy — две версии:
-#   • Lite  → installer-inno/BrainstormBuddy-Setup-Lite.exe  (~0.7 ГБ): приложение + GigaAM v3+v2.
+#   • Lite  → installer-inno/BrainstormBuddy-Setup-Lite.exe  (~0.7 ГБ): приложение + GigaAM v3.
 #   • Full  → installer-inno/BrainstormBuddy-Setup-Full.exe  (~1.3 ГБ):  + офлайн Whisper.
 # Шаги: self-contained publish → копируем модели → ISCC дважды (Lite без ключа, Full с /DIncludeWhisper).
 set -euo pipefail
@@ -64,19 +64,11 @@ for asm in System.Text.Json System.Text.Encodings.Web; do
   fi
 done
 
-echo "[2/4] Копирую офлайн-модель GigaAM + labels + лицензии…"
+echo "[2/4] Копирую офлайн-модель GigaAM v3 + лицензии…"
 # Бэклог №20: artifacts/ в .gitignore → у свежего клона каталога нет, и cp роняет скрипт.
 # Даём понятную ошибку вместо молчаливого падения на set -e.
-if [ ! -f artifacts/gigaam/v2_ctc.onnx ] || [ ! -f artifacts/gigaam/labels.json ]; then
-  echo "ОШИБКА: нет офлайн-модели GigaAM." >&2
-  echo "  Положите в artifacts/gigaam/:" >&2
-  echo "    v2_ctc.onnx   — экспорт GigaAM-CTC (tools/gigaam_export, см. docs/INSTALLER.md §dev)" >&2
-  echo "    labels.json   — словарь меток" >&2
-  echo "  Без них собирается только перенос publish\\, инсталлятор — нет." >&2
-  exit 3
-fi
-# v3 — дефолтный движок (Audio.SttEngine="native3"): как и v2, обязательна — без неё
-# свежая установка на чистом ПК ушла бы в remote. Отсутствие роняет сборку, как v2.
+# GigaAM v3 — дефолтный и единственный встроенный движок (Audio.SttEngine="native3"),
+# v2 удалён: без неё свежая установка на чистом ПК ушла бы в remote.
 if [ ! -f artifacts/gigaam-v3/v3_e2e_ctc.int8.onnx ] || [ ! -f artifacts/gigaam-v3/v3_e2e_ctc_vocab.txt ]; then
   echo "ОШИБКА: нет модели GigaAM v3 (дефолтный STT-движок)." >&2
   echo "  Положите в artifacts/gigaam-v3/:" >&2
@@ -85,8 +77,6 @@ if [ ! -f artifacts/gigaam-v3/v3_e2e_ctc.int8.onnx ] || [ ! -f artifacts/gigaam-
   exit 3
 fi
 mkdir -p publish/app-inno/models
-cp -f artifacts/gigaam/v2_ctc.onnx publish/app-inno/models/
-cp -f artifacts/gigaam/labels.json  publish/app-inno/models/
 cp -f artifacts/gigaam-v3/v3_e2e_ctc.int8.onnx publish/app-inno/models/
 cp -f artifacts/gigaam-v3/v3_e2e_ctc_vocab.txt publish/app-inno/models/
 # Движок диаризации Nemotron (nemo-speech бандл + GGUF) — ОБЯЗАТЕЛЬНЫЙ
@@ -130,8 +120,18 @@ echo "      + Nemotron-3-Diarization GGUF скопирован"
 # THIRD-PARTY-NOTICES кладём в свип publish\* (Source ..\..\THIRD-PARTY... ISCC молча не паковал).
 cp -f THIRD-PARTY-NOTICES.txt publish/app-inno/
 
-# Руководства (user/admin, docx+pdf) — в {app}\docs. Имена файлов несут версию продукта —
-# берём её из csproj, чтобы старые *_2.5.x рядом в docs/manuals не попали в поставку.
+# Browser Relay extension (MV3, unpacked) — обязательная часть поставки:
+# ставится в {app}\browser-extension, владелец грузит его через
+# chrome://extensions → «Загрузить распакованное» (BB-088).
+if [ ! -f browser-extension/manifest.json ]; then
+  echo "ОШИБКА: нет browser-extension/manifest.json — расширение обязано поставляться." >&2
+  exit 3
+fi
+mkdir -p publish/app-inno/browser-extension
+cp -f browser-extension/* publish/app-inno/browser-extension/
+
+# В поставку входит только русское руководство пользователя PDF текущей версии.
+# Версию берём из csproj, чтобы старые руководства не попали в установщик.
 BB_VER=$(grep -oP '<Version>\s*\K[^<\s]+' BrainstormBuddy/BrainstormBuddy.csproj)
 if [ -z "$BB_VER" ]; then
   echo "ОШИБКА: не удалось прочитать <Version> из BrainstormBuddy/BrainstormBuddy.csproj" >&2
@@ -142,14 +142,14 @@ fi
 rm -rf publish/app-inno/docs
 mkdir -p publish/app-inno/docs
 shopt -s nullglob
-MANUALS=(docs/manuals/Руководство_*_BrainstormBuddy_${BB_VER}.docx docs/manuals/Руководство_*_BrainstormBuddy_${BB_VER}.pdf)
-if [ ${#MANUALS[@]} -ne 4 ]; then
-  echo "ОШИБКА: в docs/manuals/ найдено ${#MANUALS[@]} файлов руководств для версии ${BB_VER} (нужно ровно 4)." >&2
-  echo "  Сгенерируйте: python docs/manuals/build_manuals_bb.py" >&2
+
+USER_PDF="docs/manuals/Руководство_пользователя_BrainstormBuddy_${BB_VER}.pdf"
+if [ ! -f "$USER_PDF" ]; then
+  echo "ОШИБКА: нет русского PDF-руководства пользователя для ${BB_VER}." >&2
   exit 4
 fi
-cp -f "${MANUALS[@]}" publish/app-inno/docs/
-echo "      + руководства ${BB_VER} скопированы в publish/app-inno/docs (4 файла)"
+cp -f "$USER_PDF" publish/app-inno/docs/
+echo "      + руководство пользователя RU PDF ${BB_VER} скопировано в publish/app-inno/docs"
 
 # Ищем модель Whisper для Full-сборки: сначала репозиторный artifacts/whisper, затем %APPDATA%.
 WHISPER_SRC=""
@@ -186,11 +186,38 @@ if [ "$BUILD_FULL" = "1" ]; then
   fi
 fi
 
+# Локальный TTS-каскад. Silero v4 (~39 МБ) и референс-голоса (~1.3 МБ) — в обе
+# сборки (Lite включительно: «голос из коробки» для локального каскада).
+# 2.61.0: Qwen3-TTS 0.6B ONNX (~5.6 ГБ) снят с рантайма и из инсталлятора —
+# каталог не копируем даже если есть в artifacts/tts; докачка в приложении
+# заблокирована (LocalTtsManager._qwenEnabled), веса не нужны ни в одной сборке.
+# artifacts/tts опционален (в .gitignore): при отсутствии warn+skip — первый
+# прогрев докачает Silero в %APPDATA%\BrainstormBuddy\models\tts.
+if [ -d artifacts/tts ]; then
+  mkdir -p publish/app-inno/models/tts
+  for d in silero-v4 voices; do
+    if [ -d "artifacts/tts/$d" ]; then
+      cp -rf "artifacts/tts/$d" publish/app-inno/models/tts/
+      echo "      + TTS $d → models/tts (Silero/голоса — в Lite и Full)"
+    fi
+  done
+else
+  echo "      ! artifacts/tts отсутствует — Silero докачается при первом запуске"
+fi
+
+# 2.61.0: страхуемся от «протекших» артефактов Qwen в publish — старый
+# инкрементальный каталог весов и ort-cuda (~277 МБ, нужны только CUDA-сессии
+# Qwen) не должны попасть в установку. В .iss они и так исключены из свипа
+# (Excludes: ort-cuda\*, Source на qwen3-tts-* убран), rm здесь — дешёвая
+# защита от мусора в SHA256SUMS и лишних байтов паблиша.
+rm -rf publish/app-inno/models/tts/qwen3-tts-0.6b-onnx \
+       publish/app-inno/ort-cuda
+
 echo "[3/4] Компиляция Lite (только GigaAM)…"
 # Сносим инсталляторы прошлых прогонов: иначе при Lite-only сборке устаревший
 # BrainstormBuddy-Setup-Full.exe попал бы в SHA256SUMS — хэш «не этой сборки»
 # прошёл бы как доказательство. (nullglob включён выше → пустой rm безопасен.)
-rm -f "$OUT_DIR"/BrainstormBuddy-Setup-*.exe
+rm -f "$OUT_DIR"/BrainstormBuddy-Setup-*.exe "$OUT_DIR"/BrainstormBuddy-Setup-*.bin
 # MSYS_NO_PATHCONV — иначе git-bash конвертирует аргумент /D... в путь и ISCC падает.
 MSYS_NO_PATHCONV=1 "$ISCC" /O"$OUT_DIR" packaging/inno/BrainstormBuddy.iss
 

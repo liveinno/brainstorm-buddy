@@ -38,6 +38,10 @@ public class AgentOrchestrator
 
     /// <summary>Гонять агентов ПОСЛЕДОВАТЕЛЬНО (не параллельно) — чтобы не перегружать прокси/API.</summary>
     public bool Sequential { get; set; } = false;
+    /// <summary>Опциональный декоратор системного промпта агента (вызывается на
+    /// КАЖДЫЙ запрос — живой контекст вроде активной voice-сессии). null → промпт
+    /// идёт как собран из роли/шаблона.</summary>
+    public Func<string, string>? SystemPromptDecorator { get; set; }
     /// <summary>Пауза между запросами (мс) в последовательном режиме — против rate-limit.</summary>
     public int InterRequestDelayMs { get; set; } = 0;
     /// <summary>Ретраи при пустом ответе/ошибке (пустой ответ часто = временный rate-limit).</summary>
@@ -118,6 +122,7 @@ public class AgentOrchestrator
         try
         {
             var systemPrompt = BuildSystemPrompt(agent, profileText);
+            if (SystemPromptDecorator is { } promptDecorator) systemPrompt = promptDecorator(systemPrompt);
 
             // Stateless: НЕ подаём агенту его прошлые ответы. Иначе qwen 3b залипает и дословно
             // повторяет прежний ответ на все реплики (вырожденный цикл — главный BLOCKER).

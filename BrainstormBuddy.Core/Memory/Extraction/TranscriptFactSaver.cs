@@ -31,35 +31,51 @@ public static class TranscriptFactSaver
             if (d.Kind != MemoryDirectiveKind.Add) { dup++; continue; }
             var norm = TranscriptFactExtractor.NormalizeFact(d.Old);
             if (norm.Length == 0) { dup++; continue; }
-            if (!existing.Add(norm)) { dup++; continue; }
+            // Дедуп в пределах той же сферы, что выберет writer: идентичные
+            // факты в разных сферах — разные записи (#20), идентичные в одной — дубль.
+            var scope = MemoryScopeResolver.ResolveScope(store, d.Space, meetingId, inferText: d.Old);
+            var key = $"{scope.Type}:{scope.Id?.ToString() ?? "-"}:{norm}";
+            if (!existing.Add(key)) { dup++; continue; }
 
             var applied = await writer.ApplyAsync(new[] { d }, meetingId, ct).ConfigureAwait(false);
             if (applied.Count > 0) added++;
-            else { dup++; existing.Remove(norm); }   // writer отклонил (напр. обрезка до пустоты)
+            else { dup++; existing.Remove(key); }   // writer отклонил (напр. обрезка до пустоты)
+        }
+
+        // Появились новые факты — актуализируем раздел «Люди» (debounced:
+        // подряд идущие сохранения не плодят дубликаты people_sync).
+        if (added > 0)
+        {
+            try { PeopleAutoSyncService.EnqueueDebounced(store); }
+            catch { /* синхронизация людей не должна ломать сохранение фактов */ }
         }
 
         return new TranscriptSaveResult(added, dup, failed);
     }
 
-    // Тексты уже живых фактов (Active + Pending) для дедупа. Падающий стор не должен
-    // блокировать сохранение - тогда просто без пред-дедупа (writer всё равно запишет).
+    // Ключи «сфера + текст» уже живых фактов (Active + Pending) для дедупа в
+    // пределах сферы. Падающий стор не должен блокировать сохранение - тогда
+    // просто без пред-дедупа (writer всё равно запишет).
     private static HashSet<string> ExistingFactTexts(IMemoryStore store)
     {
         var set = new HashSet<string>(StringComparer.Ordinal);
         try
         {
             foreach (var it in store.ListItems(status: MemoryItemStatus.Active, limit: 5000))
-                AddNormalized(set, it.Content);
+                AddNormalized(set, it);
             foreach (var it in store.ListItems(status: MemoryItemStatus.Pending, limit: 5000))
-                AddNormalized(set, it.Content);
+                AddNormalized(set, it);
         }
         catch { /* стор без поддержки выборки - сохраняем без пред-фильтра */ }
         return set;
     }
 
-    private static void AddNormalized(HashSet<string> set, string? content)
+    private static void AddNormalized(HashSet<string> set, MemoryItem it)
     {
-        if (string.IsNullOrWhiteSpace(content)) return;
-        set.Add(TranscriptFactExtractor.NormalizeFact(content));
+        if (string.IsNullOrWhiteSpace(it.Content)) return;
+        var scope = it.ScopeType;
+        var scopeId = it.ScopeId?.ToString() ?? "-";
+        set.Add($"{scope}:{scopeId}:{TranscriptFactExtractor.NormalizeFact(it.Content)}");
     }
+
 }

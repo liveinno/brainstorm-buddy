@@ -2,15 +2,18 @@
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 using BrainstormBuddy.Config;
 using BrainstormBuddy.Native;
 using BrainstormBuddy.Transcription;
+using BrainstormBuddy.Voice.Tts;
 using Key = System.Windows.Input.Key;
 
 namespace BrainstormBuddy;
@@ -29,6 +32,8 @@ public partial class OverlayWindow : Window
     private DispatcherTimer _blinkTimer;
     private bool _blinkOn;
     private bool _llmBlink;
+    private bool _showStageTimings = true;
+    private bool _hasStageTimings;
 
     // Геометрия окна (позиция/размер): дебаунс-сохранение после ресайза и
     // восстановление сохранённого прямоугольника в ApplyUiConfig/Initialize.
@@ -76,11 +81,22 @@ public partial class OverlayWindow : Window
         pair.IsManual = isManual;
         pair.RequestQuestion = pair.Question;
         _pendingRequests[id] = req;
+        RunOnUi(() =>
+        {
+            _transientHold = false;
+            ++_flashToken;
+            UpdateCombinedStatus();
+        });
         return req;
     }
 
     /// <summary>Снять запрос из активных (идемпотентно: false, если уже снят).</summary>
-    public bool EndRequest(PendingRequest req) => _pendingRequests.TryRemove(req.RequestId, out _);
+    public bool EndRequest(PendingRequest req)
+    {
+        var removed = _pendingRequests.TryRemove(req.RequestId, out _);
+        if (removed) UpdateCombinedStatus();
+        return removed;
+    }
 
     // Timeline (2 min, 500ms per sample = 240 samples).
     // Рендер — эквалайзер как в design/main frame: бар 3px + промежуток 1px,
@@ -121,6 +137,11 @@ public partial class OverlayWindow : Window
     public OverlayWindow()
     {
         InitializeComponent();
+
+        // BB-083: полоса Пространств/Тредов — подписки кнопок и контекстные меню
+        // (OverlayWindow.Spaces.cs). Логика маршрутизации живёт в App — окно
+        // только поднимает события и принимает Apply-состояние.
+        InitSpacesUi();
 
         _geometrySaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(650) };
         _geometrySaveTimer.Tick += OnGeometrySaveTick;
@@ -167,19 +188,27 @@ public partial class OverlayWindow : Window
             ApplyTimelineCollapsed(App.Current.Config.Ui.TimelineCollapsed);
         };
 
-        // Ctrl+V по изображению в черновик — перехват до текстовой вставки (ТЗ §3).
+        // Ctrl+V в поле ввода: буфер с изображением — тайл в черновик + весь текст
+        // (многострочный) вставляем целиком. WPF-TextBox: Paste.CanExecute = false для
+        // image-only буфера (нет AcceptsRichContent) → свой CommandBinding объявляет
+        // команду выполнимой, когда в буфере есть картинки. Без картинок — дефолтный
+        // путь вставки (через DataObject.Pasting → OnChatInputPaste).
         System.Windows.DataObject.AddPastingHandler(ChatInputBox, OnChatInputPaste);
-        // WPF-TextBox: Paste.CanExecute = false для image-only буфера (нет
-        // AcceptsRichContent) → DataObject.Pasting не поднимается и OnChatInputPaste
-        // недостижим даже реальным Ctrl+V / пунктом «Вставить» (disabled).
-        // Свой CommandBinding объявляет команду выполнимой, когда в буфере
-        // есть картинки — текстовая вставка идёт дефолтным путём.
         ChatInputBox.CommandBindings.Add(new System.Windows.Input.CommandBinding(
             System.Windows.Input.ApplicationCommands.Paste,
             (_, _) =>
             {
                 AttachImageFlow();
                 App.Current.ChatImages?.RequestAddDraftFromClipboard();
+                // Текст рядом с картинкой вставляем вручную в позицию каретки —
+                // дефолтная вставка TextBox до сюда не доходит (наша команда съела).
+                var text = ClipboardTextOrNull();
+                if (!string.IsNullOrEmpty(text))
+                {
+                    var selStart = ChatInputBox.SelectionStart;
+                    ChatInputBox.SelectedText = text;
+                    ChatInputBox.CaretIndex = selStart + text.Length;
+                }
             },
             (s, e) =>
             {
@@ -566,6 +595,7 @@ public partial class OverlayWindow : Window
         UpdateFontSize();
         UpdateBubblePadding();
         ApplyEngineerMode();
+        SetStageTimingsVisible(ui.ShowVoiceStageTimings);
 
         SourceInitialized += OnSourceInitialized;
         Loaded += (s, e) =>
@@ -584,9 +614,16 @@ public partial class OverlayWindow : Window
                     _screenCaptureVisible = true;
                 }
                 _initialized = true;
+                // Машиночитаемое состояние режима скриншота для UI-автотестов.
+                AutomationProperties.SetHelpText(ScreenShotButton, _screenCaptureVisible ? "on" : "off");
             }
             ApplySilenceDisplay(App.Current.Config.Audio);
             RefreshAutoScrollButton();
+            // Диагностика шрифта подписи «+ Новый тред» по факту после
+            // разрешения DynamicResource/наследования (UIA у WPF TextBlock не
+            // экспонирует FontWeight — проверка идёт через app.log).
+            App.Current?.Logger?.Debug(
+                $"NewThread caption font: {NewThreadCaption.FontFamily.Source}, w={NewThreadCaption.FontWeight.ToOpenTypeWeight()}", "UI");
         };
 
         // Чипы вложений: ItemsSource вручную (ItemsControl переименован — коллекция и так публичная),
@@ -884,6 +921,12 @@ public partial class OverlayWindow : Window
     {
         App.Current.Logger.Info("Overlay: settings button clicked", "UI");
         App.Current.OpenSettings();
+    }
+
+    private void OnVoiceClick(object sender, RoutedEventArgs e)
+    {
+        App.Current.Logger.Info("Overlay: voice button clicked", "UI");
+        App.Current.ToggleVoiceSession();
     }
 
     private void OnHideClick(object sender, RoutedEventArgs e)
@@ -1185,12 +1228,31 @@ public partial class OverlayWindow : Window
 
     private void OnMinimizeClick(object sender, RoutedEventArgs e)
     {
+        if (_screenCaptureVisible)
+        {
+            // Режим «скриншот» (capture visible): окно — обычное, сворачиваем в панель задач.
+            // Безрамочное прозрачное окно при Minimized оставляет в углу «огрызок», но
+            // кнопка в таскбаре возвращает окно — ShowInTaskbar снимаем на восстановлении.
+            App.Current.Logger.Info("Overlay: minimize → taskbar (capture visible)", "UI");
+            ShowInTaskbar = true;
+            WindowState = WindowState.Minimized;
+            return;
+        }
         // У безрамочного прозрачного окна WindowState.Minimized даёт «огрызок» в углу,
         // а ShowInTaskbar=False лишает таскбар-кнопки. Поэтому сворачиваем = прячем в трей;
         // возврат — из трея «Показать оверлей» (ShowOverlay восстановит полный размер) или Ctrl+Shift+H.
         App.Current.Logger.Info("Overlay: minimize → hide to tray", "UI");
         App.Current.HideOverlay();
         App.Current.NotifyMinimizedToTray();
+    }
+
+    /// <summary>Возврат из свёрнутого в таскбаре (клик по кнопке задач): после Normal
+    /// снимаем ShowInTaskbar — в обычном режиме оверлей не светится в панели задач/Alt+Tab.</summary>
+    protected override void OnStateChanged(EventArgs e)
+    {
+        base.OnStateChanged(e);
+        if (WindowState == WindowState.Normal && ShowInTaskbar)
+            ShowInTaskbar = false;
     }
 
     private void OnMaximizeClick(object sender, RoutedEventArgs e)
@@ -1214,6 +1276,7 @@ public partial class OverlayWindow : Window
             ScreenShotButton.Opacity = 1.0;
             SetStateRing(ScreenShotButton, "WarnBrush"); // золотое кольцо = режим скриншота активен
             ScreenShotButton.ToolTip = _localizer("L_Ovl_ScreenshotOff");
+            AutomationProperties.SetHelpText(ScreenShotButton, "on");
             App.Current.Logger.Info("Overlay: screen capture VISIBLE (for screenshots)", "UI");
         }
         else
@@ -1223,6 +1286,7 @@ public partial class OverlayWindow : Window
             ScreenShotButton.Opacity = 1.0;
             SetStateRing(ScreenShotButton, null); // вернуть штатный вид
             ScreenShotButton.ToolTip = _localizer("L_Ovl_ScreenshotOn");
+            AutomationProperties.SetHelpText(ScreenShotButton, "off");
             App.Current.Logger.Info("Overlay: screen capture HIDDEN", "UI");
         }
     }
@@ -1302,16 +1366,22 @@ public partial class OverlayWindow : Window
         App.Current.FlushAndSend();
     }
 
-    private void OnChatInputKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    /// <summary>Enter в многострочном поле: без Shift — отправить (PreviewKeyDown срабатывает
+    /// ДО класс-хендлера TextBox'а, вставка \r\n подавляется Handled);
+    /// Shift+Enter — штатная новая строка AcceptsReturn.</summary>
+    private void OnChatInputPreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
-        if (e.Key == Key.Enter)
+        if (e.Key == Key.Enter &&
+            (System.Windows.Input.Keyboard.Modifiers & System.Windows.Input.ModifierKeys.Shift) == 0)
         {
-            OnChatSend(sender, e);
+            SendChatInput();
             e.Handled = true;
         }
     }
 
-    private async void OnChatSend(object sender, RoutedEventArgs e)
+    private void OnChatSend(object sender, RoutedEventArgs e) => SendChatInput();
+
+    private async void SendChatInput()
     {
         var text = ChatInputBox.Text?.Trim();
         var flow = App.Current.ChatImages;
@@ -1319,20 +1389,62 @@ public partial class OverlayWindow : Window
         if (string.IsNullOrWhiteSpace(text) && flow?.HasDraft != true) return;
         if (flow != null)
         {
-            // Поле НЕ очищаем: flow оставляет черновик при LlmOff/Unsupported и при
-            // паузе; App.SendChatWithImagesAsync сам очистит поле через ClearChatInput,
+            // Поле НЕ чистим: flow оставляет черновик при LlmOff/Unsupported и паузе;
+            // App.SendChatWithImagesAsync сам очистит поле через ClearChatInput,
             // когда отправка реально ушла (решение координатора).
             await flow.SendChatAsync(text ?? "");
+            return;
         }
-        else
-        {
-            ChatInputBox.Text = "";
-            await App.Current.SendSecretMessage(text!);
-        }
+        ChatInputBox.Text = "";
+        await App.Current.SendSecretMessage(text!);
     }
 
     /// <summary>Очистить поле ввода (вызывает App только когда отправка реально ушла).</summary>
     public void ClearChatInput() => ChatInputBox.Text = "";
+
+    /// <summary>Задать текст поля ввода и сфокусировать его (кнопки «→ В чат»
+    /// из PreCallBrief/MemoryCenter). append — приписать к текущему тексту
+    /// (с переводом строки, если поле не пустое и не кончается \n).</summary>
+    public void SetComposerText(string text, bool append = false)
+    {
+        if (Dispatcher.CheckAccess()) ApplyComposerText(text, append);
+        else RunOnUi(() => ApplyComposerText(text, append));
+    }
+
+    private void ApplyComposerText(string text, bool append)
+    {
+        text ??= "";
+        if (append && !string.IsNullOrEmpty(ChatInputBox.Text)
+                  && !ChatInputBox.Text.EndsWith("\n"))
+            ChatInputBox.Text += "\r\n" + text;
+        else if (append)
+            ChatInputBox.Text += text;
+        else
+            ChatInputBox.Text = text;
+        ChatInputBox.CaretIndex = ChatInputBox.Text.Length;
+        ChatInputBox.Focus();
+    }
+
+    /// <summary>Показать/скрыть чип «План встречи» в строке SpaceBar.
+    /// Непустой текст → чип виден, весь план — в тултипе; пустой/null → скрыт.</summary>
+    public void SetMeetingAgendaChip(string? agenda)
+    {
+        if (Dispatcher.CheckAccess()) ApplyMeetingAgendaChip(agenda);
+        else RunOnUi(() => ApplyMeetingAgendaChip(agenda));
+    }
+
+    private void ApplyMeetingAgendaChip(string? agenda)
+    {
+        var show = !string.IsNullOrWhiteSpace(agenda);
+        MeetingAgendaChip.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        MeetingAgendaChip.ToolTip = show ? agenda : null;
+    }
+
+    /// <summary>Клик по чипу «План встречи» — подписчик (App.Spaces) открывает редактор.</summary>
+    public event Action? MeetingAgendaEditRequested;
+
+    private void OnMeetingAgendaChipClick(object sender, RoutedEventArgs e)
+        => MeetingAgendaEditRequested?.Invoke();
 
     // ---- Черновик изображений (feature-chat-images, ТЗ §3) ----
     // Подписка на App.ChatImages ленивая: фасад поднимается позже стора. Дергаем
@@ -1372,8 +1484,10 @@ public partial class OverlayWindow : Window
             ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    /// <summary>Ctrl+V в поле ввода: буфер с изображением — тайл в черновик,
-    /// текстовая вставка не выполняется (иначе двойная вставка, ТЗ §3.1).</summary>
+    /// <summary>ПКМ→«Вставить»/DnD-вставка в поле ввода: буфер с изображением —
+    /// тайл в черновик + текст (если есть) вставляется стандартным путём;
+    /// только картинка без текста — команда отменяется, чтобы TextBox не вставил мусор.
+    /// (Ctrl+V идёт через CommandBinding Paste ниже — там та же логика.)</summary>
     private void OnChatInputPaste(object sender, DataObjectPastingEventArgs e)
     {
         AttachImageFlow();
@@ -1382,7 +1496,21 @@ public partial class OverlayWindow : Window
         var imgs = ChatImageCodec.GetClipboardImages();
         if (imgs.Count == 0) return;
         flow.RequestAddDraftFromClipboard();
-        e.CancelCommand();
+        if (ClipboardTextOrNull() == null)
+            e.CancelCommand(); // только картинка — текстовую вставку глушим
+        // есть текст → дефолтная вставка доводит его до поля целиком (все строки)
+    }
+
+    /// <summary>Текст из буфера обмена без исключений (буфер может быть занят).</summary>
+    private static string? ClipboardTextOrNull()
+    {
+        try
+        {
+            return System.Windows.Clipboard.ContainsText()
+                ? System.Windows.Clipboard.GetText()
+                : null;
+        }
+        catch (System.Runtime.InteropServices.ExternalException) { return null; }
     }
 
     /// <summary>Список тайлов, к которому принадлежит элемент тайла (черновик/пузырь).</summary>
@@ -1511,6 +1639,9 @@ public partial class OverlayWindow : Window
         AttachmentChips.Clear();
         foreach (var c in chips) AttachmentChips.Add(c);
         AttachmentChipsRow.Visibility = chips.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        // Перестраховка: строка чипов всегда начинается сверху (поверх MaxHeight=62
+        // обрез снизу; сторонние ScrollTo*/BringIntoView не должны съезжать список).
+        AttachmentChipsScroll.ScrollToHome();
         // Подсчёт скрытых чипов валиден только после генерации контейнеров и меры —
         // доезжаем по завершении раскладки (иначе TranslatePoint/контейнеры ещё пусты).
         Dispatcher.BeginInvoke(new Action(UpdateMoreAttachmentsButton),
@@ -1806,10 +1937,23 @@ public partial class OverlayWindow : Window
     // Ставится SetStatus/FlashStatus, снимается при первом же реальном применении статуса.
     private bool _transientHold;
 
-    /// <summary>Применить резолвленный статус: строка StatusText + плашка пустого состояния.</summary>
+    // BB-083: маршаллинг fire-and-forget вызовов без блокировки фонового
+    // answer/audio/tool воркера. На UI-потоке — мгновенное выполнение (порядок
+    // как при синхронном Invoke); с чужого — BeginInvoke(Normal), та же
+    // очередь/приоритет, что у Invoke → FIFO против AddSendingItem/AddHistoryItem
+    // и друг друга сохраняется, поток-вызывающий не ждёт.
+    private void RunOnUi(Action uiAction)
+    {
+        if (Dispatcher.CheckAccess()) uiAction();
+        else Dispatcher.BeginInvoke(DispatcherPriority.Normal, uiAction);
+    }
+
     public void ApplyStatus(BrainstormBuddy.Services.OverlayStatus st)
     {
-        if (!Dispatcher.CheckAccess()) { Dispatcher.Invoke(() => ApplyStatus(st)); return; }
+        if (!Dispatcher.CheckAccess()) { RunOnUi(() => ApplyStatus(st)); return; }
+        // BB-059 #13: дубли счётного шага убраны — прогресс N/M живёт только
+        // внутри карточки ответа; StatusText держит обычный заголовок статуса.
+        StatusText.Visibility = Visibility.Visible;
         if (!_transientHold || st.IsError)
         {
             StatusText.Text = st.Title;
@@ -1827,7 +1971,7 @@ public partial class OverlayWindow : Window
     public void SetStatus(string text)
     {
         App.Current.Logger.Debug($"Overlay.Status = '{text}'", "UI");
-        Dispatcher.Invoke(() =>
+        RunOnUi(() =>
         {
             if (App.Current.IsPaused) return;
             if (App.Current.IsLlmPaused) return;
@@ -1841,7 +1985,7 @@ public partial class OverlayWindow : Window
     private int _flashToken;
     public void FlashStatus(string text, int seconds = 4)
     {
-        Dispatcher.Invoke(async () =>
+        RunOnUi(async () =>
         {
             _transientHold = true;
             var myToken = ++_flashToken;
@@ -2043,7 +2187,7 @@ public partial class OverlayWindow : Window
     // Развязка STT↔LLM: перегрузка, помечающая КОНКРЕТНЫЙ пузырь (несколько могут быть «в полёте»).
     public void MarkLlmSent(QaPair item, DateTime llmSentAt)
     {
-        Dispatcher.Invoke(() =>
+        RunOnUi(() =>
         {
             item.LlmSentAt = llmSentAt;
             item.OnPropertyChanged("LlmSentText");
@@ -2155,7 +2299,7 @@ public partial class OverlayWindow : Window
 
     private void ShowMultiAgent(QaPair item, string answerText, string hrdAdvice, string stressDefense)
     {
-        Dispatcher.Invoke(() =>
+        RunOnUi(() =>
         {
             ApplyAnswerCharLimit(item, answerText);
             item.HrdAdvice = hrdAdvice;
@@ -2173,8 +2317,9 @@ public partial class OverlayWindow : Window
     // Развязка STT↔LLM: подставляет ответ в КОНКРЕТНЫЙ пузырь (заменяет «ожидание»).
     public void MarkAnswered(QaPair item, string answer, DateTime llmReceivedAt, double llmLatencyMs)
     {
-        Dispatcher.Invoke(() =>
+        RunOnUi(() =>
         {
+            item.ClearStage();
             ApplyAnswerCharLimit(item, answer);
             item.LlmReceivedAt = llmReceivedAt;
             item.LlmLatencyMs = llmLatencyMs;
@@ -2203,8 +2348,9 @@ public partial class OverlayWindow : Window
 
     public void MarkFailed(QaPair item, string error, DateTime llmReceivedAt, double llmLatencyMs)
     {
-        Dispatcher.Invoke(() =>
+        RunOnUi(() =>
         {
+            item.ClearStage();
             item.Answer = string.Format(_localizer("L_Ovl_ErrorFmt"), error);
             item.IsAnswerTruncated = false; // ошибка — не «обрезанный ответ», подсказку не показываем
             item.LlmReceivedAt = llmReceivedAt;
@@ -2219,14 +2365,31 @@ public partial class OverlayWindow : Window
 
     public void ClearHistory()
     {
-        Dispatcher.Invoke(() =>
+        RunOnUi(() =>
         {
             History.Clear();
-            // Ссылки на удалённые пузыри в активных запросах держать нельзя — течь.
-            foreach (var kv in _pendingRequests) { try { kv.Value.Cts.Dispose(); } catch { } }
+            // Отменяем ДО dispose: «новый чат» обязан гасить взвешенные запросы
+            // (иначе поздний ответ доливается в журнал/ctx новой встречи, пузырь
+            // остаётся «Отправляю…» до истечения таймаута). Dispose без Cancel
+            // сам по себе токен не отменяет.
+            foreach (var kv in _pendingRequests)
+            {
+                try { kv.Value.Cts.Cancel(); } catch (ObjectDisposedException) { }
+                catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex.Message); }
+                try { kv.Value.Cts.Dispose(); } catch { }
+            }
             _pendingRequests.Clear();
+            _transientHold = false;
+            ++_flashToken;
+            UpdateCombinedStatus();
             _scrollAnchorItem = null;
             _llmBlink = false;
+            _hasStageTimings = false;
+            UpdateStageTimingsVisibility();
+            ImageDraftList.ItemsSource = null;
+            ImageDraftRow.Visibility = Visibility.Collapsed;
+            ImageDraftNotice.Text = "";
+            ImageDraftNotice.Visibility = Visibility.Collapsed;
         });
     }
 
@@ -2244,8 +2407,9 @@ public partial class OverlayWindow : Window
     /// вопроса открывается «Повторить». Замещает «ожидание» локализованной меткой.</summary>
     public void MarkCancelled(QaPair item)
     {
-        Dispatcher.Invoke(() =>
+        RunOnUi(() =>
         {
+            item.ClearStage();
             item.Answer = T2("L_WaitingCancelled", "Остановлено");
             item.IsAnswerTruncated = false;
             item.Status = QaStatus.Cancelled;
@@ -2259,17 +2423,30 @@ public partial class OverlayWindow : Window
     /// <summary>Сменить текст ожидания у Sending-пузыря (смена фазы: «думаю», «сводка…»).</summary>
     public void SetWaitingText(QaPair item, string text)
     {
-        Dispatcher.Invoke(() =>
+        RunOnUi(() =>
         {
-            if (item.Status == QaStatus.Sending) item.Answer = text;
+            if (item.Status == QaStatus.Sending) { item.ClearStage(); item.Answer = text; }
         });
     }
+    /// <summary>Счётный этап tool-loop («Запрос к LLM N/M»): вместо текста
+    /// ожидания пузырь показывает живой StepProgressIndicator. Плейсхолдер
+    /// «ожидание» при этом убирается — ответа ещё нет (стриминговые дельты
+    /// уже пришедшие не трогаем: _answerStreaming хранит префикс).</summary>
+    public void SetStageProgress(QaPair item, string stage, int step, int total)
+    {
+        RunOnUi(() =>
+        {
+            if (item.Status == QaStatus.Sending) item.SetStage(stage, step, total);
+        });
+    }
+
+
 
     /// <summary>«Повторить»: Failed/Cancelled-пузырь возвращается в Sending —
     /// App.RetryAnswer шлёт повторный запрос в ТОТ ЖЕ пузырь.</summary>
     public void ReopenForRetry(QaPair item)
     {
-        Dispatcher.Invoke(() =>
+        RunOnUi(() =>
         {
             item.Answer = T2("L_WaitingLlm", "Ожидание ответа…");
             item.IsAnswerTruncated = false;
@@ -2307,21 +2484,34 @@ public partial class OverlayWindow : Window
     /// (извлечение фактов, консолидация памяти, сжатие контекста).
     /// <para><paramref name="usageNa"/> = true: ответы есть, но провайдер не
     /// сообщил usage — показываем «расход недоступен», а НЕ ложный ноль.</para>
+    /// <para><paramref name="usageEstimated"/> = true (BB-059 #5): часть запросов
+    /// tool-loop не вернула usage — сумма дополнена оценкой, показываем «≈»
+    /// и подсказку; счётчики не прячем.</para>
     /// </summary>
-    public void SetTokensDetailed(bool usageNa, int meetingTokens, int prompt, int completion, int bgTokens)
+    public void SetTokensDetailed(bool usageNa, int meetingTokens, int prompt, int completion, int bgTokens,
+                                  bool usageEstimated = false)
     {
-        Dispatcher.Invoke(() =>
+        RunOnUi(() =>
         {
             if (usageNa)
             {
                 TokenText.Text = T2("L_Stats_UsageNA", "Расход: провайдер не сообщил данные");
+                TokenText.ToolTip = T2("L_TT_TokensMeeting", "Расход LLM на ответы этой встречи: всего и разбивка вход/выход.");
                 BgTokensText.Text = "";
                 BgTokensText.Visibility = Visibility.Collapsed;
                 return;
             }
-            TokenText.Text = string.Format(
-                T2("L_Stats_MeetingFmt", "Встреча: {0:N0}  (in {1:N0} / out {2:N0})"),
-                meetingTokens, prompt, completion);
+            TokenText.Text = usageEstimated
+                ? string.Format(
+                    T2("L_Stats_MeetingEstFmt", "Встреча: ≈{0:N0}  (in {1:N0} / out {2:N0})"),
+                    meetingTokens, prompt, completion)
+                : string.Format(
+                    T2("L_Stats_MeetingFmt", "Встреча: {0:N0}  (in {1:N0} / out {2:N0})"),
+                    meetingTokens, prompt, completion);
+            TokenText.ToolTip = usageEstimated
+                ? T2("L_TT_TokensEstimated",
+                     "Часть запросов не вернула usage — сумма включает оценку и может быть неполной.")
+                : T2("L_TT_TokensMeeting", "Расход LLM на ответы этой встречи: всего и разбивка вход/выход.");
             if (bgTokens > 0)
             {
                 BgTokensText.Text = string.Format(T2("L_Stats_BgFmt", "Документы и память: {0:N0}"), bgTokens);
@@ -2342,7 +2532,7 @@ public partial class OverlayWindow : Window
     /// общую заглушку «Обновляю контекст…».</summary>
     public void SetContextInfo(string? text, bool summarizing, bool showProvidedText = false)
     {
-        Dispatcher.Invoke(() =>
+        RunOnUi(() =>
         {
             if (ContextInfoText == null) return;
             if (summarizing)
@@ -2369,6 +2559,20 @@ public partial class OverlayWindow : Window
         });
     }
 
+    /// <summary>BB-082: счётный этап tool-loop («Запрос к LLM N/M»). BB-059 #13:
+    /// прогресс N/M живёт только внутри карточки ответа — в футере отражаем
+    /// лишь название этапа компактным текстом в строке «Контекст», без
+    /// дублирующего счётчика (сигнатуру step/total держим для вызывающего кода).</summary>
+    public void SetContextStageInfo(string stage, bool active, int step, int total)
+    {
+        RunOnUi(() =>
+        {
+            if (ContextInfoText == null) return;
+            ContextInfoText.Text = stage;
+            ContextInfoText.Visibility = Visibility.Visible;
+        });
+    }
+
     // Локализация с RU-fallback: ключ может ещё не существовать в Strings (добавит lead),
     // тогда показываем русский дефолт вместо самого ключа.
     private static string T2(string key, string fallback) =>
@@ -2387,13 +2591,16 @@ public partial class OverlayWindow : Window
     /// потока tool-loop. null overlay → вызывающая сторона сама делает fallback.</summary>
     public Task<bool> RequestMcpApproval(string summary, string argsTruncated)
     {
+        // Прежнее поведение сохраняем: нерешённый предыдущий запрос отклоняем,
+        // новый показываем сразу (исторический контракт MCP-карточки).
         return Dispatcher.InvokeAsync(() =>
         {
-            // Нерешённый предыдущий запрос отклоняем: показать сразу две карточки нельзя.
             if (_mcpApproval is { Task.IsCompleted: false } prev)
                 prev.TrySetResult(false);
 
+            McpApprovalTitle.SetResourceReference(TextBlock.TextProperty, "L_McpApproveTitle");
             McpApprovalText.Text = summary;
+            McpApprovalMeta.Visibility = Visibility.Collapsed;
             McpApprovalArgs.Text = argsTruncated;
             McpApprovalArgs.Visibility = string.IsNullOrWhiteSpace(argsTruncated)
                 ? Visibility.Collapsed : Visibility.Visible;
@@ -2407,10 +2614,78 @@ public partial class OverlayWindow : Window
         }).Task.Unwrap();
     }
 
+    /// <summary>
+    /// BB-079 единая карточка подтверждения инструмента (Voice и Main):
+    /// summary + санитизированные args + meta (актор · stableId · группа · риск).
+    /// Один pending зараз: второй запрос НЕ перебивает карточку и сразу
+    /// возвращает false — dispatcher маппит это в approval-busy.
+    /// </summary>
+    public Task<bool> RequestToolApproval(string summary, string argsTruncated, string? meta = null)
+    {
+        return Dispatcher.InvokeAsync(() =>
+        {
+            // Один pending: второй запрос — мгновенный отказ, карточка остаётся.
+            if (_mcpApproval is { Task.IsCompleted: false })
+                return Task.FromResult(false);
+
+            var shownMeta = ApplyToolApprovalCardTitle(summary, meta);
+            McpApprovalText.Text = summary;
+            McpApprovalMeta.Text = shownMeta;
+            McpApprovalMeta.Visibility = string.IsNullOrWhiteSpace(shownMeta)
+                ? Visibility.Collapsed : Visibility.Visible;
+            McpApprovalArgs.Text = argsTruncated;
+            McpApprovalArgs.Visibility = string.IsNullOrWhiteSpace(argsTruncated)
+                ? Visibility.Collapsed : Visibility.Visible;
+            McpApprovalCard.Visibility = Visibility.Visible;
+            // Карточка кликабельна — снимаем клик-проскок до её закрытия.
+            SuspendClickThroughForApproval();
+
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _mcpApproval = tcs;
+            return tcs.Task;
+        }).Task.Unwrap();
+    }
+
+    /// <summary>
+    /// Заголовок/meta карточки по структурному meta ("actor · stableId (name) · group · риск: X").
+    /// MCP-вызовы (актор или группа Mcp) сохраняют прежний вид — заголовок L_McpApproveTitle
+    /// и meta как есть. Для остальных инструментов — нейтральный заголовок
+    /// «Действие инструмента: &lt;tool&gt;» и meta «&lt;actor&gt; · &lt;tool&gt;».
+    /// Возвращает meta к показу.
+    /// </summary>
+    private string? ApplyToolApprovalCardTitle(string summary, string? meta)
+    {
+        var parts = meta?.Split(new[] { " · " }, StringSplitOptions.None) ?? Array.Empty<string>();
+        var actor = parts.Length > 0 ? parts[0].Trim() : "";
+        var toolLabel = parts.Length > 1 ? parts[1].Trim() : "";
+        var group = parts.Length > 2 ? parts[2].Trim() : "";
+
+
+        var isMcp = string.Equals(actor, "Mcp", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(group, "Mcp", StringComparison.OrdinalIgnoreCase);
+        if (isMcp)
+        {
+            // Прежний MCP-вид: динамический ресурс — переживает смену языка.
+            McpApprovalTitle.SetResourceReference(TextBlock.TextProperty, "L_McpApproveTitle");
+            return meta;
+        }
+
+        if (toolLabel.Length == 0)
+        {
+            var cut = summary.IndexOf(':');
+            toolLabel = (cut > 0 ? summary[..cut] : summary).Trim();
+        }
+        var title = T2("L_ToolApproveTitle", "Tool action: {0}");
+        McpApprovalTitle.SetCurrentValue(TextBlock.TextProperty,
+            string.Format(title, toolLabel));
+        // Нейтральный meta — только actor и tool (группа/риск не для внутренних вызовов).
+        return actor.Length > 0 ? $"{actor} · {toolLabel}" : toolLabel;
+    }
+
     /// <summary>Если карточка открыта — отклонить (окно прячется/закрывается).</summary>
     public void CancelMcpApproval()
     {
-        Dispatcher.Invoke(() =>
+        RunOnUi(() =>
         {
             if (_mcpApproval is { Task.IsCompleted: false } p)
                 p.TrySetResult(false);
@@ -2561,6 +2836,49 @@ public partial class OverlayWindow : Window
         SttQueueText.Text = string.Format(App.Current.T("L_SttQueueFmt"), depth, pending);
     }
 
+    /// <summary>Показывать секундомеры STT/LLM/TTS согласно настройке оверлея.</summary>
+    public void SetStageTimingsVisible(bool visible)
+    {
+        _showStageTimings = visible;
+        UpdateStageTimingsVisibility();
+    }
+
+    /// <summary>Обновить измеренные длительности стадий на UI-потоке.</summary>
+    public void UpdateStageTimings(double? sttSec, double? llmSec, double? ttsSec, string? sourceLabel = null)
+    {
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            var text = VoiceStageTimings.Format(sttSec, llmSec, ttsSec);
+            if (text.Length == 0)
+            {
+                _hasStageTimings = false;
+                UpdateStageTimingsVisibility();
+                return;
+            }
+
+            var sev = VoiceStageTimings.SeverityOf(sttSec, llmSec, ttsSec);
+            var dotKey = sev switch
+            {
+                VoiceStageTimings.Severity.Error => "ErrorBrush",
+                VoiceStageTimings.Severity.Warn => "WarnBrush",
+                _ => "AccentBrush",
+            };
+            StageTimingsDot.Fill = (Brush)FindResource(dotKey);
+            StageTimingsText.Foreground = (Brush)FindResource(
+                sev == VoiceStageTimings.Severity.Normal ? "TextMutedBrush" : dotKey);
+            StageTimingsText.Text = text;
+            var tip = VoiceStageTimings.Tooltip(sttSec, llmSec, ttsSec, sourceLabel);
+            if (tip.Length > 0) StageTimingsPill.ToolTip = tip;
+            _hasStageTimings = true;
+            UpdateStageTimingsVisibility();
+        });
+    }
+
+    private void UpdateStageTimingsVisibility() =>
+        StageTimingsPill.Visibility = _showStageTimings && _hasStageTimings
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
     public void ApplyUiConfig(UiConfig ui)
     {
         _uiConfig = ui;
@@ -2581,6 +2899,7 @@ public partial class OverlayWindow : Window
         // Ui.ShowSessionStats (2.29.3): выкл = чистая нижняя панель.
         SessionStatsRow.Visibility = ui.ShowSessionStats ? Visibility.Visible : Visibility.Collapsed;
         ApplyEngineerMode();
+        SetStageTimingsVisible(ui.ShowVoiceStageTimings);
         // Синк click-through с конфигом: снятие галки «Сквозной режим» в настройках
         // (Save → ApplyLiveConfigChanges → сюда) должно снимать плащ без рестарта,
         // а включённая галка — ставить его при сохранении настроек.
@@ -2905,6 +3224,49 @@ public class QaPair : INotifyPropertyChanged
         set { _isAnswerTruncated = value; OnPropertyChanged(); OnPropertyChanged(nameof(AnswerTruncatedVisibility)); }
     }
     private bool _isAnswerTruncated;
+
+    // === BB-082: живой индикатор шагов tool-loop («Запрос к LLM N/M») ===
+    // StageStep != null → карточка показывает StepProgressIndicator (орб +
+    // shimmer + точки + сегменты) ПОД областью ответа, пока идёт счётный
+    // этап. Ответ при этом чистим — плейсхолдер «ожидание» не нужен рядом
+    // с индикатором (стриминговый префикс не трогаем: _answerStreaming).
+    private string? _stageLabel;
+    private int? _stageStep;
+    private int? _stageTotal;
+
+    public string? StageLabel { get => _stageLabel; private set { _stageLabel = value; OnPropertyChanged(); } }
+    public int? StageStep { get => _stageStep; private set { _stageStep = value; OnPropertyChanged(); OnPropertyChanged(nameof(StageIndicatorVisibility)); } }
+    public int? StageTotal { get => _stageTotal; private set { _stageTotal = value; OnPropertyChanged(); } }
+
+    /// <summary>Индикатор виден только пока у Sending-пузыря идёт счётный этап.</summary>
+    public Visibility StageIndicatorVisibility =>
+        _stageStep is { } && _status == QaStatus.Sending ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>Установить счётный этап; сбрасывает текст ожидания (если
+    /// ответ ещё не стримился) — его заменяет индикатор.</summary>
+    public void SetStage(string label, int step, int total)
+    {
+        if (!_answerStreaming) _answer = string.Empty;
+        StageLabel = label;
+        StageStep = step;
+        StageTotal = total;
+        OnPropertyChanged(nameof(Answer));
+        OnPropertyChanged(nameof(AnswerSectionVisibility));
+    }
+
+    /// <summary>Снять этап: любой текстовый/терминальный апдейт гасит
+    /// индикатор (конец цикла, несчётный этап, финальный ответ).</summary>
+    public void ClearStage()
+    {
+        _stageLabel = null;
+        _stageStep = null;
+        _stageTotal = null;
+        OnPropertyChanged(nameof(StageLabel));
+        OnPropertyChanged(nameof(StageStep));
+        OnPropertyChanged(nameof(StageTotal));
+        OnPropertyChanged(nameof(StageIndicatorVisibility));
+    }
+
     public Visibility AnswerTruncatedVisibility =>
         _isAnswerTruncated ? Visibility.Visible : Visibility.Collapsed;
 
@@ -3105,6 +3467,10 @@ public class QaPair : INotifyPropertyChanged
     public string ChunkReadyText => ChunkReadyAt.HasValue ? $"rec {ChunkReadyAt.Value:HH:mm:ss.fff}" : "";
     public string SttSentText => SttSentAt.HasValue ? $"→STT {SttSentAt.Value:HH:mm:ss.fff}" : "";
     public string SttReceivedText => SttReceivedAt.HasValue ? $"←STT {SttReceivedAt.Value:HH:mm:ss.fff}" : "";
+    /// <summary>Время прихода реплики в строке вопроса: «←STT …» для пузырей
+    /// со своим STT, «rec …» для транскрипт-зеркал Omni/Voice/ручных вопросов
+    /// (у них нет STT-таймстемпов — раньше стоял только зелёный статус).</summary>
+    public string QuestionTimeText => SttReceivedAt.HasValue ? SttReceivedText : ChunkReadyText;
     public string LlmSentText => LlmSentAt.HasValue ? $"→LLM {LlmSentAt.Value:HH:mm:ss.fff}" : "";
     public string LlmReceivedText => LlmReceivedAt.HasValue ? $"←LLM {LlmReceivedAt.Value:HH:mm:ss.fff}" : "";
 

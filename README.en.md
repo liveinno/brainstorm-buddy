@@ -74,7 +74,7 @@ There are two installer versions — pick one:
 4. Go through the installation wizard (Next, Next, Install). A shortcut appears on the desktop and in the Start menu.
 5. Launch the app and go through the short built-in tutorial.
 
-📘 **English user guide:** [PDF](docs/manuals/UserGuide_BrainstormBuddy_2.39.2_EN.pdf) · [DOCX](docs/manuals/UserGuide_BrainstormBuddy_2.39.2_EN.docx)
+📘 **User guide (Russian):** [PDF](https://github.com/liveinno/brainstorm-buddy/releases/download/v2.61.0/UserGuide_BB_2.61.0.pdf)
 
 Uninstallation is standard: **Windows Settings → Apps → BrainstormBuddy → Uninstall**, or the “Uninstall” shortcut in the Start menu. Your settings and saved files are not touched during uninstallation.
 
@@ -95,7 +95,7 @@ Building the installers (Lite and Full, Inno Setup):
 bash packaging/build-installer.sh   # → installer-inno/BrainstormBuddy-Setup-{Lite,Full}.exe
 ```
 
-Before that, put the GigaAM model into `artifacts/gigaam/v2_ctc.onnx` (how to get it from the primary source — [`tools/gigaam_export`](tools/gigaam_export)): the `artifacts/` directory is not stored in git. Details and pitfalls — in [`docs/INSTALLER.md`](docs/INSTALLER.md).
+Before that, put the GigaAM v3 model into `artifacts/gigaam-v3/` (how to get it from the primary source — [`tools/gigaam_export`](tools/gigaam_export)): the `artifacts/` directory is not stored in git. Details and pitfalls — in [`docs/INSTALLER.md`](docs/INSTALLER.md).
 </details>
 
 ## 🔐 Where the models come from and how to verify
@@ -104,7 +104,7 @@ Both recognition models are taken from official open sources under the MIT licen
 
 | Model | Official source | License |
 |---|---|---|
-| **GigaAM v2 (CTC)** — Russian recognition, the live assistant | [github.com/salute-developers/GigaAM](https://github.com/salute-developers/GigaAM) (SberDevices) | MIT |
+| **GigaAM v3 (e2e CTC, int8)** — Russian recognition, the live assistant | [github.com/salute-developers/GigaAM](https://github.com/salute-developers/GigaAM) (SberDevices) | MIT |
 | **Whisper large-v3-turbo (ggml, q5_0)** — file transcription, English | [huggingface.co/ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3-turbo-q5_0.bin) | MIT |
 
 The app **never downloads anything in the background without your knowledge**: in the Full version both models are already bundled, in Lite Whisper is downloaded directly from HuggingFace only via a button in the settings (the address is visible in the app and in the source code).
@@ -191,7 +191,7 @@ Windows 10 (build 18362 or newer) or Windows 11. A microphone and system audio. 
 
 ## License
 
-MIT: free use, modification and distribution (including commercial) provided the license text and copyright are preserved. See [`LICENSE`](LICENSE).
+CC BY-NC-ND 4.0: free use and **verbatim** sharing with attribution for **non-commercial** purposes only. Commercial use and distribution of modified versions (forks, derivatives) are **not permitted** without separate permission. See [`LICENSE`](LICENSE).
 
 ## Stack
 
