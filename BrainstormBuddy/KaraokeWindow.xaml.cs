@@ -1,16 +1,17 @@
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
-using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Data;
+using System.Windows.Documents;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using BrainstormBuddy.Config;
+using BrainstormBuddy.Karaoke;
 using BrainstormBuddy.Native;
 using Application = System.Windows.Application;
 
@@ -31,10 +32,15 @@ namespace BrainstormBuddy;
 public partial class KaraokeWindow : Window
 {
     private const int WM_NCHITTEST = 0x0084;
+    private const int WM_SETTINGCHANGE = 0x001A;
+    private const int WM_DISPLAYCHANGE = 0x007E;
+    private const uint SPI_GETWORKAREA = 0x0030;
     private const int HTTRANSPARENT = -1;
 
     // Затухание по возрасту (как в прототипе): age → opacity.
     private static readonly double[] AgeOpacity = { 1.0, 0.72, 0.48, 0.28, 0.14, 0.06 };
+
+    private static readonly System.Windows.Media.FontFamily CodeFont = new("Cascadia Mono, Consolas");
 
     // Затухание верха ленты (аналог mask-image в прототипе). Вешается на LinesPanel,
     // а не на Strip: RelativeToBoundingBox берёт 24% от высоты контента ленты —
@@ -98,12 +104,10 @@ public partial class KaraokeWindow : Window
     private readonly DispatcherTimer _demoTimer;
     private int _demoIndex;
 
-
-    // Активные стрим-строки (SSE) по streamId: BeginStreamLine(role) возвращает id,
-    // дельты идут AppendToStreamLine(id,…), финал — EndStreamLine/DropStreamLine(id).
-    // Несколько параллельных стримов не смешиваются: у каждого свой LineEntry.
-    // suppressed — Begin прошёл, но роль отфильтрована/полоса скрыта: дельты глушим.
-    private readonly Dictionary<int, (LineEntry? entry, bool suppressed)> _streamEntries = new();
+    // One buffer per in-flight reply. The shared timer only renders dirty snapshots,
+    // not individual tokens; the authoritative final bypasses the timer.
+    private readonly Dictionary<int, StreamEntry> _streamEntries = new();
+    private readonly DispatcherTimer _streamRenderTimer;
     private int _nextStreamId;
 
     // Текущая цель позиции ленты (Canvas.Top LinesPanel): >0 — контент ниже
@@ -116,15 +120,28 @@ public partial class KaraokeWindow : Window
     // (StackPanel не перевешивает, пока не изменится его собственный constraint).
     // Отслеживаем ActualWidth и при смене инвалидируем measure — см. OnLayoutUpdated.
     private double _lastPanelWidth = -1;
+    private Rect _workArea;
+    private KaraokeLayout _placement;
+    private DispatcherOperation? _placementUpdate;
 
-    /// <summary>Строка ленты: VM (текст/роль/возраст) + созданный для неё UI.</summary>
-    private sealed class LineEntry
+    private sealed class LineEntry(string role)
     {
-        public KaraokeLineVm Vm = new();
-        public Grid Root = new();
-        public Border Marker = new();
-        public TextBlock Tb = new();
+        public readonly string Role = role;
+        public readonly Grid Root = new();
+        public readonly Border Marker = new();
+        public readonly TextBlock Tb = new();
+        public int Age;
         public bool Removing;
+        public bool HasFormattedRuns;
+        public string? RenderedText;
+    }
+
+    private sealed class StreamEntry(string role)
+    {
+        public readonly string Role = role;
+        public readonly StringBuilder Buffer = new();
+        public LineEntry? Line;
+        public bool Dirty;
     }
 
     public KaraokeWindow()
@@ -141,6 +158,12 @@ public partial class KaraokeWindow : Window
         // Демо-тик ~1.5с; без per-frame таймеров — все анимации на composition thread.
         _demoTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
         _demoTimer.Tick += OnDemoTick;
+        _streamRenderTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(100)
+        };
+        _streamRenderTimer.Tick += FlushStreams;
+        DpiChanged += (_, _) => QueuePlacementUpdate();
     }
 
     /// <summary>
@@ -180,6 +203,7 @@ public partial class KaraokeWindow : Window
     // флаг не разойдётся с реальным состоянием.
     public new void Show()
     {
+        if (!IsShown) ApplyPosition(); // work area may have changed while hidden
         IsShown = true; // до base.Show(): layout при показе уже видит флаг
         base.Show();
     }
@@ -194,6 +218,9 @@ public partial class KaraokeWindow : Window
     {
         IsShown = false;
         _demoTimer.Stop(); // иначе тикающий таймер диспетчера держит окно живым
+        _streamRenderTimer.Stop();
+        _streamEntries.Clear();
+        _placementUpdate?.Abort();
         base.OnClosed(e);
     }
 
@@ -202,6 +229,7 @@ public partial class KaraokeWindow : Window
         WindowHelper.InstallHwndSourceHook(this, WndProc);
         // hwnd уже есть — применяем нативные режимы сразу, до Loaded.
         ApplyNativeModes();
+        QueuePlacementUpdate();
     }
 
     private void OnWindowLoaded(object? sender, RoutedEventArgs e)
@@ -219,6 +247,8 @@ public partial class KaraokeWindow : Window
             handled = true;
             return (IntPtr)HTTRANSPARENT;
         }
+        if (IsShown && (msg is WM_DISPLAYCHANGE or WM_SETTINGCHANGE))
+            QueuePlacementUpdate();
         return IntPtr.Zero;
     }
 
@@ -246,13 +276,6 @@ public partial class KaraokeWindow : Window
         // Кисти строк (TextColor/FreshColor → градиент по возрасту) — до рестайла строк.
         RebuildAgeBrushes();
 
-        LinesPanel.Margin = new Thickness(Clamp(cfg.InnerPadding, 0, 80));
-        // Ширина ленты = ширина окна МИНУС горизонтальный паддинг. Раньше Width
-        // биндился к Strip.ActualWidth, а Margin добавлялся снаружи — лента
-        // выходила за правый край окна на 2*InnerPadding и текст резался
-        // (баг «текст уехал вправо, слева пустота»).
-        SyncPanelWidth();
-
         // OpacityMask верхнего фейда: снимается при HistoryFade=false, альфа верха
         // масштабируется MinHistoryOpacity — иначе верх ленты гаснет внезависимости
         // от выключенного димминга (регрессия: «строки светлого, а верх тёмный»).
@@ -263,17 +286,15 @@ public partial class KaraokeWindow : Window
         {
             StyleLine(entry);
             if (!entry.Removing)
-            {
-                double target = EffectiveOpacity(entry.Vm.Age);
-                entry.Vm.Opacity = target;
-                AnimateOpacity(entry.Root, target);
-            }
+                AnimateOpacity(entry.Root, EffectiveOpacity(entry.Age));
         }
 
         ApplyPosition(); // ширина/якорь + резиновая высота под контент (через UpdateElasticHeight)
         SnapScroll();    // высоты строк могли измениться (шрифт/перенос) — к низу мгновенно
         ApplyNativeModes();
     }
+
+    internal static string PrepareAnswer(string? text) => KaraokeMarkdown.PrepareAnswer(text);
 
     /// <summary>
     /// Добавить строку в ленту. role ∈ "answer"|"question"|"user"; фильтрация по
@@ -308,97 +329,65 @@ public partial class KaraokeWindow : Window
         };
     }
 
-    /// <summary>Стриминг (SSE): начать новую пустую строку ленты роли role
-    /// ("answer"|"user"). Возвращает streamId для AppendToStreamLine/End/Drop.
-    /// Потокобезопасно — маршаллится на UI-диспетчер (id выдаётся до маршалла,
-    /// поэтому Append можно звать сразу, не дожидаясь выполнения Begin).
-    /// Фильтрация Show*/видимость — как у PushLine: отфильтрованная роль глушит дельты.</summary>
+    /// <summary>Reserve one karaoke row for a streamed reply; insert it only once there is visible text.</summary>
     public int BeginStreamLine(string role)
     {
         var id = System.Threading.Interlocked.Increment(ref _nextStreamId);
-        if (!Dispatcher.CheckAccess())
-        {
-            Dispatcher.BeginInvoke(new Action(() => BeginStreamLineCore(id, role)));
-            return id;
-        }
-        BeginStreamLineCore(id, role);
+        if (Dispatcher.CheckAccess()) BeginStreamLineCore(id, role);
+        else Dispatcher.BeginInvoke(new Action(() => BeginStreamLineCore(id, role)));
         return id;
     }
 
     private void BeginStreamLineCore(int id, string role)
     {
-        if (_streamEntries.ContainsKey(id)) return; // дельта обогнала Begin — поток уже зарегистрирован
-        if (!CanShowRole(role))
-        {
-            _streamEntries[id] = (null, true); // Begin был — Append не создаёт строку
-            return;
-        }
-        _streamEntries[id] = (AddLineCore(role, ""), false);
+        if (CanShowRole(role)) _streamEntries.Add(id, new StreamEntry(role));
     }
 
-    /// <summary>Стриминг (SSE): дописать дельту в стрим-строку streamId (INPC на
-    /// KaraokeLineVm.Text — строка не пересоздаётся). Незнакомый id (гонка с Begin
-    /// на диспетчере) создаёт строку роли "answer" — те же фильтры, что у PushLine.</summary>
     public void AppendToStreamLine(int streamId, string delta)
     {
+        if (string.IsNullOrEmpty(delta)) return;
         if (!Dispatcher.CheckAccess())
         {
             Dispatcher.BeginInvoke(new Action(() => AppendToStreamLine(streamId, delta)));
             return;
         }
 
-        if (string.IsNullOrEmpty(delta)) return;
+        if (!_streamEntries.TryGetValue(streamId, out var stream) || stream.Line?.Removing == true
+            || !CanShowRole(stream.Role)) return;
 
-        if (!_streamEntries.TryGetValue(streamId, out var st))
-        {
-            // Дельта обогнала отложенный Begin (BeginInvoke): регистрируем поток под
-            // этим id — когда BeginStreamLineCore добежит, увидит запись и не создаст вторую.
-            if (!CanShowRole("answer")) { _streamEntries[streamId] = (null, true); return; }
-            _streamEntries[streamId] = (AddLineCore("answer", ""), false);
-            st = _streamEntries[streamId];
-        }
-        if (st.suppressed) return;
-
-        var entry = st.entry;
-        // Clear()/TrimExcess() могли выкинуть стрим-строку из ленты — не пишем в невидимое.
-        if (entry != null && (entry.Removing || !_lines.Contains(entry)))
-            entry = null;
-        if (entry == null)
-        {
-            if (!CanShowRole("answer")) return;
-            entry = AddLineCore("answer", "");
-            _streamEntries[streamId] = (entry, false);
-        }
-        entry.Vm.Text += delta;
+        stream.Buffer.Append(delta);
+        stream.Dirty = true;
+        if (!_streamRenderTimer.IsEnabled) _streamRenderTimer.Start();
     }
 
-    /// <summary>Стриминг (SSE): финализировать стрим-строку — остаётся обычной строкой
-    /// ленты. Пустая строка (дельт не было) убирается, как пустой PushLine.</summary>
-    public void EndStreamLine(int streamId)
+    private void FlushStreams(object? sender, EventArgs e)
+    {
+        _streamRenderTimer.Stop();
+        foreach (var stream in _streamEntries.Values)
+        {
+            if (!stream.Dirty) continue;
+            stream.Dirty = false;
+            if (stream.Line?.Removing != true && CanShowRole(stream.Role))
+                RenderStream(stream, stream.Buffer.ToString());
+        }
+    }
+
+    /// <summary>Replaces the live snapshot in place with the final answer; an empty answer removes the row.</summary>
+    public void EndStreamLine(int streamId, string? finalText = null)
     {
         if (!Dispatcher.CheckAccess())
         {
-            Dispatcher.BeginInvoke(new Action(() => EndStreamLine(streamId)));
+            Dispatcher.BeginInvoke(new Action(() => EndStreamLine(streamId, finalText)));
             return;
         }
 
-        if (!_streamEntries.Remove(streamId, out var st)) return;
-        var entry = st.entry;
-
-        if (entry != null && !entry.Removing
-            && string.IsNullOrWhiteSpace(entry.Vm.Text)
-            && _lines.Remove(entry))
-        {
-            RemoveLine(entry);
-            RefreshAges(); // маркер/возраст соседей пересчитываются под новый хвост
-        }
+        // Unknown ids belong to filtered, cleared or already finalized streams; never resurrect them.
+        if (!_streamEntries.Remove(streamId, out var stream) || stream.Line?.Removing == true) return;
+        if (CanShowRole(stream.Role)) RenderStream(stream, finalText ?? stream.Buffer.ToString());
+        else RemoveStreamRow(stream);
     }
 
-    /// <summary>Стриминг (SSE): ВЫКИНУТЬ стрим-строку целиком — ответ отменён.
-    /// Отличие от EndStreamLine (которая убирает лишь пустую строку): снимает
-    /// строку даже с текстом — для случая «модель стримом написала маркер
-    /// молчания» («(empty)», «(空)», «…»), который на уровне Core считается
-    /// осознанной тишиной и не должен оставаться в ленте (2.16.1).</summary>
+    /// <summary>Discard a canceled, silent or reset answer, including any unrendered deltas.</summary>
     public void DropStreamLine(int streamId)
     {
         if (!Dispatcher.CheckAccess())
@@ -407,17 +396,25 @@ public partial class KaraokeWindow : Window
             return;
         }
 
-        if (!_streamEntries.Remove(streamId, out var st)) return;
-        var entry = st.entry;
+        if (_streamEntries.Remove(streamId, out var stream)) RemoveStreamRow(stream);
+    }
 
-        if (entry != null && !entry.Removing && _lines.Remove(entry))
+    private void RenderStream(StreamEntry stream, string text)
+    {
+        if (stream.Line == null) stream.Line = AddLineCore(stream.Role, text);
+        else if (!RenderLineText(stream.Line, text)) RemoveStreamRow(stream);
+    }
+
+    private void RemoveStreamRow(StreamEntry stream)
+    {
+        var entry = stream.Line;
+        stream.Line = null;
+        if (entry != null && _lines.Remove(entry))
         {
             RemoveLine(entry);
             RefreshAges();
         }
     }
-
-
 
     /// <summary>Полностью очистить ленту (строки + панель). Юзается при включении
     /// караоке хоткеем — иначе накопленные за время Hide() PushLine покажутся разом.</summary>
@@ -431,8 +428,8 @@ public partial class KaraokeWindow : Window
         _lines.Clear();
         LinesPanel.Children.Clear();
         _streamEntries.Clear();
+        _streamRenderTimer.Stop();
         SetPanelY(0);
-        _panelTargetY = 0;
         UpdateElasticHeight(); // пустая лента → полоса схлопывается до нулевой высоты
     }
 
@@ -459,17 +456,16 @@ public partial class KaraokeWindow : Window
 
     // ─── Лента строк ──────────────────────────────────────────────────────
 
-    private LineEntry AddLineCore(string role, string text)
+    private LineEntry? AddLineCore(string role, string text)
     {
-        var entry = new LineEntry();
-        entry.Vm.Text = text;
-        entry.Vm.Role = role;
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var entry = new LineEntry(role);
+        if (!RenderLineText(entry, text)) return null;
 
         var root = entry.Root;
         root.Opacity = 0.0; // въезжающая строка проявляется через RefreshAges
 
         var marker = entry.Marker;
-        marker.Width = 16;
         marker.Height = 5;
         marker.CornerRadius = new CornerRadius(3);
         marker.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
@@ -477,25 +473,12 @@ public partial class KaraokeWindow : Window
         marker.Visibility = Visibility.Collapsed; // покажется при age==0 в RefreshAges
 
         var tb = entry.Tb;
-        tb.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(KaraokeLineVm.Text)) { Mode = System.Windows.Data.BindingMode.OneWay });
-        tb.DataContext = entry.Vm;
-
         root.Children.Add(marker);
         root.Children.Add(tb);
         StyleLine(entry);
 
-        // Замер до добавления — нужна высота новой строки для сдвига/подъёма
-        // ленты. Ширину берём по факту у ленты; ВАЖНО: LinesPanel.ActualWidth уже
-        // ЧИСТАЯ от Margin — второй раз паддинг вычитать нельзя (иначе TextBlock
-        // мерится уже финала → DesiredSize завышен → снизу дыра/лишний скролл).
-        // Фолбэк на Width/Strip.ActualWidth — это ширина СТРИПА до margin, там
-        // паддинг вычитаем один раз.
-        double pad = LinesPanel.Margin.Left + LinesPanel.Margin.Right;
-        double measureW;
-        if (LinesPanel.ActualWidth > 0) measureW = LinesPanel.ActualWidth;
-        else if (Strip.ActualWidth > 0) measureW = Strip.ActualWidth - pad;
-        else measureW = (double.IsNaN(Width) ? 800 : Width) - pad;
-        root.Measure(new System.Windows.Size(Math.Max(measureW, 1), double.PositiveInfinity));
+        // Width is set before showing the strip and already excludes the panel margin.
+        root.Measure(new System.Windows.Size(LinesPanel.Width, double.PositiveInfinity));
         double newLineHeight = root.DesiredSize.Height;
 
         _lines.Add(entry);
@@ -518,7 +501,6 @@ public partial class KaraokeWindow : Window
             // проявляется opacity-фейдом (RefreshAges) и лёгким подъёмом —
             // без сдвига остальных строк (они и так на своих местах).
             SetPanelY(targetY);
-            _panelTargetY = targetY;
             var rise = new DoubleAnimation(Math.Min(newLineHeight, 40), 0.0, SlideDuration)
             {
                 EasingFunction = _easeOut
@@ -533,6 +515,41 @@ public partial class KaraokeWindow : Window
         return entry;
     }
 
+    private static bool RenderLineText(LineEntry entry, string text)
+    {
+        if (string.Equals(entry.RenderedText, text, StringComparison.Ordinal)) return true;
+        if (string.IsNullOrWhiteSpace(text)) return false;
+
+        var runs = entry.Role == "answer" ? KaraokeMarkdown.Format(text) : null;
+        if (runs is { Count: 0 }) return false;
+
+        var tb = entry.Tb;
+        if (runs == null)
+        {
+            // TextBlock.Text can already equal the formatted row's visible text.
+            // Clear the runs explicitly so the final can remove the previous styling.
+            if (entry.HasFormattedRuns) tb.Inlines.Clear();
+            tb.Text = text;
+        }
+        else
+        {
+            tb.Inlines.Clear();
+            foreach (var item in runs)
+            {
+                var run = new Run(item.Text);
+                var style = item.Style;
+                if ((style & KaraokeTextStyle.Bold) != 0) run.FontWeight = FontWeights.Bold;
+                if ((style & KaraokeTextStyle.Italic) != 0) run.FontStyle = FontStyles.Italic;
+                if ((style & KaraokeTextStyle.Strike) != 0) run.TextDecorations = System.Windows.TextDecorations.Strikethrough;
+                if ((style & KaraokeTextStyle.Code) != 0) run.FontFamily = CodeFont;
+                tb.Inlines.Add(run);
+            }
+        }
+        entry.HasFormattedRuns = runs != null;
+        entry.RenderedText = text;
+        return true;
+    }
+
     /// <summary>Пересчёт возрастов: age = позиция от конца; маркер у свежей (age==0).</summary>
     private void RefreshAges()
     {
@@ -541,15 +558,12 @@ public partial class KaraokeWindow : Window
         {
             var entry = _lines[k];
             int age = n - 1 - k;
-            entry.Vm.Age = age;
+            entry.Age = age;
             entry.Tb.Foreground = BrushFor(entry, age); // роль question розовая; прочие: золото → OldLinesColor
-
-            double target = EffectiveOpacity(age);
-            entry.Vm.Opacity = target;
 
             if (entry.Removing) continue;
             entry.Marker.Visibility = (_cfg.ShowMarker && age == 0) ? Visibility.Visible : Visibility.Collapsed;
-            AnimateOpacity(entry.Root, target);
+            AnimateOpacity(entry.Root, EffectiveOpacity(age));
         }
     }
 
@@ -589,9 +603,8 @@ public partial class KaraokeWindow : Window
     // которая догоняет layout'ом кадром позже.
     private double TargetPanelY()
     {
+        if (LinesPanel.Children.Count == 0) return 0;
         double v = Height;
-        if (double.IsNaN(v)) v = Strip.ActualHeight;
-        if (double.IsNaN(v) || v <= 0) v = 200; // окно ещё не отмерено — безопасный фолбэк
         var m = LinesPanel.Margin;
         double bottom = v - m.Bottom - m.Top - PanelContentHeight();
         // Верхний якорь = Canvas.Top 0 (ink у верхнего padding'а); при переполнении
@@ -611,6 +624,7 @@ public partial class KaraokeWindow : Window
     {
         LinesPanel.BeginAnimation(Canvas.TopProperty, null);
         Canvas.SetTop(LinesPanel, v);
+        _panelTargetY = v;
     }
 
     // Запуск скролл-анимации ленты from → to с запоминанием цели (см. _panelTargetY).
@@ -631,9 +645,8 @@ public partial class KaraokeWindow : Window
     private void SnapScroll()
     {
         double t = TargetPanelY();
-        if (Math.Abs(t - PanelY) < 0.5) { _panelTargetY = t; return; }
+        if (Math.Abs(t - _panelTargetY) <= 0.5 && Math.Abs(t - PanelY) <= 0.5) return;
         SetPanelY(t);
-        _panelTargetY = t;
     }
 
     // Плавная реконсиляция скролла при изменении размеров (растущая стрим-строка,
@@ -643,10 +656,9 @@ public partial class KaraokeWindow : Window
     {
         if (_lines.Count == 0) return;
         double t = TargetPanelY();
-        if (Math.Abs(t - _panelTargetY) > 0.5 && Math.Abs(t - PanelY) > 0.5)
-            AnimatePanelTo(PanelY, t);
-        else
-            _panelTargetY = t;
+        if (Math.Abs(t - _panelTargetY) <= 0.5) return;
+        if (Math.Abs(t - PanelY) > 0.5) AnimatePanelTo(PanelY, t);
+        else SetPanelY(t);
     }
 
     // Физическое удаление строки из ленты с компенсацией скролла: строка уносит
@@ -671,7 +683,6 @@ public partial class KaraokeWindow : Window
         else
         {
             SetPanelY(t);
-            _panelTargetY = t;
         }
     }
 
@@ -722,19 +733,26 @@ public partial class KaraokeWindow : Window
         tb.FontWeight = FontWeights.Regular;
         tb.LineHeight = Math.Round(fs * 1.4);
         tb.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
-        tb.Foreground = BrushFor(entry, entry.Vm.Age);
+        tb.Foreground = BrushFor(entry, entry.Age);
         tb.TextWrapping = _cfg.WordWrap ? TextWrapping.Wrap : TextWrapping.NoWrap;
         tb.TextAlignment = string.Equals(_cfg.TextAlignment, "Center", StringComparison.OrdinalIgnoreCase)
             ? TextAlignment.Center
             : TextAlignment.Left;
-        // Отступ слева — место под маркер (как padding-left в прототипе).
-        tb.Margin = new Thickness(_cfg.ShowMarker ? 36 : 0, fs * 0.1, 0, fs * 0.1);
+        SetLineInsets(entry, fs);
         // Маркер — у первой текстовой строки (top = padding + 0.55em в прототипе).
         entry.Marker.Margin = new Thickness(0, fs * 0.1 + fs * 0.55 - 2.5, 0, 0);
         entry.Marker.Background = FrozenBrush(_cfg.AccentColor, Color.FromArgb(0xFF, 0x4A, 0xDE, 0x80));
         // Плавающий текст без полосы: лёгкая тень для читаемости на любом фоне
         // (отключаемая — KaraokeConfig.TextShadow).
         tb.Effect = (!_cfg.ShowBackground && _cfg.TextShadow) ? _textShadow : null;
+    }
+
+    private void SetLineInsets(LineEntry entry, double fontSize)
+    {
+        // Reserve room for text even on a very narrow strip at high DPI.
+        double inset = _cfg.ShowMarker ? Math.Min(36, LinesPanel.Width / 3) : 0;
+        entry.Tb.Margin = new Thickness(inset, fontSize * 0.1, 0, fontSize * 0.1);
+        entry.Marker.Width = Math.Min(16, inset * 2 / 3);
     }
 
     private void AnimateOpacity(UIElement element, double target)
@@ -770,7 +788,7 @@ public partial class KaraokeWindow : Window
     // отличаться от ответа при любом фейде); остальные — градиент по возрасту
     // при AgeColorFade, иначе единый TextColor.
     private Brush BrushFor(LineEntry entry, int age)
-        => entry.Vm.Role == "question"
+        => entry.Role == "question"
             ? _questionBrush
             : (_cfg.AgeColorFade && _ageBrushes.Length > 0
                 ? _ageBrushes[Math.Min(Math.Max(age, 0), _ageBrushes.Length - 1)]
@@ -785,71 +803,26 @@ public partial class KaraokeWindow : Window
 
     // ─── Позиционирование + резиновая высота ─────────────────────────────
 
-    // Потолок/высота: auto-режим — FontSize*1.38*min(MaxLines,4) + 2*InnerPadding
-    // (Top/Bottom), для вертикальных якорей — 70% рабочей области. HeightPct>0
-    // задаёт ЖЁСТКУЮ высоту полосы в % экрана (см. UpdateElasticHeight).
-    private double CeilingHeight(Rect wa)
+    // Empty panels collapse even in fixed-height mode. In auto mode the
+    // viewport grows up to its cached work-area limit; scrolling keeps the
+    // latest row in view when content exceeds that limit.
+    private void UpdateElasticHeight(bool forcePosition = false)
     {
-        double fs = Clamp(_cfg.FontSize, 12, 64);
-        double pad = Clamp(_cfg.InnerPadding, 0, 80);
-        double autoH = IsSidePosition() ? wa.Height * 0.7 : StripHeight(fs, pad);
-        return BandHeight(wa.Height, autoH);
-    }
-
-    // Якорь Bottom → Top отсчитывается от низа (полоса прирастает ВВЕРХ);
-    // Top → от верха (Top фиксирован — растёт вниз); Left/Right → вертикальный
-    // центр (прирастает симметрично от середины, Left/Right не трогаем).
-    private double ComputeTop(Rect wa, double h)
-    {
-        double margin = Clamp(_cfg.MarginPx, 0, 200);
-        var pos = (_cfg.Position ?? "Bottom").Trim();
-        if (pos.Equals("Top", StringComparison.OrdinalIgnoreCase))
-            return wa.Top + margin;
-        if (IsSidePosition())
-            return wa.Top + (wa.Height - h) / 2;
-        return wa.Bottom - margin - h; // Bottom (и дефолт)
-    }
-
-    private bool IsSidePosition()
-    {
-        var pos = (_cfg.Position ?? "Bottom").Trim();
-        return pos.Equals("Left", StringComparison.OrdinalIgnoreCase)
-            || pos.Equals("Right", StringComparison.OrdinalIgnoreCase);
-    }
-
-    // Высота полосы: HeightPct>0 → ЖЁСТКАЯ высота (% рабочей области — юзер задал
-    // размер прямоугольника сам; внутри работает «Якорь текста»: короткая лента
-    // у нижней или верхней кромки). HeightPct=0 → резиновая авто-высота:
-    // Height = min(потолок, контент ленты + оба padding'а).
-    // Пустая лента (нет строк вообще — включая догорающие) схлопывается в ноль:
-    // «пустого прямоугольника» на экране нет; окно остаётся живым hwnd и
-    // развернётся на первой же строке (Visibility не трогаем — гейт
-    // CanShowRole по IsShown продолжает работать как раньше).
-    // При смене высоты пересчитываем якорь (ComputeTop) и компенсируем
-    // Canvas.Top ленты на сдвиг окна — видимые строки не дёргаются.
-    private void UpdateElasticHeight()
-    {
-        var wa = SystemParameters.WorkArea;
-        var m = LinesPanel.Margin;
-        double padV = m.Top + m.Bottom;
-        double ceiling = Math.Max(CeilingHeight(wa), 1.0);
-        double targetH = LinesPanel.Children.Count == 0
-            ? 0.0
-            : _cfg.HeightPct > 0
-                ? ceiling
-                : Clamp(PanelContentHeight() + padV, 0.0, ceiling);
-
-        double cur = double.IsNaN(Height) ? Strip.ActualHeight : Height;
-        if (double.IsNaN(cur) || cur < 0) cur = 0;
-        double newTop = ComputeTop(wa, targetH);
-        if (Math.Abs(targetH - cur) > 0.5)
+        bool hasContent = LinesPanel.Children.Count != 0;
+        double contentHeight = _placement.IsFixedHeight ? 0 : PanelContentHeight();
+        double targetH = _placement.Height(hasContent, contentHeight);
+        bool resize = !targetH.Equals(Height) && (forcePosition || double.IsNaN(Height)
+            || targetH == 0 || Height == 0 || Math.Abs(targetH - Height) > 0.5);
+        double newTop = _workArea.Top + _placement.Top(resize ? targetH : Height);
+        if (resize)
         {
             double dTop = double.IsNaN(Top) ? 0.0 : newTop - Top;
             Height = targetH;
-            CompensateScrollShift(dTop);
+            if (hasContent) CompensateScrollShift(dTop);
+            else SetPanelY(0);
             Top = newTop;
         }
-        else if (double.IsNaN(Top) || Math.Abs(Top - newTop) > 0.5)
+        else if (!newTop.Equals(Top) && (forcePosition || double.IsNaN(Top) || Math.Abs(Top - newTop) > 0.5))
         {
             Top = newTop; // якорь/отступ сменили при той же высоте (или Top ещё не задан)
         }
@@ -880,62 +853,66 @@ public partial class KaraokeWindow : Window
         if (pw > 0 && _lastPanelWidth >= 0 && Math.Abs(pw - _lastPanelWidth) > 0.5)
             LinesPanel.InvalidateMeasure();
         if (pw > 0) _lastPanelWidth = pw;
-        SyncPanelWidth();
+        if (Strip.ActualWidth > 0) SyncPanelWidth(Strip.ActualWidth);
         UpdateElasticHeight();
         ReconcileScroll();
     }
 
-    // Лента ДОЛЖНА быть уже стрипа на горизонтальный паддинг: Margin снаружи
-    // добавляется к Width, иначе лента выходит за правый край окна и текст
-    // режется (регрессия «текст уехал вправо за кулисы»). Strip.ActualWidth=0
-    // до первого layout — тогда ставим NaN и дожмём на следующем проходе.
-    private void SyncPanelWidth()
+    // Canvas offers infinite measure space to its child. Give the panel a
+    // finite width for wrapping, excluding its outer margin exactly once.
+    private void SyncPanelWidth(double stripWidth)
     {
-        double sw = Strip.ActualWidth;
-        if (sw <= 0)
-        {
-            LinesPanel.Width = double.NaN;
-            return;
-        }
-        double pad = LinesPanel.Margin.Left + LinesPanel.Margin.Right;
-        double w = Math.Max(1, sw - pad);
-        if (!w.Equals(LinesPanel.Width)) LinesPanel.Width = w;
+        double w = Math.Max(0, stripWidth - LinesPanel.Margin.Left - LinesPanel.Margin.Right);
+        if (w.Equals(LinesPanel.Width)) return;
+        LinesPanel.Width = w;
+        foreach (var entry in _lines)
+            SetLineInsets(entry, entry.Tb.FontSize);
     }
 
     private void ApplyPosition()
     {
-        var wa = SystemParameters.WorkArea;
-        double margin = Clamp(_cfg.MarginPx, 0, 200);
-        double width = wa.Width * Clamp(_cfg.WidthPct, 20, 100) / 100.0;
-
-        Width = width;
-        var pos = (_cfg.Position ?? "Bottom").Trim();
-        if (pos.Equals("Left", StringComparison.OrdinalIgnoreCase))
-            Left = wa.Left + margin;
-        else if (pos.Equals("Right", StringComparison.OrdinalIgnoreCase))
-            Left = wa.Right - width - margin;
-        else
-            Left = wa.Left + (wa.Width - width) / 2; // Top/Bottom — по центру
-
-        UpdateElasticHeight(); // высота под контент + вертикальный якорь (Top)
+        _workArea = ReadPrimaryWorkArea();
+        _placement = KaraokeLayout.Fit(_cfg, _workArea.Width, _workArea.Height);
+        Width = _placement.Width;
+        Left = _workArea.Left + _placement.Left;
+        LinesPanel.Margin = new Thickness(_placement.PaddingX, _placement.PaddingY,
+            _placement.PaddingX, _placement.PaddingY);
+        SyncPanelWidth(Width);
+        UpdateElasticHeight(forcePosition: true);
     }
 
-    // Потолок резиновой высоты для Top/Bottom: FontSize*1.38*min(MaxLines,4) + 2*InnerPadding (контракт §3).
-    private double StripHeight(double fs, double pad)
-        => fs * 1.38 * Math.Min(Math.Max(_cfg.MaxLines, 1), 4) + 2 * pad;
-
-    // Высота полосы: HeightPct>0 → ЖЁСТКАЯ высота в % высоты рабочей области
-    // для ВСЕХ позиций (у Left/Right — высота вертикальной полосы, WidthPct —
-    // ширина; короткая лента внутри кладётся «Якорем текста»).
-    // HeightPct=0 → autoH: Top/Bottom — StripHeight по шрифту/строкам,
-    // Left/Right — 70%. OpacityMask верхнего фейда висит на LinesPanel
-    // с относительными координатами (0→0.24): верх гасится пропорционально
-    // высоте ленты при любой высоте полосы.
-    private double BandHeight(double waHeight, double autoH)
+    private void QueuePlacementUpdate()
     {
-        int pct = (int)Clamp(_cfg.HeightPct, 0, 100);
-        return pct > 0 ? waHeight * pct / 100.0 : autoH;
+        if (_placementUpdate != null) return;
+        _placementUpdate = Dispatcher.InvokeAsync(() =>
+        {
+            _placementUpdate = null;
+            if (!IsShown) return;
+            ApplyPosition();
+            SnapScroll();
+        }, DispatcherPriority.Loaded);
     }
+
+    private Rect ReadPrimaryWorkArea()
+    {
+        var hwnd = WindowHelper.GetHandle(this);
+        // Preserve the primary-monitor anchor. SPI_GETWORKAREA is in physical
+        // pixels; WPF Window geometry is in DIPs of the current HWND.
+        if (hwnd != IntPtr.Zero && HwndSource.FromHwnd(hwnd)?.CompositionTarget is { } target
+            && SystemParametersInfoW(SPI_GETWORKAREA, 0, out var area, 0)
+            && area.Right > area.Left && area.Bottom > area.Top)
+        {
+            var pixels = new Rect(area.Left, area.Top, area.Right - area.Left, area.Bottom - area.Top);
+            return Rect.Transform(pixels, target.TransformFromDevice);
+        }
+        return SystemParameters.WorkArea;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool SystemParametersInfoW(uint action, uint param, out NativeRect area, uint flags);
 
     // ─── Нативные режимы ──────────────────────────────────────────────────
 
@@ -1003,42 +980,4 @@ public partial class KaraokeWindow : Window
         brush.Freeze();
         return brush;
     }
-}
-
-/// <summary>Состояние строки ленты (INPC): текст, роль, возраст, целевая прозрачность.</summary>
-public class KaraokeLineVm : INotifyPropertyChanged
-{
-    private string _text = "";
-    private string _role = "answer";
-    private int _age;
-    private double _opacity = 1.0;
-
-    public string Text
-    {
-        get => _text;
-        set { _text = value; OnPropertyChanged(); }
-    }
-
-    public string Role
-    {
-        get => _role;
-        set { _role = value; OnPropertyChanged(); }
-    }
-
-    public int Age
-    {
-        get => _age;
-        set { _age = value; OnPropertyChanged(); }
-    }
-
-    public double Opacity
-    {
-        get => _opacity;
-        set { _opacity = value; OnPropertyChanged(); }
-    }
-
-    public event PropertyChangedEventHandler? PropertyChanged;
-
-    private void OnPropertyChanged([CallerMemberName] string? name = null)
-        => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }

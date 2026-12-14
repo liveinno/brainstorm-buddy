@@ -98,6 +98,7 @@ public partial class App
                 {
                     BriefRunner = BuildMorningBriefRunner(memory),
                     IsolatedRunner = RunRoutineIsolatedAsync,
+                    ReadPaidSearchUsage = ReadRoutinePaidSearchUsage,
                     Deliver = DeliverRoutineResultAsync,
                 };
             }
@@ -196,17 +197,66 @@ public partial class App
         var builder = new MorningBriefBuilder(memory, llm);
         return (_, ct) => builder.BuildAsync(ct);
     }
+    /// <summary>Состояние LLM-шлюза рутин — вычисляется ЖИВО из текущего
+    /// Config.Api (а не из стартового снапшота ApiKeyMissing): ключ,
+    /// введённый после старта, провайдер без авторизации и codex-refresh
+    /// учитываются корректно — чинит «missing key при рабочем чате».</summary>
+    private enum RoutineLlmGate { Ready, LlmDisabled, LlmPaused, MissingKey, MissingModel, MissingEndpoint }
+
+    private RoutineLlmGate ProbeRoutineLlmGate()
+    {
+        if (Config.Ui.LlmDisabled) return RoutineLlmGate.LlmDisabled;
+        if (IsLlmPaused) return RoutineLlmGate.LlmPaused;
+        var api = Config.Api;
+        if (string.IsNullOrWhiteSpace(ChatProviderSwitcher.EffectiveBaseUrl(api)))
+            return RoutineLlmGate.MissingEndpoint;
+        var profile = LlmProviderRegistry.Resolve(api);
+        // Use the same active provider credentials as the main chat.
+        if ((profile?.AuthKind ?? "bearer") != "none"
+            && string.IsNullOrWhiteSpace(api.ApiKey))
+            return RoutineLlmGate.MissingKey;
+        if (string.IsNullOrWhiteSpace(api.ChatModel))
+            return RoutineLlmGate.MissingModel;
+        return RoutineLlmGate.Ready;
+    }
+
+    private string RoutineLlmGateReason(RoutineLlmGate gate)
+    {
+        var providerName = LlmProviderRegistry.Resolve(Config.Api)?.Name ?? Config.Api.ProviderId;
+        return gate switch
+        {
+            RoutineLlmGate.LlmDisabled => UiText.Tr(
+                "LLM выключена (режим «только транскрибация») — рутина не выполнялась.",
+                "LLM is off (transcribe-only mode) — the routine did not run."),
+            RoutineLlmGate.LlmPaused => UiText.Tr(
+                "LLM на паузе (Ctrl+Shift+Y) — рутина не выполнялась.",
+                "LLM is paused (Ctrl+Shift+Y) — the routine did not run."),
+            RoutineLlmGate.MissingKey => UiText.Tr(
+                "Нет API-ключа для провайдера {0} — укажите ключ в настройках.",
+                "No API key for provider {0} — set it in settings.").Replace("{0}", providerName),
+            RoutineLlmGate.MissingModel => UiText.Tr(
+                "Не выбрана модель для провайдера {0}.",
+                "No model selected for provider {0}.").Replace("{0}", providerName),
+            _ => UiText.Tr(
+                "Не настроен адрес LLM-провайдера {0}.",
+                "Provider endpoint {0} is not configured.").Replace("{0}", providerName),
+        };
+    }
 
     /// <summary>
-    /// LLM-делегат для билдера: null, если LLM недоступна (нет ключа / выключена)
-    /// — билдер тогда честно уходит в fallback. Токены пишем в фоновый счётчик.
+    /// LLM-делегат для билдера: гейт решается на момент вызова (живой конфиг);
+    /// недоступная LLM бросает причину — билдер честно уходит в fallback-дайджест
+    /// с текстом причины в error. Токены пишем в фоновый счётчик.
     /// </summary>
     private Func<string, CancellationToken, Task<string?>>? CreateRoutineLlm()
     {
-        if (ApiKeyMissing || Config.Ui.LlmDisabled) return null;
         var api = ApiClient;
         return async (prompt, ct) =>
         {
+            var gate = ProbeRoutineLlmGate();
+            if (api == null) throw new InvalidOperationException("LLM-клиент не инициализирован");
+            if (gate != RoutineLlmGate.Ready)
+                throw new InvalidOperationException(RoutineLlmGateReason(gate));
             var res = await api.AskAsync(
                 "Составь утренний бриф по фактам.", prompt, 1200,
                 new List<ChatMessage>(), ct, background: true)
@@ -222,14 +272,21 @@ public partial class App
     /// (<see cref="ScheduledRoutine.SpaceId"/>) + запрет мешать живому чату.
     /// При настроенном tool-контуре — запрос через tool-цикл с политикой
     /// пространства (спека рутины поверх спеки пространства). Inherit наследует
-    /// инструменты, а не отключает их. Без LLM — понятное сообщение.
+    /// инструменты, а не отключает их. Гейт LLM (выключена/пауза/нет ключа/
+    /// модели) → <see cref="RoutineRunResult.Blocked"/>; сбой провайдера/
+    /// инструментов → Error; телеметрия (инструменты/токены) — в runContext.
     /// </summary>
-    private async Task<string> RunRoutineIsolatedAsync(ScheduledRoutine routine, CancellationToken ct)
+    private async Task<string> RunRoutineIsolatedAsync(
+        ScheduledRoutine routine, RoutineRunContext runContext, CancellationToken ct)
     {
-        if (ApiKeyMissing || Config.Ui.LlmDisabled)
-            return UiText.Tr("Рутина «{0}» не выполнена: LLM недоступна (нет ключа или LLM выключена).",
-                "Routine '{0}' skipped: LLM unavailable (no API key or LLM disabled).")
-                .Replace("{0}", routine.Name);
+        var gate = ProbeRoutineLlmGate();
+        if (gate != RoutineLlmGate.Ready)
+        {
+            var reason = RoutineLlmGateReason(gate);
+            Logger?.Info($"Routine '{routine.Name}' blocked: {gate}", "Routines");
+            runContext.ReportBlocked(reason);
+            return "";
+        }
 
         MemoryProject? space = null;
         var memory = _memoryStore;
@@ -262,16 +319,17 @@ public partial class App
             try
             {
                 var answer = await RunRoutineToolLoopAsync(
-                    routine, space, routineSpec, systemPrompt, mcp!, ct).ConfigureAwait(false);
+                    routine, runContext, space, routineSpec, systemPrompt, mcp!, ct).ConfigureAwait(false);
                 if (answer != null) return answer;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 Logger?.Warn($"Routine '{routine.Name}' tool-loop failed: {ex.Message}", "Routines");
-                return UiText.Tr("Рутина «{0}»: ошибка выполнения инструментов — {1}",
-                    "Routine '{0}': tool execution failed — {1}")
-                    .Replace("{0}", routine.Name).Replace("{1}", ex.Message);
+                runContext.ReportFailure(UiText.Tr(
+                    "ошибка выполнения инструментов — {0}",
+                    "tool execution failed — {0}").Replace("{0}", ex.Message));
+                return "";
             }
         }
 
@@ -280,13 +338,24 @@ public partial class App
             12_000,
             new List<ChatMessage>(), ct, background: true).ConfigureAwait(false);
         AccountUsage(result, background: true);
+        if (result?.UsageReported == true)
+            runContext.RecordUsage(result.PromptTokens, result.CompletionTokens);
         ct.ThrowIfCancellationRequested();
-        if (!string.IsNullOrWhiteSpace(result?.Content)) return result!.Content;
-        return result?.Error is { } err
-            ? UiText.Tr("Рутина «{0}»: ошибка LLM — {1}", "Routine '{0}': LLM error — {1}")
-                .Replace("{0}", routine.Name).Replace("{1}", err)
-            : "";
+        if (result?.Error is { } err)
+        {
+            runContext.ReportFailure(UiText.Tr("Ошибка LLM: ", "LLM error: ") + err);
+            return result.Content ?? "";
+        }
+        if (!string.IsNullOrWhiteSpace(result?.Content)) return result.Content;
+        runContext.ReportFailure(UiText.Tr("LLM не вернула результат.", "The LLM returned no result."));
+        return "";
     }
+
+    private static string RoutineToolCallStatus(McpToolCallSummary c) =>
+        c.Denied ? "denied"
+        : c.Success ? "ok"
+        : c.Uncertain ? "uncertain"
+        : "error";
 
     /// <summary>
     /// Тул-цикл рутины через общий оркестратор: gate-контекст с actor
@@ -295,11 +364,15 @@ public partial class App
     /// более строгий пресет выигрывает). null — typed-error/нет текста.
     /// </summary>
     private async Task<string?> RunRoutineToolLoopAsync(
-        ScheduledRoutine routine, MemoryProject? space, SpaceToolPolicySpec routineSpec,
+        ScheduledRoutine routine, RoutineRunContext runContext, MemoryProject? space, SpaceToolPolicySpec routineSpec,
         string systemPrompt, McpChatOrchestrator mcp, CancellationToken ct)
     {
         var spaceSpec = SpaceToolPolicy.Parse(space?.ToolAllowlistJson);
         var merged = MergeToolPolicySpecs(routineSpec, spaceSpec);
+        // Don't authorize a paid request when the routine's space could not be resolved.
+        var store = routine.SpaceId == null || space?.Id == routine.SpaceId ? _routineStore : null;
+        var canUseSavedConsent = store != null && !runContext.AgentInitiated && routine.PaidSearch.CanSpend;
+        var approval = canUseSavedConsent ? routine.PaidSearchApproval : null;
 
         var gateContext = new BuddyToolContext
         {
@@ -307,14 +380,33 @@ public partial class App
             Origin = new BuddyToolOrigin(BuddyToolActor.BackgroundJob),
             Scope = BuddyToolScope.Full,
             ApprovalHandler = RequestBuddyApprovalAsync,
-            SpaceWorkspacePath = space?.WorkspacePath,
+            PolicySpaceId = routine.SpaceId,
+            SpaceWorkspacePath = routine.SpaceId == null || space != null
+                ? WorkspaceForThread(space, "routine-" + runContext.RoutineId) : null,
             SpaceToolAllowlistJson = merged.ToJson(),
             BackupRootDir = SpaceToolPolicy.DefaultBackupRoot(),
-            TurnState = new BuddyToolTurnState(),
+            TurnState = new BuddyToolTurnState
+            {
+                RoutineId = runContext.RoutineId,
+                PaidSearchRootTaskId = runContext.RootTaskId,
+                RoutinePaidSearchIntent = canUseSavedConsent ? approval?.Query ?? routine.PromptText : null,
+                RoutinePaidSearchApproval = approval,
+                SearchChoice = approval?.SearchChoice ?? new(),
+                ReadRoutinePaidSearchSettings = !canUseSavedConsent ? null :
+                    token => ReadRoutinePaidSearchForDispatchAsync(store!, routine, runContext, token),
+            },
         };
 
+        var question = routine.PromptText;
+        if (approval != null)
+        {
+            // The topic selector reads the question, not the system prompt, to declare web_search.
+            question = $"Scheduled web search query (verbatim):\n{approval.Query}\n\nRoutine task:\n{question}";
+            systemPrompt += "\nCall web_search before reading external content. Copy the saved web search query verbatim. " +
+                "Do not add terms, change the source or request another page. Report any denial. Do not say a denied search ran.";
+        }
         var answer = await mcp.AskWithToolsAsync(
-            routine.PromptText, systemPrompt: systemPrompt,
+            question, systemPrompt: systemPrompt,
             maxSteps: Math.Max(1, routine.MaxSteps),
             maxTokens: 12_000,
             mode: "normal",
@@ -330,11 +422,76 @@ public partial class App
         AccountUsage(new AskResult(answer.Text ?? "", answer.PromptTokens,
             answer.CompletionTokens, answer.PromptTokens + answer.CompletionTokens)
             { UsageReported = !answer.Estimated }, background: true);
-        if (!string.IsNullOrWhiteSpace(answer.Text)) return answer.Text;
+        // Журнал прогона: имена+статусы инструментов (без аргументов — приватность)
+        // и фактический usage токенов (null у оценки — «не сообщён», а не «0»).
+        if (answer.ToolCalls is { Count: > 0 } calls)
+            foreach (var c in calls)
+                runContext.RecordToolUse(c.ToolName, RoutineToolCallStatus(c));
+        if (!answer.Estimated)
+            runContext.RecordUsage(answer.PromptTokens, answer.CompletionTokens);
         if (answer.Error is { } err)
-            return UiText.Tr("Рутина «{0}»: {1}", "Routine '{0}': {1}")
-                .Replace("{0}", routine.Name).Replace("{1}", err.Message);
-        return null;
+            runContext.ReportFailure(err.Message);
+        else if (TerminalRoutineStopReason(answer.StopReason) is { } stopErr)
+        {
+            // Пауза/выключение — «остановлено», исчерпанные лимиты/бюджет и
+            // прочие терминалы — Error; текст ниже остаётся частичным результатом.
+            if (answer.StopReason is McpLoopStopReason.LlmPaused
+                or McpLoopStopReason.LlmMcpDisabled)
+                runContext.ReportBlocked(stopErr);
+            else
+                runContext.ReportFailure(stopErr);
+        }
+        else if (answer.StopReason == McpLoopStopReason.Cancelled)
+            runContext.ReportFailure(UiText.Tr("Запрос отменён.", "The request was cancelled."));
+        else if (string.IsNullOrWhiteSpace(answer.Text))
+            runContext.ReportFailure(UiText.Tr("LLM не вернула результат.", "The LLM returned no result."));
+        return answer.Text ?? "";
+    }
+
+    /// <summary>Причина терминального завершения tool-цикла для журнала
+    /// (null — нормальный финал/отмена — отмену бросает ct выше).</summary>
+    private static string? TerminalRoutineStopReason(McpLoopStopReason reason) => reason switch
+    {
+        McpLoopStopReason.FinalText or McpLoopStopReason.Cancelled => null,
+        McpLoopStopReason.LlmPaused => UiText.Tr("LLM на паузе", "LLM is paused"),
+        McpLoopStopReason.LlmMcpDisabled => UiText.Tr("LLM/MCP выключены", "LLM/MCP are disabled"),
+        McpLoopStopReason.Paused => UiText.Tr("прогон приостановлен", "run paused"),
+        McpLoopStopReason.MaxSteps => UiText.Tr("исчерпан лимит шагов", "step limit exhausted"),
+        McpLoopStopReason.NoProgress => UiText.Tr("цикл без прогресса", "loop stalled without progress"),
+        McpLoopStopReason.BudgetExceeded or McpLoopStopReason.BudgetExhausted
+            or McpLoopStopReason.TimeExhausted =>
+            UiText.Tr("исчерпан бюджет/время прогона", "run budget/time exhausted"),
+        _ => UiText.Tr("tool-цикл завершился без ответа", "tool loop ended without an answer"),
+    };
+
+    private async Task<RoutinePaidSearchSettings> ReadRoutinePaidSearchForDispatchAsync(RoutineStore store,
+        ScheduledRoutine routine, RoutineRunContext runContext, CancellationToken ct)
+    {
+        var saved = await store.ReadPaidSearchSettingsForRunAsync(routine, runContext, ct).ConfigureAwait(false);
+        if (!saved.CanSpend || routine.PaidSearchApproval == null)
+            return saved; // The editor-approved flow keeps its existing intent and approval rules.
+        if (store != _routineStore) return default;
+        var memory = _memoryStore;
+        var space = routine.SpaceId is { } id && memory != null
+            ? await memory.GetProjectByIdAsync(id, ct).ConfigureAwait(false) : null;
+        return RoutinePaidSearchToolAllowed(routine, space) ? saved : default;
+    }
+
+    private bool RoutinePaidSearchToolAllowed(ScheduledRoutine routine, MemoryProject? space)
+    {
+        if (routine.SpaceId != space?.Id || space?.Archived == true || _toolPolicyProvider == null ||
+            _toolCatalog == null || !_toolCatalog.TryGet("web.search", out var tool) || tool == null)
+            return false;
+        var routineSpec = SpaceToolPolicy.Parse(routine.AllowedToolsJson);
+        var spaceSpec = SpaceToolPolicy.Parse(space?.ToolAllowlistJson);
+        if (routineSpec.ParseError != null || spaceSpec.ParseError != null) return false;
+        return RoutinePaidSearchGrant.AllowsWebTool(_toolPolicyProvider, tool, MergeToolPolicySpecs(routineSpec, spaceSpec));
+    }
+
+    private RoutinePaidSearchUsage ReadRoutinePaidSearchUsage(RoutineRunContext run)
+    {
+        var usage = XmlStockSearchLedger.GetRootUsage(run.RootTaskId);
+        return new(usage.Attempts, usage.ChargedRubles, usage.UnknownRubles, usage.CacheHits);
     }
 
     /// <summary>Системный промпт изолированной рутины: роль + playbook пространства + границы.</summary>
@@ -352,13 +509,14 @@ public partial class App
             + "не задавай вопросов, не проси уточнений; при нехватке данных честно опиши "
             + "ограничение. Отвечай кратко и структурированно в Markdown — результат уйдёт "
             + "в тред пространства и канал доставки рутины.");
+        if (routine.DeliveryChannel is RoutineDeliveryChannel.Telegram or RoutineDeliveryChannel.Both)
+            sb.Append(" Планировщик сам доставит финальный текст в Telegram. Не отправляй копию через telegram_send_message.");
         return sb.ToString();
     }
 
     /// <summary>
-    /// Спека рутины поверх спеки пространства: более строгий пресет выигрывает
-    /// (Inherit = «без ограничений»), allowlist — пересечение при заданных двух,
-    /// deny/confirm/commands — объединение. Итог — один JSON для
+    /// Выбор рутины ограничивает набор инструментов, но не создаёт исключений
+    /// для недоверенного содержимого. Явные исключения берутся только из пространства.
     /// <see cref="BuddyToolContext.SpaceToolAllowlistJson"/>.
     /// </summary>
     private static SpaceToolPolicySpec MergeToolPolicySpecs(
@@ -369,13 +527,14 @@ public partial class App
             Preset = StricterPreset(routine.Preset, space.Preset),
             DeniedTools = routine.DeniedTools.Union(space.DeniedTools).ToList(),
             ConfirmTools = routine.ConfirmTools.Union(space.ConfirmTools).ToList(),
-            AllowedCommands = routine.AllowedCommands.Count > 0
-                ? routine.AllowedCommands.ToList()
-                : space.AllowedCommands.ToList(),
+            AllowedCommands = space.AllowedCommands.Count == 0 ? routine.AllowedCommands.ToList()
+                : routine.AllowedCommands.Count == 0 ? space.AllowedCommands.ToList()
+                : routine.AllowedCommands.Intersect(space.AllowedCommands, StringComparer.OrdinalIgnoreCase).ToList(),
+            ScopedTools = routine.AllowedTools.ToList(),
+            AllowedTools = space.AllowedTools.ToList(),
         };
-        merged.AllowedTools = routine.AllowedTools.Count > 0 && space.AllowedTools.Count > 0
-            ? routine.AllowedTools.Intersect(space.AllowedTools, StringComparer.OrdinalIgnoreCase).ToList()
-            : (routine.AllowedTools.Count > 0 ? routine.AllowedTools : space.AllowedTools).ToList();
+        if (routine.AllowedCommands.Count > 0 && space.AllowedCommands.Count > 0 && merged.AllowedCommands.Count == 0)
+            merged.ConfirmTools.Add("os.command");
         return merged;
 
         static SpaceToolPreset StricterPreset(SpaceToolPreset a, SpaceToolPreset b)
@@ -395,11 +554,12 @@ public partial class App
     /// </summary>
     private async Task DeliverRoutineResultAsync(
         string routineName, string outputText, RoutineDeliveryChannel channel,
-        long? spaceId, CancellationToken ct)
+        long? spaceId, RoutineRunContext runContext, CancellationToken ct)
     {
         _ = spaceId;
         if (channel == RoutineDeliveryChannel.Buddy || channel == RoutineDeliveryChannel.Both)
         {
+            var buddyOk = false;
             try
             {
                 var body = outputText.Length <= 0 ? ""
@@ -419,11 +579,13 @@ public partial class App
                     catch (Exception ex) { Logger?.Debug($"Routine overlay toast: {ex.Message}", "Routines"); }
                 }
                 Logger?.Info($"Routine '{routineName}' delivered to Buddy", "Routines");
+                buddyOk = true;
             }
             catch (Exception ex)
             {
                 Logger?.Warn($"Routine '{routineName}' buddy delivery failed: {ex.Message}", "Routines");
             }
+            runContext.RecordDelivery("buddy", buddyOk ? "ok" : "failed");
         }
 
         if (channel == RoutineDeliveryChannel.Telegram || channel == RoutineDeliveryChannel.Both)
@@ -432,12 +594,14 @@ public partial class App
             if (bot == null)
             {
                 Logger?.Info($"Routine '{routineName}' telegram delivery skipped: bot off", "Routines");
+                runContext.RecordDelivery("telegram", "off");
             }
             else
             {
+                var sent = false;
                 try
                 {
-                    var sent = await bot.SendRoutineBriefAsync(
+                    sent = await bot.SendRoutineBriefAsync(
                         UiText.Tr("Рутина: {0}", "Routine: {0}").Replace("{0}", routineName),
                         outputText, ct).ConfigureAwait(false);
                     if (!sent)
@@ -448,6 +612,7 @@ public partial class App
                 {
                     Logger?.Warn($"Routine '{routineName}' telegram delivery failed: {ex.Message}", "Routines");
                 }
+                runContext.RecordDelivery("telegram", sent ? "ok" : "failed");
             }
         }
     }

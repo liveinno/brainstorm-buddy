@@ -133,7 +133,7 @@ public partial class SettingsWindow
 
     // ---------------- список расписаний ----------------
 
-    private async Task RefreshRoutinesAsync()
+    private async Task RefreshRoutinesAsync(long? selectRoutineId = null)
     {
         var store = ResolveRoutineStore();
         if (store == null)
@@ -150,18 +150,29 @@ public partial class SettingsWindow
             var builtIn = await store.EnsureDefaultMorningBriefAsync();
             var routines = await store.ListRoutinesAsync();
             var names = routines.ToDictionary(r => r.Id, r => r.Name);
+            var selectedId = selectRoutineId ?? (RoutinesList.SelectedItem as RoutineVm)?.Routine.Id;
 
-            RoutinesList.Items.Clear();
-            foreach (var r in routines.OrderByDescending(x => x.Kind == RoutineKind.MorningBrief)
-                                      .ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase))
+            _routinePopulating = true;
+            try
             {
-                RoutinesList.Items.Add(RoutineVm.FromRoutine(r, SpaceName(r.SpaceId)));
+                RoutinesList.Items.Clear();
+                foreach (var r in routines.OrderByDescending(x => x.Kind == RoutineKind.MorningBrief)
+                                          .ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase))
+                {
+                    RoutinesList.Items.Add(RoutineVm.FromRoutine(r, SpaceName(r.SpaceId)));
+                    if (r.Id == selectedId)
+                        RoutinesList.SelectedIndex = RoutinesList.Items.Count - 1;
+                }
             }
+            finally { _routinePopulating = false; }
 
             RoutinesEmptyText.Visibility = RoutinesList.Items.Count == 0
                 ? Visibility.Visible : Visibility.Collapsed;
 
             var selected = RoutinesList.SelectedItem as RoutineVm;
+            PopulateRoutineEditor(selected?.Routine);
+            RoutineRunOutputBox.Clear();
+            RoutineRunSearchUsageText.Visibility = Visibility.Collapsed;
             await RefreshRoutineRunsAsync(selected?.Routine.Id, names);
             UpdateRoutineButtons(selected?.Routine);
         }
@@ -213,6 +224,7 @@ public partial class SettingsWindow
         {
             RoutineNameBox.Text = r?.Name ?? "";
             RoutineEnabledCheck.IsChecked = r?.Enabled ?? true;
+            RoutineCatchUpCheck.IsChecked = r?.CatchUpMissedToday ?? true;
             RoutineKindText.Text = r is { Kind: RoutineKind.MorningBrief }
                 ? App.TT("L_Routine_KindBrief", "Утренний бриф (встроенный)")
                 : App.TT("L_Routine_KindCustom", "Пользовательское");
@@ -236,6 +248,7 @@ public partial class SettingsWindow
                 ?? (RoutineSpaceCombo.ItemsSource as IEnumerable<RoutineSpaceOption>)?.FirstOrDefault();
             RoutineChannelCombo.SelectedValue = RoutineDbNames.ToDb(
                 r?.DeliveryChannel ?? RoutineDeliveryChannel.Both);
+            RoutineDedupCheck.IsChecked = r?.DedupEnabled == true;
             RoutinePromptBox.Text = r?.PromptText ?? "";
             RoutinePromptHint.Text = r is { Kind: RoutineKind.MorningBrief }
                 ? App.TT("L_Routine_PromptHintBrief", "Дополнительные акценты для сводки (необязательно): например, «упоминай дедлайны клиентов».")
@@ -250,6 +263,7 @@ public partial class SettingsWindow
 
             RoutineMaxStepsBox.Text = (r?.MaxSteps ?? 50).ToString(CultureInfo.InvariantCulture);
             RoutineTimeoutBox.Text = (r?.TimeoutSec ?? 300).ToString(CultureInfo.InvariantCulture);
+            PopulateRoutinePaidSearchEditor(r);
             RoutineSaveStatusText.Text = "";
         }
         finally
@@ -325,11 +339,16 @@ public partial class SettingsWindow
 
     private void OnRoutineSelected(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
+        if (_routinePopulating) return;
         var r = (RoutinesList.SelectedItem as RoutineVm)?.Routine;
         _editingNewRoutine = false;
         PopulateRoutineEditor(r);
         UpdateRoutineButtons(r);
-        _ = RefreshRoutineRunsAsync(r?.Id, null);
+        var names = RoutinesList.Items.OfType<RoutineVm>()
+            .ToDictionary(x => x.Routine.Id, x => x.Routine.Name);
+        _ = RefreshRoutineRunsAsync(r?.Id, names);
+        RoutineRunOutputBox.Clear();
+        RoutineRunSearchUsageText.Visibility = Visibility.Collapsed;
     }
 
     private void OnRoutineAdd(object sender, RoutedEventArgs e)
@@ -355,9 +374,12 @@ public partial class SettingsWindow
         if (store == null) return;
         try
         {
-            vm.Routine.Enabled = cb.IsChecked == true;
-            await store.UpsertRoutineAsync(vm.Routine);
+            var enabled = cb.IsChecked == true;
+            await store.SetRoutineEnabledFromEditorAsync(vm.Routine.Id, enabled);
+            vm.Routine.Enabled = enabled;
             vm.Enabled = vm.Routine.Enabled;
+            if (ReferenceEquals(vm, RoutinesList.SelectedItem))
+                RoutineEnabledCheck.IsChecked = enabled;
         }
         catch (Exception ex)
         {
@@ -440,11 +462,13 @@ public partial class SettingsWindow
             return;
         }
 
-        var selected = RoutinesList.SelectedItem as RoutineVm;
-        var routine = (!_editingNewRoutine && selected != null)
-            ? selected.Routine
-            : new ScheduledRoutine { Kind = RoutineKind.Custom };
-        _editingNewRoutine = false;
+        var previous = _editingNewRoutine ? null : (RoutinesList.SelectedItem as RoutineVm)?.Routine;
+        if (!TryReadRoutinePaidSearchEditor(previous, out var paidSearch)) return;
+        var routine = new ScheduledRoutine
+        {
+            Id = previous?.Id ?? 0,
+            Kind = previous?.Kind ?? RoutineKind.Custom,
+        };
 
         routine.Name = name;
         routine.Enabled = RoutineEnabledCheck.IsChecked == true;
@@ -462,14 +486,23 @@ public partial class SettingsWindow
             : _routineToolsOriginalJson;
         routine.MaxSteps = maxSteps;
         routine.TimeoutSec = timeout;
+        routine.DedupEnabled = RoutineDedupCheck.IsChecked == true;
+
+        var paidSearchChanged = paidSearch != (previous?.PaidSearch ?? RoutinePaidSearchSettings.Default);
+        if (paidSearch.CanSpend && (paidSearchChanged || previous is null || !previous.HasSameExecutionSettings(routine)))
+        {
+            if (!ConfirmRoutinePaidSearch(routine, paidSearch)) return;
+            paidSearchChanged = true;
+        }
 
         try
         {
-            routine.Id = await store.UpsertRoutineAsync(routine);
+            routine.Id = paidSearchChanged
+                ? await store.SaveRoutineFromEditorAsync(routine, paidSearch)
+                : await store.UpsertRoutineAsync(routine);
+            _editingNewRoutine = false;
+            await RefreshRoutinesAsync(routine.Id);
             RoutineSaveStatusText.Text = App.TT("L_Routine_Saved", "Сохранено.");
-            await RefreshRoutinesAsync();
-            foreach (var item in RoutinesList.Items.OfType<RoutineVm>())
-                if (item.Routine.Id == routine.Id) { RoutinesList.SelectedItem = item; break; }
         }
         catch (Exception ex)
         {
@@ -514,20 +547,18 @@ public partial class SettingsWindow
 
         RoutineRunNowBtn.IsEnabled = false;
         RoutineSaveStatusText.Text = App.TT("L_Routine_Starting", "Запускаю…");
+        RoutineRun? run = null;
+        string statusText;
         try
         {
-            var run = await handler(vm.Routine.Id, CancellationToken.None);
-            RoutineSaveStatusText.Text = run == null
+            run = await handler(vm.Routine.Id, CancellationToken.None);
+            statusText = run == null
                 ? App.TT("L_Routine_RunSkipped", "Запуск не начат (слот уже занят?).")
                 : App.TT("L_Routine_RunDone", "Запуск завершён.");
-            if (run != null && !string.IsNullOrEmpty(run.OutputText))
-                RoutineRunOutputBox.Text = run.OutputText;
-            else if (run?.ErrorText is { Length: > 0 } err)
-                RoutineRunOutputBox.Text = err;
         }
         catch (Exception ex)
         {
-            RoutineSaveStatusText.Text = App.TT("L_Routine_ErrRun", "Ошибка запуска") + ": " + ex.Message;
+            statusText = App.TT("L_Routine_ErrRun", "Ошибка запуска") + ": " + ex.Message;
             App.Current.Logger?.Warn("routine run-now failed: " + ex.Message, "Routines");
         }
         finally
@@ -535,12 +566,17 @@ public partial class SettingsWindow
             UpdateRoutineButtons(vm.Routine);
             await RefreshRoutinesAsync();
         }
+        if ((RoutinesList.SelectedItem as RoutineVm)?.Routine.Id == vm.Routine.Id)
+        {
+            RoutineSaveStatusText.Text = statusText;
+            if (run is not null) ShowRoutineRunDetails(run);
+        }
     }
 
     private void OnRoutineRunSelected(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
         if (RoutineRunsList.SelectedItem is RoutineRunVm vm)
-            RoutineRunOutputBox.Text = vm.FullText;
+            ShowRoutineRunDetails(vm.Run);
     }
 
     // ---------------- данные ----------------
@@ -577,33 +613,67 @@ public partial class SettingsWindow
     /// </summary>
     private void EnsureRoutineToolPicker(HashSet<string> selected)
     {
-        var names = ResolveRoutineToolNames();
+        var entries = ResolveRoutineToolEntries();
         _routineToolChecks.Clear();
         RoutineToolsPanel.Children.Clear();
-        foreach (var (name, title) in names)
+        // Группы с заголовком, внутри — UniformGrid в 2 колонки: читаемо и в
+        // узком окне (имя эллипсится, полный id+описание — в тултипе).
+        foreach (var group in entries.GroupBy(e => e.Group))
         {
-            var cb = new CheckBox
+            RoutineToolsPanel.Children.Add(new TextBlock
             {
-                Content = title,
-                Margin = new Thickness(0, 0, 14, 4),
-                IsChecked = selected.Contains(name),
-            };
-            AutomationProperties.SetAutomationId(cb, "RoutineTool_" + name);
-            cb.Checked += (_, _) => { if (!_routinePopulating) _routineToolSelectionDirty = true; };
-            cb.Unchecked += (_, _) => { if (!_routinePopulating) _routineToolSelectionDirty = true; };
-            _routineToolChecks[name] = cb;
-            RoutineToolsPanel.Children.Add(cb);
+                Text = RoutineToolDisplayNames.GroupName(group.Key),
+                Foreground = (System.Windows.Media.Brush)FindResource("TextMutedBrush"),
+                FontSize = 11,
+                Margin = new Thickness(0, 8, 0, 4),
+            });
+            var grid = new System.Windows.Controls.Primitives.UniformGrid { Columns = 2 };
+            foreach (var e in group)
+            {
+                var cb = new CheckBox
+                {
+                    Content = new TextBlock { Text = e.Title, TextWrapping = TextWrapping.Wrap },
+                    ToolTip = new TextBlock { Text = e.Tooltip, TextWrapping = TextWrapping.Wrap, MaxWidth = 440 },
+                    Margin = new Thickness(0, 0, 14, 4),
+                    IsChecked = selected.Contains(e.Name),
+                };
+                AutomationProperties.SetAutomationId(cb, "RoutineTool_" + e.Name);
+                cb.Checked += (_, _) => { if (!_routinePopulating) _routineToolSelectionDirty = true; };
+                cb.Unchecked += (_, _) => { if (!_routinePopulating) _routineToolSelectionDirty = true; };
+                _routineToolChecks[e.Name] = cb;
+                grid.Children.Add(cb);
+            }
+            RoutineToolsPanel.Children.Add(grid);
         }
     }
+
+    /// <summary>«Разрешить все» (2.77.0, IMG 12): отмечает весь чек-лист пикера
+    /// инструментов задания — сохранённый allowlist покроет полный набор.
+    /// Подавляем per-check dirty через _routinePopulating и ставим флаг один раз.</summary>
+    private void OnRoutineAllowAllTools(object sender, RoutedEventArgs e)
+    {
+        _routinePopulating = true;
+        try
+        {
+            foreach (var cb in _routineToolChecks.Values)
+                cb.IsChecked = true;
+        }
+        finally { _routinePopulating = false; }
+        _routineToolSelectionDirty = true;
+    }
+
+    private sealed record RoutineToolEntry(BuddyToolGroup Group, string Name, string Title, string Tooltip);
 
     /// <summary>Состав пикера: ВСЕ инструменты, доступные фоновому актору рутин
     /// (<see cref="BuddyToolActor.BackgroundJob"/> в полном scope — ровно тот
     /// набор, который реально исполним в tool-loop: browser_*, file_*, os_command,
     /// self-config и новые регистрации; выключенные переключаемые исключены
-    /// VisibleFor). Без провайдера — фолбэк-четвёрка (как до BB-083 fix).</summary>
-    private static List<(string Name, string Title)> ResolveRoutineToolNames()
+    /// VisibleFor). Без провайдера — фолбэк-четвёрка. Подпись — человекочитаемое
+    /// имя (<see cref="RoutineToolDisplayNames"/>) с маркером риска; тултип —
+    /// технический id, группа, риск и английское описание.</summary>
+    private static List<RoutineToolEntry> ResolveRoutineToolEntries()
     {
-        var list = new List<(string, string)>();
+        var list = new List<RoutineToolEntry>();
         try
         {
             var catalog = RoutineToolCatalogProvider?.Invoke();
@@ -611,12 +681,15 @@ public partial class SettingsWindow
                 foreach (var t in catalog.VisibleFor(BuddyToolActor.BackgroundJob,
                              BuddyToolScope.Full)
                              .OrderBy(t => t.Descriptor.Group)
-                             .ThenBy(t => t.Descriptor.Name, StringComparer.OrdinalIgnoreCase))
+                             .ThenBy(t => RoutineToolDisplayNames.HumanName(t.Descriptor.Name, t.Descriptor.StableId), StringComparer.CurrentCultureIgnoreCase)
+                             .ThenBy(t => t.Descriptor.Name, StringComparer.Ordinal))
                 {
                     var d = t.Descriptor;
-                    var risk = d.Risk == BuddyToolRisk.High ? " ⚠"
+                    var risk = d.Risk == BuddyToolRisk.High ? " [WARN]"
                         : d.Risk == BuddyToolRisk.Medium ? " •" : "";
-                    list.Add((d.Name, d.Name + risk));
+                    var title = RoutineToolDisplayNames.ChecklistName(d.Name, d.StableId) + risk;
+                    var tooltip = $"{title}\n{d.Name} · {RoutineToolDisplayNames.GroupName(d.Group)} · {RoutineToolDisplayNames.RiskTag(d.Risk)}\n{d.Description}";
+                    list.Add(new RoutineToolEntry(d.Group, d.Name, title, tooltip));
                 }
         }
         catch (Exception ex)
@@ -625,7 +698,8 @@ public partial class SettingsWindow
         }
         if (list.Count == 0)
             foreach (var n in new[] { "memory_search", "web_search", "file_read", "os_command" })
-                list.Add((n, n));
+                list.Add(new RoutineToolEntry(BuddyToolGroup.MemoryMeetings, n,
+                    RoutineToolDisplayNames.HumanName(n), "id: " + n));
         return list;
     }
 
@@ -662,7 +736,10 @@ public partial class SettingsWindow
     // ---------------- VM ----------------
 
     /// <summary>Пункт ComboBox «Целевое Пространство» (null = общий чат).</summary>
-    private sealed record RoutineSpaceOption(long? Id, string Name);
+    private sealed record RoutineSpaceOption(long? Id, string Name)
+    {
+        public override string ToString() => Name;
+    }
 
     /// <summary>Строка списка расписаний.</summary>
     private sealed class RoutineVm
@@ -693,6 +770,8 @@ public partial class SettingsWindow
                 RoutineRunResult.Ok => "ok",
                 RoutineRunResult.Fallback => "fallback",
                 RoutineRunResult.Error => "error",
+                RoutineRunResult.Skipped => "skipped",
+                RoutineRunResult.Blocked => "blocked",
                 _ => string.IsNullOrEmpty(r.LastStatus) ? "" : "running",
             },
         };
@@ -733,6 +812,8 @@ public partial class SettingsWindow
             RoutineDbNames.OkStatus => "OK",
             RoutineDbNames.FallbackStatus => "Fallback",
             RoutineDbNames.ErrorStatus => "Error",
+            RoutineDbNames.SkippedStatus => App.TT("L_Routine_Skipped", "Нет новых элементов"),
+            RoutineDbNames.BlockedStatus => App.TT("L_Routine_Blocked", "Остановлено"),
             RoutineDbNames.RunningStatus => App.TT("L_Routine_Running", "Выполняется"),
             _ => status,
         };
@@ -750,20 +831,41 @@ public partial class SettingsWindow
         public required string StatusText { get; init; }
         public required string StatusKind { get; init; }
         public required string Preview { get; init; }
-        public required string FullText { get; init; }
+        /// <summary>Мета-строка прогона: длительность, токены, инструменты,
+        /// доставка; пусто — данных нет (старые прогоны).</summary>
+        public required string MetaText { get; init; }
+        public required Visibility MetaVisibility { get; init; }
         public override string ToString() => $"{Name} · {WhenText} · {StatusText} · {Preview}";
+
+        /// <summary>Сборка мета-строки прогона (длительность · токены ·
+        /// инструменты · доставка); «нет данных» не выводится.</summary>
+        internal static string BuildRunMeta(RoutineRun run)
+        {
+            var parts = new List<string>(4);
+            if (run.Duration is { } d)
+                parts.Add($"{d.TotalSeconds:0.#} " + App.TT("L_Routine_SecShort", "с"));
+            if (run.PromptTokens is { } prompt)
+                parts.Add(App.TT("L_Routine_TokensFmt", "токены")
+                    + $" {prompt}/{run.CompletionTokens ?? 0}");
+            if (run.ToolsUsed is { Count: > 0 } tools)
+                parts.Add(App.TT("L_Routine_ToolsFmt", "инструменты") + ": "
+                    + string.Join(", ", tools.Select(t => $"{t.Name}·{t.Status}")));
+            if (run.Deliveries is { Count: > 0 } marks)
+                parts.Add(App.TT("L_Routine_DeliveryFmt", "доставка") + ": "
+                    + string.Join(", ", marks.Select(m => $"{m.Channel}:{m.Status}")));
+            return string.Join("  ·  ", parts);
+        }
 
         public static RoutineRunVm FromRun(RoutineRun run, string routineName)
         {
-            var preview = run.Status == RoutineRunResult.Error && !string.IsNullOrEmpty(run.ErrorText)
+            var preview = run.Status is RoutineRunResult.Error or RoutineRunResult.Blocked
+                && !string.IsNullOrEmpty(run.ErrorText)
                 ? run.ErrorText! : run.OutputText;
             var oneLine = (preview ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
             if (oneLine.Length > 120) oneLine = oneLine[..120] + "…";
             if (oneLine.Length == 0) oneLine = "—";
 
-            var full = run.Status == RoutineRunResult.Error && !string.IsNullOrEmpty(run.ErrorText)
-                ? run.ErrorText!
-                : (string.IsNullOrEmpty(run.OutputText) ? App.TT("L_Routine_NoOutput", "(нет вывода)") : run.OutputText);
+            var meta = BuildRunMeta(run);
 
             return new RoutineRunVm
             {
@@ -781,6 +883,8 @@ public partial class SettingsWindow
                     RoutineRunResult.Ok => "OK",
                     RoutineRunResult.Fallback => "Fallback",
                     RoutineRunResult.Error => "Error",
+                    RoutineRunResult.Skipped => App.TT("L_Routine_Skipped", "Нет новых элементов"),
+                    RoutineRunResult.Blocked => App.TT("L_Routine_Blocked", "Остановлено"),
                     _ => App.TT("L_Routine_Running", "Выполняется"),
                 },
                 StatusKind = run.Status switch
@@ -788,10 +892,13 @@ public partial class SettingsWindow
                     RoutineRunResult.Ok => "ok",
                     RoutineRunResult.Fallback => "fallback",
                     RoutineRunResult.Error => "error",
+                    RoutineRunResult.Skipped => "skipped",
+                    RoutineRunResult.Blocked => "blocked",
                     _ => "running",
                 },
                 Preview = oneLine,
-                FullText = full,
+                MetaText = meta,
+                MetaVisibility = meta.Length > 0 ? Visibility.Visible : Visibility.Collapsed,
             };
         }
     }

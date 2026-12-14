@@ -21,12 +21,90 @@ public static class BuddyToolErrorCode
 }
 
 /// <summary>
-/// Единый gate → approval → execute. Порядок: catalog → scope → capability →
-/// policy → approval (только при decision=Ask) → RE-RESOLVE policy → execute с timeout.
-/// AllowAll никогда не вызывает ApprovalHandler — в т.ч. для RequiresConfirmation-
-/// инструментов (флаг — маркер риска/аннотации карточки, не отдельный gate).
-/// AskEach без ApprovalHandler = отказ; одновременных pending approval не бывает
-/// (второй вызов — «approval-busy»). Grant одноразовый и не переживает процесс.
+/// Может ли карточка предложить «всегда разрешать» это действие для этого
+/// актора (персистентный ToolOverride → AllowAll, отзывается в редакторе
+/// разрешений). Только ОБЫЧНЫЙ Ask: space-Allow/Scoped/Confirm, Deny и щит
+/// недоверенного ввода — не основания для гранта. Запрещено запоминать
+/// произвольный shell (os.command — одноразовое подтверждение не добавляет
+/// команду в allowlist), управление рабочим столом, внешний MCP, чувствительные
+/// инструменты (RequiresConfirmation/high-risk), недоверенный ход и вызовы
+/// без локального актора (Delegation/Mcp/BackgroundJob — грант «для актора»
+/// не выразить точным ключом override'а).
+/// </summary>
+public static class BuddyApprovalRememberable
+{
+    public static bool CanOffer(
+        BuddyPolicyDecision decision,
+        SpaceToolDecision spaceDecision,
+        BuddyToolDescriptor tool,
+        BuddyToolOrigin origin,
+        bool turnHadUntrustedInput)
+    {
+        if (decision != BuddyPolicyDecision.Ask || spaceDecision != SpaceToolDecision.None)
+            return false;
+        if (turnHadUntrustedInput) return false;
+        if (origin.Actor is not (BuddyToolActor.Voice or BuddyToolActor.MainLlm))
+            return false;
+        // RequiresConfirmation НЕ блокирует «всегда»: маркер необратимости остаётся
+        // аннотацией карточки — стоящий грант применим и к write-инструментам.
+        if (tool.Risk == BuddyToolRisk.High) return false;
+        // Непостоянный контур: произвольный shell, внешний MCP, desktop-контроль
+        // и прочие high-risk вызовы — одноразовое подтверждение, без грантов.
+        if (tool.Group is BuddyToolGroup.Mcp or BuddyToolGroup.DesktopControl)
+            return false;
+        if (SpaceToolPolicy.IsHighRiskTool(tool) && tool.Group != BuddyToolGroup.LocalFiles) return false;
+        return true;
+    }
+
+    /// <summary>Ключ ToolOverrides для гранта «всегда» показанных актора+инструмента
+    /// («Voice:file.read»); null — актора точным ключом не выразить.</summary>
+    public static string? NarrowGrantKey(BuddyApprovalRequest request)
+        => CanOffer(BuddyPolicyDecision.Ask, SpaceToolDecision.None,
+                request.Tool, request.Origin, request.TurnHadUntrustedInput)
+           && request.Reason == BuddyApprovalReason.PolicyAsk
+           && !string.IsNullOrWhiteSpace(request.Tool.StableId)
+            ? request.Origin.Actor + ":" + request.Tool.StableId.Trim()
+            : null;
+
+    /// <summary>SettingsCatalog id для карточки/отказа по объяснению политики.
+    /// Null — редактируемой точки нет (пространственная политика правится в
+    /// редакторе пространства; UnknownActor — код, не настройка).</summary>
+    public static string? PermissionTargetFor(BuddyPolicyExplanation? explanation)
+    {
+        if (explanation == null) return null;
+        var sourceKey = explanation.SourceKey ?? "";
+        // delegation:* — ключ выигравшей стороны; режем префикс и дальше общая схема.
+        if (sourceKey.StartsWith("delegation:", StringComparison.Ordinal))
+            sourceKey = sourceKey["delegation:".Length..];
+        return explanation.Source switch
+        {
+            BuddyPolicySource.ActorPolicy => sourceKey == "VoicePolicy"
+                ? BuddyPermissionSettingsTarget.ActorPolicy
+                : BuddyPermissionSettingsTarget.MainPolicy,
+            BuddyPolicySource.MemoryToolsPolicy => BuddyPermissionSettingsTarget.MemoryPolicy,
+            BuddyPolicySource.MainChatConsent => BuddyPermissionSettingsTarget.MainChatConsent,
+            BuddyPolicySource.ToolOverride => BuddyPermissionSettingsTarget.ToolOverrides,
+            BuddyPolicySource.GroupOverride => BuddyPermissionSettingsTarget.GroupOverrides,
+            // Повреждённая запись: ключ — имя правила → редактор override'ов,
+            // «*Policy» → базовая политика, прочее → матрица эффективных политик.
+            BuddyPolicySource.InvalidValue => sourceKey.EndsWith("Policy", StringComparison.Ordinal)
+                ? (sourceKey == "VoicePolicy"
+                    ? BuddyPermissionSettingsTarget.ActorPolicy : BuddyPermissionSettingsTarget.MainPolicy)
+                : sourceKey.Length > 0
+                    ? BuddyPermissionSettingsTarget.ToolOverrides
+                    : BuddyPermissionSettingsTarget.EffectivePolicies,
+            BuddyPolicySource.SafeDefault => BuddyPermissionSettingsTarget.EffectivePolicies,
+            _ => null
+        };
+    }
+}
+
+/// <summary>
+/// Порядок: каталог → scope → доступность → политика → подтверждение → исполнение.
+/// Deny блокирует вызов даже после карточки. Space-Allow и Scoped снимают обычный Ask;
+/// только Space-Allow снимает щит недоверенного ввода. Confirm требует карточку.
+/// RequiresConfirmation аннотирует риск, но само по себе не вызывает карточку.
+/// После карточки dispatcher повторно проверяет политику. Grant действует один вызов.
 /// </summary>
 public sealed class BuddyToolDispatcher : IBuddyToolDispatcher
 {
@@ -36,7 +114,7 @@ public sealed class BuddyToolDispatcher : IBuddyToolDispatcher
     private readonly IBuddyToolPolicyProvider _policy;
     private readonly LoggingService? _log;
 
-    /// <summary>Один pending approval на процесс: второй вызов сразу ApprovalDenied.</summary>
+    /// <summary>Одна ожидающая карточка на dispatcher; второй вызов получает approval-busy.</summary>
     private readonly SemaphoreSlim _approvalGate = new(1, 1);
 
     public BuddyToolDispatcher(
@@ -61,6 +139,8 @@ public sealed class BuddyToolDispatcher : IBuddyToolDispatcher
         // а не вход вызова: чужой true из переиспользованного контекста не должен
         // открывать capability-щиты исполнителей (browser_act submit и т.п.).
         context.ApprovalConfirmed = false;
+        context.PrivateTelegramRecipient = null;
+        context.RequireSearchField = false;
 
         // 1. Каталог.
         if (string.IsNullOrWhiteSpace(toolNameOrId) ||
@@ -83,6 +163,9 @@ public sealed class BuddyToolDispatcher : IBuddyToolDispatcher
                     $"Инструмент «{descriptor.Name}» вне области текущего вызова.",
                     $"Tool \"{descriptor.Name}\" is outside the current call scope."));
         }
+
+        using var browserSlot = descriptor.Group == BuddyToolGroup.Browser
+            ? await BrowserTurnQueue.Shared.EnterAsync(ct).ConfigureAwait(false) : null;
 
         // 3. Capability до политики: dead service не должен тратить approval.
         BuddyToolAvailability availability;
@@ -109,52 +192,56 @@ public sealed class BuddyToolDispatcher : IBuddyToolDispatcher
                 SettingsTarget: availability.SettingsTarget);
         }
 
-        // 4–6. Policy → approval → re-resolve (цикл покрывает переключение
-        // политики во время ожидания карточки; не более 2 approvals на вызов).
-        // BuddyOuterApproval — доказательство реальной карточки внешнего gate для
-        // этого вызова: удовлетворяет Ask-раунд без второй карточки, но не
-        // отменяет Deny (решение политики вычисляется до проверки флага).
-        var approved = context.OuterApproval != null;
-        // BB-083: снимок пространственной политики + щит prompt-injection.
         var spaceSpec = SpaceToolPolicy.Parse(context.SpaceToolAllowlistJson);
-        var untrustedSeen = context.HasUntrustedInputInTurn;
-        for (var round = 0; round < 3; round++)
+        var spaceDecision = SpaceToolPolicy.Evaluate(spaceSpec, descriptor,
+            command: TryGetArgString(arguments, "command"),
+            commandArgs: TryGetArgString(arguments, "args"));
+        var approved = context.OuterApproval == BuddyOuterApproval.Granted;
+        // После одной карточки проверяем живую политику ещё раз. Grant не отменяет Deny.
+        while (true)
         {
             var decision = _policy.Resolve(origin, descriptor);
             if (decision == BuddyPolicyDecision.Deny)
             {
+                // Точная причина запрета + ссылка на редактируемую настройку;
+                // без редактора — честный текст без мёртвой ссылки.
+                var denied = _policy is IBuddyToolPolicyExplainer explainer
+                    ? explainer.Explain(origin, descriptor) : null;
                 return new BuddyToolResult(BuddyToolResultKind.PolicyDenied,
                     ErrorCode: BuddyToolErrorCode.PolicyDenied,
-                    UserMessage: UiText.Tr(
-                        $"Вызов «{descriptor.Name}» запрещён политикой.",
-                        $"Tool \"{descriptor.Name}\" is denied by policy."));
+                    UserMessage: PolicyDeniedMessage(descriptor, denied),
+                    SettingsTarget: BuddyApprovalRememberable.PermissionTargetFor(denied));
             }
 
-            // Пространственная политика: Deny перекрывает; явный Allow понижает
-            // глобальный Ask (но никогда не Deny — он уже возвращён выше);
-            // Confirm поднимает Allow→Ask. После недоверенного ввода высокорисковые
-            // вызовы требуют карточки, если пространство их явно не разрешило.
-            var spaceDecision = SpaceToolPolicy.Evaluate(spaceSpec, descriptor,
-                command: TryGetArgString(arguments, "command"),
-                commandArgs: TryGetArgString(arguments, "args"));
             if (spaceDecision == SpaceToolDecision.Deny)
             {
                 return new BuddyToolResult(BuddyToolResultKind.PolicyDenied,
                     ErrorCode: "space-policy-denied",
                     UserMessage: UiText.Tr(
-                        $"Вызов «{descriptor.Name}» запрещён политикой активного пространства.",
-                        $"Tool \"{descriptor.Name}\" is denied by the active space policy."));
+                        $"Вызов «{descriptor.Name}» запрещён политикой активного пространства " +
+                        "(правится в редакторе пространства).",
+                        $"Tool \"{descriptor.Name}\" is denied by the active space policy " +
+                        "(edit the space's tool policy)."), SettingsTarget: BuddyPermissionSettingsTarget.ForSpace(context.PolicySpaceId));
             }
 
-            var needsApproval = !approved &&
-                ((decision == BuddyPolicyDecision.Ask && spaceDecision != SpaceToolDecision.Allow)
-                    || spaceDecision == SpaceToolDecision.Confirm
-                    || (untrustedSeen && SpaceToolPolicy.IsHighRiskTool(descriptor)
-                        && spaceDecision != SpaceToolDecision.Allow));
-            if (!needsApproval)
+            if (approved) break;
+            var outcome = BuddyApprovalPolicy.Evaluate(_policy, decision, spaceDecision, origin,
+                context.HasUntrustedInputInTurn, descriptor, tool, arguments, context.PlannedBeforeExternalRead, context.TurnState,
+                context.SpaceWorkspacePath);
+            if (outcome.Blocked) return BuddyToolResult.Denied(BuddyApprovalPolicy.ExternalActionBlocked,
+                BuddyApprovalPolicy.BlockedMessage, BuddyPermissionSettingsTarget.MainChatConsent);
+            if (outcome.Card == null)
+            {
+                context.PrivateTelegramRecipient = outcome.PrivateRecipient;
+                context.RequireSearchField = context.HasUntrustedInputInTurn && spaceDecision != SpaceToolDecision.Allow &&
+                    tool is BrainstormBuddy.Tools.Impl.BrowserActTool && TryGetArgString(arguments, "action") == "type";
                 break;
-
-            var deny = await ApproveOnceAsync(descriptor, origin, arguments, context, ct)
+            }
+            var allowRemember = BuddyApprovalRememberable.CanOffer(
+                decision, spaceDecision, descriptor, origin,
+                context.HasUntrustedInputInTurn);
+            var deny = await ApproveOnceAsync(
+                    descriptor, origin, arguments, context, outcome.Card.Value, allowRemember, ct)
                 .ConfigureAwait(false);
             if (deny != null) return deny;
             approved = true;
@@ -225,6 +312,8 @@ public sealed class BuddyToolDispatcher : IBuddyToolDispatcher
         BuddyToolOrigin origin,
         JsonElement arguments,
         BuddyToolContext context,
+        BuddyApprovalReason reason,
+        bool allowRemember,
         CancellationToken ct)
     {
         var handler = context.ApprovalHandler;
@@ -261,10 +350,10 @@ public sealed class BuddyToolDispatcher : IBuddyToolDispatcher
             var request = new BuddyApprovalRequest(
                 context.CallId, origin, descriptor,
                 BuddyArgsSanitizer.Summarize(arguments),
-                descriptor.RequiresConfirmation);
+                descriptor.RequiresConfirmation,
+                reason, allowRemember, context.HasUntrustedInputInTurn);
             var ok = await handler(request, ct).ConfigureAwait(false);
-            // Capability-сигнал исполнителям: этот вызов прошёл карточку.
-            if (ok) { context.ApprovalConfirmed = true; return null; }
+            if (ok) return null;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -288,8 +377,24 @@ public sealed class BuddyToolDispatcher : IBuddyToolDispatcher
             ErrorCode: BuddyToolErrorCode.ApprovalDenied,
             UserMessage: UiText.Tr(
                 $"Вызов «{descriptor.Name}» отклонён.",
-                $"Tool \"{descriptor.Name}\" was denied."));
+                $"Tool \"{descriptor.Name}\" was denied."),
+            SettingsTarget: GrantSettingsTarget(reason, allowRemember, context));
     }
+
+    /// <summary>Карточка отклонена, а стоящий грант не применим — показываем
+    /// отдельный маршрут в настройки: точечный override для обычного Ask,
+    /// редактор политики пространства для SpaceConfirm. Щит недоверенного ввода
+    /// грантом не снимается — маршрут ведёт на матрицу политик, не на грант.</summary>
+    private static string? GrantSettingsTarget(BuddyApprovalReason reason, bool allowRemember,
+        BuddyToolContext context)
+        => allowRemember ? null : reason switch
+        {
+            BuddyApprovalReason.PolicyAsk => BuddyPermissionSettingsTarget.ToolOverrides,
+            BuddyApprovalReason.SpaceConfirm =>
+                BuddyPermissionSettingsTarget.ForSpace(context.PolicySpaceId)
+                    ?? BuddyPermissionSettingsTarget.EffectivePolicies,
+            _ => BuddyPermissionSettingsTarget.EffectivePolicies,
+        };
 
     /// <summary>Строковый аргумент вызова для space-policy (command/args); null при иной форме.</summary>
     private static string? TryGetArgString(JsonElement arguments, string name)
@@ -298,6 +403,36 @@ public sealed class BuddyToolDispatcher : IBuddyToolDispatcher
            && v.ValueKind == JsonValueKind.String
             ? v.GetString()
             : null;
+
+    /// <summary>
+    /// Причина Deny по объяснению провайдера: какая именно политика запретила
+    /// (правится в редакторе разрешений) — без деталей недоступного конфига.
+    /// </summary>
+    private static string PolicyDeniedMessage(
+        BuddyToolDescriptor descriptor, BuddyPolicyExplanation? denied)
+        => denied?.Source switch
+        {
+            BuddyPolicySource.ActorPolicy => UiText.Tr(
+                $"Вызов «{descriptor.Name}» запрещён базовой политикой {denied.SourceKey} (Deny).",
+                $"Tool \"{descriptor.Name}\" is denied by the {denied.SourceKey} base policy (Deny)."),
+            BuddyPolicySource.MemoryToolsPolicy => UiText.Tr(
+                $"Вызов «{descriptor.Name}» запрещён политикой MemoryToolsPolicy (Deny).",
+                $"Tool \"{descriptor.Name}\" is denied by MemoryToolsPolicy (Deny)."),
+            BuddyPolicySource.ToolOverride => UiText.Tr(
+                $"Вызов «{descriptor.Name}» запрещён поинструментным override «{denied.SourceKey}».",
+                $"Tool \"{descriptor.Name}\" is denied by the tool override \"{denied.SourceKey}\"."),
+            BuddyPolicySource.GroupOverride => UiText.Tr(
+                $"Вызов «{descriptor.Name}» запрещён групповым override «{denied.SourceKey}».",
+                $"Tool \"{descriptor.Name}\" is denied by the group override \"{denied.SourceKey}\"."),
+            BuddyPolicySource.InvalidValue => UiText.Tr(
+                $"Вызов «{descriptor.Name}» отклонён: запись политики повреждена " +
+                $"({denied.SourceKey ?? "базовая политика"}) — проверьте настройку.",
+                $"Tool \"{descriptor.Name}\" was rejected: a policy entry is invalid " +
+                $"({denied.SourceKey ?? "base policy"}) — check the setting."),
+            _ => UiText.Tr(
+                $"Вызов «{descriptor.Name}» запрещён политикой.",
+                $"Tool \"{descriptor.Name}\" is denied by policy.")
+        };
 
     /// <summary>Делегация без родителя трактуется как Voice→MainLlm (спека BB-079).</summary>
     private static BuddyToolOrigin NormalizeOrigin(BuddyToolOrigin origin, string callId)

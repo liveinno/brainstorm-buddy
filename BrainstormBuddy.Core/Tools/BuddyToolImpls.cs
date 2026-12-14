@@ -69,7 +69,10 @@ public static class BuddyToolImpls
         /// <summary>BB-2.60: снимок реально установленных приложений для
         /// app_search/app_launch (app: перечисление shell:AppsFolder);
         /// null → app_search Unavailable, app_launch только явные path/app_id.</summary>
-        IBuddyInstalledApps? installedApps = null)
+        IBuddyInstalledApps? installedApps = null,
+        Func<bool>? factReadEnabled = null,
+        Func<bool>? meetingReadEnabled = null,
+        WebSearch.XmlStockSearchHost? paidSearch = null)
     {
         ArgumentNullException.ThrowIfNull(catalog);
 
@@ -78,10 +81,11 @@ public static class BuddyToolImpls
         var fileReader = new FileDocumentTextReader(pdfOcr, imageOcr);
 
         // MemoryMeetings
-        catalog.Register(new MemorySearchTool(memory));
+        catalog.Register(new MemorySearchTool(memory, factReadEnabled));
         catalog.Register(new MemorySaveTool(memory));
-        catalog.Register(new MemorySourceReadTool(memory));
-        catalog.Register(new MeetingSearchTool(meetingSearch));
+        catalog.Register(new MemorySourceReadTool(memory, factReadEnabled));
+        catalog.Register(new MeetingSearchTool(meetingSearch, meetingReadEnabled));
+        catalog.Register(new ThreadRenameTool(host));
 
         // Documents
         catalog.Register(new DocReadTool(documents, fileReader, roots));
@@ -90,7 +94,8 @@ public static class BuddyToolImpls
         catalog.Register(new McpCallTool(mcpTransport, getMcpServers));
 
         // Web
-        catalog.Register(new WebSearchTool(webSearch ?? new DuckDuckGoLiteSearchProvider()));
+        catalog.Register(new WebSearchTool(webSearch ?? new DuckDuckGoLiteSearchProvider(), paidSearch));
+        catalog.Register(new KeywordStatsTool(paidSearch));
         catalog.Register(new WebFetchTool());
 
         // Browser (relay nullable → Unavailable)
@@ -174,9 +179,10 @@ public static class BuddyToolImpls
     public static readonly IReadOnlyList<string> StableIds = new[]
     {
         "memory.search", "memory.save", "memory.source_read", "meeting.search",
+        "thread.rename",
         "doc.read",
         "mcp.call",
-        "web.search", "web.fetch",
+        "web.search", "web.fetch", "web.keyword_stats",
         "browser.open", "browser.tabs", "browser.snapshot", "browser.screenshot",
         "browser.act", "browser.close", "browser.extension_status",
         "buddy.show", "buddy.hide", "buddy.minimize", "buddy.maximize",

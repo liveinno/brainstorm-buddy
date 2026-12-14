@@ -1,5 +1,6 @@
 using BrainstormBuddy.Memory.Spaces;
 using Microsoft.Data.Sqlite;
+using BrainstormBuddy.Routines;
 
 namespace BrainstormBuddy.Memory.Storage;
 
@@ -12,7 +13,7 @@ namespace BrainstormBuddy.Memory.Storage;
 /// </summary>
 public static class MemoryDbMigrator
 {
-    public const int LatestVersion = 6;
+    public const int LatestVersion = 9;
     public const string LogCategory = "Memory";
 
     /// <summary>
@@ -66,6 +67,28 @@ public static class MemoryDbMigrator
             SetVersion(db, 6);
             tx.Commit();
         }
+        if (version < 7)
+        {
+            using var tx = db.BeginTransaction();
+            RoutineStore.EnsurePaidSearchSchema(db, tx);
+            SetVersion(db, 7);
+            tx.Commit();
+        }
+        if (version < 8)
+        {
+            using var tx = db.BeginTransaction();
+            RoutineStore.EnsurePaidSearchApprovalSchema(db, tx);
+            SetVersion(db, 8);
+            tx.Commit();
+        }
+        if (version < 9)
+        {
+            using var tx = db.BeginTransaction();
+            RoutineStore.EnsureDedupSchema(db, tx);
+            SetVersion(db, 9);
+            tx.Commit();
+        }
+
 
         // FTS5-probe на каждый Migrate: если движок без FTS5, CREATE VIRTUAL TABLE
         // бросит SqliteException → схема всё равно работает, FTS отключаем.

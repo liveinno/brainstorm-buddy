@@ -210,6 +210,19 @@ public sealed class SqliteMemoryStore : IMemoryStore
         }
     }
 
+    /// <summary>Bind the newly created journal before publishing the running-thread status.</summary>
+    public void BindWritableMeetingJournal(long meetingId, string path)
+    {
+        lock (_gate)
+        {
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = "UPDATE mem_meeting SET journal_path=$path WHERE id=$id AND write_memory=1 AND journal_path<>$path;";
+            cmd.Parameters.AddWithValue("$id", meetingId);
+            cmd.Parameters.AddWithValue("$path", path);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
     public List<MemoryMeeting> ListMeetings(int limit = 200, long? projectId = null,
         bool completedOnly = false, bool excludeIsolated = false)
     {
@@ -866,6 +879,35 @@ public sealed class SqliteMemoryStore : IMemoryStore
         }
     }
 
+    /// <summary>Снятие завершённой цели: очищает pinned_goal_markdown, только если
+    /// сохранённое значение — ТА ЖЕ цель (сравнение по
+    /// <see cref="BrainstormBuddy.Core.Mcp.Outgoing.ThreadGoalRun.NormalizeGoalText"/> —
+    /// маркер «Цель · N:», скопированный моделью в thread_set_goal, не ломает
+    /// совпадение). Другой текст = новая цель — не трогаем. Чтение и апдейт —
+    /// одна секция _gate: поздний save не вклинивается.</summary>
+    public bool ClearCompletedThreadGoal(long meetingId, string expectedGoal)
+    {
+        lock (_gate)
+        {
+            string stored;
+            using (var sel = _db.CreateCommand())
+            {
+                sel.CommandText = "SELECT pinned_goal_markdown FROM mem_meeting WHERE id=$id";
+                sel.Parameters.AddWithValue("$id", meetingId);
+                stored = sel.ExecuteScalar() as string ?? "";
+            }
+            var want = BrainstormBuddy.Core.Mcp.Outgoing.ThreadGoalRun.NormalizeGoalText(expectedGoal);
+            if (stored.Length == 0
+                || !string.Equals(BrainstormBuddy.Core.Mcp.Outgoing.ThreadGoalRun.NormalizeGoalText(stored),
+                    want, StringComparison.Ordinal))
+                return false;
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = "UPDATE mem_meeting SET pinned_goal_markdown='' WHERE id=$id";
+            cmd.Parameters.AddWithValue("$id", meetingId);
+            return cmd.ExecuteNonQuery() == 1;
+        }
+    }
+
     /// <summary>Точечный апдейт метаданных треда; NULL-параметр = «не менять»
     /// (COALESCE держит старое значение NOT NULL-колонок).</summary>
     public Task UpdateMeetingThreadMetaAsync(long meetingId, long? projectId,
@@ -1223,7 +1265,7 @@ public sealed class SqliteMemoryStore : IMemoryStore
     /// Рабочий терм для слова, его df и df самого слова (без стем-фолбэка):
     /// само слово, если у него есть prefix-матчи в корпусе; иначе укорачиваем
     /// (мин. StemMinLen) до первого терма с df>0 и умеренной частотой — так
-    /// «Азату»/«мерджить» находят формы «Азат»/«мердж*» без стеммера. Полное
+    /// «Ивану»/«мерджить» находят формы «Иван»/«мердж*» без стеммера. Полное
     /// слово с частотой за капом не сокращаем: оно само по себе легальный
     /// частотный терм. dfFull=0 — слова нет в корпусе (опечатка/незнакомое).
     /// </summary>

@@ -45,24 +45,33 @@ public partial class App
             return routines.Select(r => ToRoutineInfo(r, spacesById)).ToList();
         }
 
-        public async Task<SelfConfigRoutineInfo> UpsertRoutineAsync(SelfConfigRoutineSpec spec, CancellationToken ct)
+        public async Task<SelfConfigRoutineInfo> UpsertRoutineAsync(SelfConfigRoutineSpec spec,
+            BuddyToolContext context, CancellationToken ct)
         {
+            if ((spec.PaidSearch == true) != (spec.PaidSearchQuery != null))
+                throw new SelfConfigException("invalid-value", "paid_search_query is required only when paid_search is true");
+            if (spec.PaidSearch == true)
+                RoutinePaidSearchGrant.RequireDirectOwner(context);
             var store = RequireRoutineStore();
             var all = await store.ListRoutinesAsync(enabledOnly: false, ct).ConfigureAwait(false);
 
             ScheduledRoutine? existing = null;
             if (spec.Id.HasValue && spec.Id.Value > 0)
                 existing = all.FirstOrDefault(r => r.Id == spec.Id.Value);
+            if (spec.PaidSearch == true && spec.Id.HasValue && existing == null)
+                throw new SelfConfigException("not-found", "The requested routine no longer exists. Nothing was saved.");
             if (existing == null && !string.IsNullOrWhiteSpace(spec.Name))
                 existing = all.FirstOrDefault(r => string.Equals(r.Name, spec.Name.Trim(), StringComparison.OrdinalIgnoreCase));
 
             var isNew = existing == null;
-            var routine = existing ?? new ScheduledRoutine
+            var routine = (spec.PaidSearch == true ? existing?.CopyForEdit() : existing) ?? new ScheduledRoutine
             {
                 Name = spec.Name?.Trim() ?? "",
                 ScheduleKind = RoutineScheduleKind.Daily,
                 TimeLocal = "09:00",
-                DeliveryChannel = RoutineDeliveryChannel.Both,
+                // 2.63: без явного delivery локальный дефолт — обычное локальное
+                // напоминание не должно молча уходить в Telegram.
+                DeliveryChannel = RoutineDeliveryChannel.Buddy,
                 MaxSteps = 50,
                 TimeoutSec = 300,
                 CreatedUtc = DateTime.UtcNow,
@@ -94,36 +103,112 @@ public partial class App
                         $"Invalid date '{spec.Date}': expected yyyy-MM-dd");
                 routine.DateLocal = d;
             }
-            if (routine.ScheduleKind == RoutineScheduleKind.OneTime && routine.ParseDateLocal() is null)
+            if (spec.PaidSearch != true && routine.ScheduleKind == RoutineScheduleKind.OneTime && routine.ParseDateLocal() is null)
                 throw new SelfConfigException("invalid-value",
                     "schedule_kind=one_time requires date in yyyy-MM-dd");
             if (spec.Enabled.HasValue)
                 routine.Enabled = spec.Enabled.Value;
-            if (spec.SendToTelegram.HasValue)
-                routine.DeliveryChannel = spec.SendToTelegram.Value
-                    ? RoutineDeliveryChannel.Both
-                    : RoutineDeliveryChannel.Buddy;
+            if (spec.DedupEnabled.HasValue)
+                routine.DedupEnabled = spec.DedupEnabled.Value;
+            // Канал доставки: явный delivery > легаси send_to_telegram > «не менять».
+            // Явный Telegram-интент гейтится пререквизитами ДО записи: не утверждаем
+            // «запланировано в Telegram», когда бот не настроен/не запущен.
+            var requestedChannel = spec.Delivery?.Trim().ToLowerInvariant()
+                ?? (spec.SendToTelegram.HasValue
+                    ? (spec.SendToTelegram.Value ? "both" : "buddy")
+                    : null);
+            if (requestedChannel != null && requestedChannel is not ("buddy" or "telegram" or "both"))
+                throw new SelfConfigException("invalid-value",
+                    $"delivery must be buddy|telegram|both, got '{spec.Delivery}'");
+            var explicitTelegram = requestedChannel is "telegram" or "both";
+            var toolCatalog = await ListRoutineToolsAsync(ct).ConfigureAwait(false);
+            SelfConfigRoutineToolEntry? senderEntry = toolCatalog.FirstOrDefault(e =>
+                string.Equals(e.Name, "telegram_send_message", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(e.StableId, "telegram.send_message", StringComparison.OrdinalIgnoreCase));
+            if (explicitTelegram)
+            {
+                var deliveryStatus = await RoutineDeliveryStatusAsync(ct).ConfigureAwait(false);
+                if (!deliveryStatus.Ready)
+                    throw new SelfConfigException("needs-setup",
+                        (deliveryStatus.Reason ??
+                         "Telegram delivery needs setup (Settings → Telegram). ") +
+                        "Nothing was saved — the routine is not scheduled to Telegram yet.");
+            }
+            if (requestedChannel != null)
+                routine.DeliveryChannel = RoutineDbNames.ChannelFromDb(requestedChannel);
 
             if (!string.IsNullOrWhiteSpace(spec.SpaceIdOrName))
             {
                 var sp = ResolveSpaceOrThrow(spec.SpaceIdOrName);
                 routine.SpaceId = sp?.Id;
             }
-
-            if (spec.ToolIds != null)
+            else if (isNew && spec.PaidSearch == true)
             {
-                // Живой каталог + общая семантика RoutineToolSelection:
-                // unknown → отказ до сохранения; [] → deny по всем группам.
-                var toolCatalog = await ListRoutineToolsAsync(ct).ConfigureAwait(false);
-                routine.AllowedToolsJson = RoutineToolSelection.SpecFor(toolCatalog, spec.ToolIds).ToJson();
+                routine.SpaceId = context.PolicySpaceId;
             }
 
-            routine.UpdatedUtc = DateTime.UtcNow;
-            var id = await store.UpsertRoutineAsync(routine, ct).ConfigureAwait(false);
-            var saved = await store.GetRoutineAsync(id, ct).ConfigureAwait(false) ?? routine;
-            saved.Id = id;
+            // Выбор инструментов: общая семантика SpecForDelivery — Telegram-канал
+            // обязывает отправителя (telegram_send_message) в персистированном выборе;
+            // без Telegram обычное «не передано» → выбор сохраняется.
+            var wantsTelegram = routine.DeliveryChannel is
+                RoutineDeliveryChannel.Telegram or RoutineDeliveryChannel.Both;
+            var currentSelection = RoutineToolSelection.Inspect(routine.AllowedToolsJson);
+            var search = spec.PaidSearch == true
+                ? toolCatalog.FirstOrDefault(e => e.StableId == "web.search")
+                    ?? throw new SelfConfigException("unavailable", "Web search is not available to routines. Nothing was saved.")
+                : null;
+            IReadOnlyList<string>? toolIds = spec.ToolIds;
+            if (search != null && toolIds != null && !RoutineToolSelection.ContainsTool(toolIds, search))
+                toolIds = [.. toolIds, search.Name];
+            // Revoking consent without tool or delivery edits must not require a live sender.
+            var toolSpec = spec.PaidSearch == false && requestedChannel == null && toolIds == null
+                ? null
+                : RoutineToolSelection.SpecForDelivery(toolCatalog, toolIds,
+                    currentSelection.Ids, currentSelection.Mode, wantsTelegram, senderEntry);
+
+            long id;
+            if (search != null)
+            {
+                if (existing != null && existing.SpaceId != context.PolicySpaceId)
+                    throw PaidSearchScopeChanged();
+                var selection = SpaceToolPolicy.Parse(routine.AllowedToolsJson);
+                if (selection.ParseError != null)
+                    throw new SelfConfigException("space-policy-denied", "Invalid routine tool policy. Nothing was saved.");
+                // Change the selection, not the Deny, Confirm or preset rules of an existing routine.
+                if (toolSpec != null) selection.AllowedTools = toolSpec.AllowedTools;
+                if (!RoutineToolSelection.ContainsTool(selection.AllowedTools, search))
+                    selection.AllowedTools.Add(search.Name);
+                routine.AllowedToolsJson = selection.ToJson();
+
+                var grant = RoutinePaidSearchGrant.Authorize(context, routine, spec.PaidSearchQuery!,
+                    () => _app.Config.XmlStock, _app.XmlStockCredentials.GetAccountScope,
+                    () =>
+                    {
+                        var space = _app.ActiveSpaceProject();
+                        if (_app._routineStore != store || _app.ActiveSpaceProjectId != context.PolicySpaceId ||
+                            space?.Id != context.PolicySpaceId || space?.ToolAllowlistJson != context.SpaceToolAllowlistJson ||
+                            !_app.Config.Ui.ChatToolsEnabled)
+                            throw PaidSearchScopeChanged();
+                        if (!_app.RoutinePaidSearchToolAllowed(routine, space))
+                            throw new SelfConfigException("space-policy-denied", "Current tool policy does not permit web search for this routine. Nothing was saved.");
+                    });
+                id = await store.SaveRoutineFromOwnerRequestAsync(routine, existing, grant, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                if (toolSpec != null)
+                    routine.AllowedToolsJson = toolSpec.ToJson();
+                id = spec.PaidSearch == false
+                    ? await store.UpsertRoutineRevokingPaidSearchAsync(routine, ct).ConfigureAwait(false)
+                    : await store.UpsertRoutineAsync(routine, ct).ConfigureAwait(false);
+            }
+            var saved = await store.GetRoutineAsync(id, ct).ConfigureAwait(false)
+                ?? throw new SelfConfigException("not-found", "The routine no longer exists.");
             return ToRoutineInfo(saved, BuildSpacesMap());
         }
+
+        private static SelfConfigException PaidSearchScopeChanged() => new("paid-search-scope-changed",
+            "The paid routine must stay in the current desktop chat's space. Nothing was saved.");
 
         /// <summary>Живой каталог инструментов фонового актора рутин — та же
         /// выборка, что видит tool-loop рутины и чекбокс-пикер настроек:
@@ -146,6 +231,34 @@ public partial class App
             return Task.FromResult<IReadOnlyList<SelfConfigRoutineToolEntry>>(entries);
         }
 
+        /// <summary>Честный статус Telegram-канала доставки рутин (2.63): конфиг
+        /// (Enabled + BotToken + AdminUserIds) + живой бот. Статус канала итога
+        /// рутины — мягче preflight telegram_send_* (AllowMediaSend не требуется:
+        /// короткий текстовый итог — не медиа-отправка инструментом).</summary>
+        public async Task<SelfConfigRoutineDeliveryStatus> RoutineDeliveryStatusAsync(CancellationToken ct)
+        {
+            var catalog = await ListRoutineToolsAsync(ct).ConfigureAwait(false);
+            var sender = catalog.FirstOrDefault(e =>
+                string.Equals(e.Name, "telegram_send_message", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(e.StableId, "telegram.send_message", StringComparison.OrdinalIgnoreCase));
+
+            var cfg = _app.Config.Telegram;
+            if (cfg == null || !cfg.Enabled)
+                return new(false, sender?.Name,
+                    "Telegram bot is disabled. Enable it in Settings → Telegram (bot token + Admin user IDs).");
+            if (string.IsNullOrWhiteSpace(cfg.BotToken))
+                return new(false, sender?.Name,
+                    "Telegram bot token is empty. Set it in Settings → Telegram.");
+            if (cfg.ParseAdminIds().Count == 0)
+                return new(false, sender?.Name,
+                    "No admin user IDs configured. Add your numeric Telegram user_id in Settings → Telegram.");
+            if (_app._telegramBot == null)
+                return new(false, sender?.Name,
+                    "Telegram bot is not running yet. Enable it in Settings → Telegram " +
+                    "or wait for it to start.");
+            return new(true, sender?.Name, null);
+        }
+
 
         public async Task DeleteRoutineAsync(string idOrName, CancellationToken ct)
         {
@@ -160,7 +273,7 @@ public partial class App
             var scheduler = _app._routineScheduler
                 ?? throw new SelfConfigException("unavailable", "Routine scheduler is not initialized");
             var target = await ResolveRoutineOrThrowAsync(store, idOrName, ct).ConfigureAwait(false);
-            var run = await scheduler.RunNowAsync(target.Id, ct).ConfigureAwait(false);
+            var run = await scheduler.RunNowFromAgentAsync(target.Id, ct).ConfigureAwait(false);
             if (run == null)
                 throw new SelfConfigException("not-found", $"Routine '{idOrName}' not found");
 
@@ -170,9 +283,10 @@ public partial class App
                 RoutineRunResult.Skipped => "skipped: no new items",
                 RoutineRunResult.Ok => "ok",
                 RoutineRunResult.Fallback => "ok",
+                RoutineRunResult.Blocked => "blocked",
                 _ => "error",
             };
-            var sent = run.Status == RoutineRunResult.Skipped ? 0 : (ok ? 1 : 0);
+            var sent = run.Deliveries?.Count(mark => mark.Channel == "telegram" && mark.Status == "ok") ?? 0;
             return new SelfConfigRoutineRunResult(
                 Ok: ok,
                 Status: statusText,
@@ -186,12 +300,12 @@ public partial class App
 
         public Task<IReadOnlyList<SelfConfigSpaceInfo>> ListSpacesAsync(CancellationToken ct)
         {
-            var store = RequireMemoryStore();
+            var store = _app.MemoryStore;
             var activeId = _app.ActiveSpaceProjectId;
             var routerMode = _app.IsSpacePinned ? "pinned" : "auto";
-            var projects = store.ListProjects();
-            return Task.FromResult<IReadOnlyList<SelfConfigSpaceInfo>>(
-                projects.Select(p => ToSpaceInfo(p, activeId, routerMode)).ToList());
+            var spaces = new List<SelfConfigSpaceInfo> { GeneralSpaceInfo(activeId, routerMode) };
+            if (store != null) spaces.AddRange(store.ListProjects().Select(p => ToSpaceInfo(p, activeId, routerMode)));
+            return Task.FromResult<IReadOnlyList<SelfConfigSpaceInfo>>(spaces);
         }
 
         public async Task<SelfConfigSpaceInfo> CreateSpaceAsync(SelfConfigSpaceCreateSpec spec, CancellationToken ct)
@@ -205,6 +319,12 @@ public partial class App
                 .FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
             if (existing != null)
                 throw new SelfConfigException("already-exists", $"Space '{name}' already exists (id={existing.Id})");
+            // kind: «life_area» — сфера жизни (группа «Сферы» меню оверлея);
+            // «project»/null — обычное пространство. Прочее — отказ валидации.
+            var kind = spec.Kind?.Trim().ToLowerInvariant() ?? "project";
+            if (kind is not ("project" or "life_area"))
+                throw new SelfConfigException("invalid-value",
+                    $"kind '{spec.Kind}' is invalid — 'project' or 'life_area'");
             var project = new MemoryProject
             {
                 Name = name,
@@ -213,6 +333,7 @@ public partial class App
                 WorkspacePath = string.IsNullOrWhiteSpace(spec.WorkspacePath) ? null : spec.WorkspacePath.Trim(),
                 IsIsolated = spec.IsIsolated,
                 IsSystemArea = false,
+                Kind = kind,
                 CreatedAtUtc = DateTime.UtcNow,
             };
             if (string.IsNullOrWhiteSpace(project.WorkspacePath))
@@ -238,7 +359,7 @@ public partial class App
             await _app.SwitchSpaceAsync(sp?.Id, pin: pin, source: "self-config").ConfigureAwait(false);
             var mode = _app.IsSpacePinned ? "pinned" : "auto";
             if (sp == null)
-                return new SelfConfigSpaceInfo(0, "Общий чат", "general", true, false, null, null, mode, true);
+                return GeneralSpaceInfo(_app.ActiveSpaceProjectId, mode);
             return ToSpaceInfo(sp, _app.ActiveSpaceProjectId, mode);
         }
 
@@ -278,170 +399,111 @@ public partial class App
         public async Task SetScenarioAsync(string scenarioNameOrId, CancellationToken ct)
         {
             var key = scenarioNameOrId?.Trim() ?? "";
-            if (string.IsNullOrWhiteSpace(key))
+            if (key.Length == 0)
                 throw new SelfConfigException("invalid-value", "Scenario name or id is required");
 
-            // 1. Ищем среди системных пресетов (Advanced.SystemPromptPresets)
-            var presets = _app.Config.Advanced.SystemPromptPresets;
-            var preset = presets?.FirstOrDefault(p =>
-                string.Equals(p.Name, key, StringComparison.OrdinalIgnoreCase));
-            if (preset != null)
+            await _app.Dispatcher.InvokeAsync(() =>
             {
-                _app.Config.Advanced.ActiveSystemPromptName = preset.Name;
-                _app.Config.Advanced.SystemPrompt = preset.Content;
-                _app.SaveConfigSafe();
-                await _app.Dispatcher.InvokeAsync(() =>
+                _app.RequireViewedTurn();
+                var preset = _app.SettingsVm.SystemPromptPresets.FirstOrDefault(p =>
+                    string.Equals(p.Name, key, StringComparison.OrdinalIgnoreCase));
+                if (preset != null)
                 {
+                    _app.SettingsVm.ActivateSystemPromptPreset(preset);
                     _app._overlay?.SetActivePresets(_app.SettingsVm.SystemPromptPresets, preset.Name);
-                });
-                return;
-            }
-
-            // 2. Ищем среди MultiAgent сценариев
-            var ma = _app.Config.MultiAgent.Scenarios?.FirstOrDefault(s =>
-                string.Equals(s.Id, key, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(s.Name, key, StringComparison.OrdinalIgnoreCase));
-            if (ma != null)
-            {
-                _app.Config.MultiAgent.ActiveScenarioId = ma.Id;
+                }
+                else
+                {
+                    var scenario = _app.Config.MultiAgent.Scenarios.FirstOrDefault(s =>
+                        string.Equals(s.Id, key, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(s.Name, key, StringComparison.OrdinalIgnoreCase));
+                    if (scenario == null)
+                        throw new SelfConfigException("not-found", $"Scenario or preset '{key}' not found");
+                    _app.SettingsVm.ActiveScenarioId = scenario.Id;
+                }
                 _app.SaveConfigSafe();
-                return;
-            }
-
-            throw new SelfConfigException("not-found", $"Scenario or preset '{key}' not found");
+            }, System.Windows.Threading.DispatcherPriority.Normal, ct);
         }
 
         public async Task SetThreadGoalAsync(string goalText, CancellationToken ct)
         {
-            await _app.SaveThreadGoalAsync(goalText).ConfigureAwait(false);
+            // Путь инструмента thread_set_goal: нормализация маркера «Цель · N:»
+            // и эхо-защита завершённой цели (см. SaveThreadGoalAsync) — вызов,
+            // записавшийся ПОСЛЕ GOAL_DONE, не реанимирует выполненную цель.
+            await _app.SaveThreadGoalAsync(goalText, suppressCompletedEcho: true, ct).ConfigureAwait(false);
         }
 
         // ====================== Безопасные настройки ======================
 
-        public Task<IReadOnlyDictionary<string, string>> GetSafeSettingsAsync(CancellationToken ct)
+        public bool AssistantSettingsChangesAllowed
+            => _app.Config.BuddyTools?.AllowAssistantSettingsChanges == true;
+
+        /// <summary>Точечное чтение одной whitelisted настройки (settings_read):
+        /// канонический ключ → актуальное значение + локализованные метаданные +
+        /// deeplink. Метаданные ресурсов читаем на UI-потоке (TryFindResource).</summary>
+        public async Task<SelfConfigSettingValue> ReadSafeSettingAsync(string key, CancellationToken ct)
         {
-            var cfg = _app.Config;
-            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            var canonical = SelfConfigSafeSettings.ResolveKey(key)
+                ?? throw new SelfConfigException("unknown_setting", $"Unknown whitelisted setting '{key}'");
+            var spec = SelfConfigSafeSettings.SpecFor(canonical)!;
+            return await _app.Dispatcher.InvokeAsync(() =>
             {
-                ["router_mode"] = _app.IsSpacePinned ? "pinned" : "auto",
-                ["theme"] = cfg.Ui.Theme == "LightTheme" ? "light" : "dark",
-                ["language"] = cfg.Ui.Language ?? "ru",
-                ["tts_voice"] = EffectiveTtsVoice(cfg.Voice.Local),
-                ["tts_speed"] = cfg.Voice.Local.SpeechSpeed.ToString("0.##", CultureInfo.InvariantCulture),
-                ["telegram_format"] = (cfg.Telegram.ParseMode ?? "Rich").ToLowerInvariant(),
-                ["skip_precall_brief_text_chat"] = cfg.Memory.SkipPreCallBriefForTextChat ? "true" : "false",
-                ["auto_recall"] = cfg.Memory.AutoRecall ? "true" : "false",
-                ["window_opacity"] = cfg.Ui.WindowOpacity.ToString("0.##", CultureInfo.InvariantCulture),
-                ["karaoke_enabled"] = cfg.Karaoke.Enabled ? "true" : "false",
-                ["voice_listen_mode"] = cfg.Voice.ListenMode ?? "auto",
-            };
-            return Task.FromResult<IReadOnlyDictionary<string, string>>(map);
+                var entry = SettingsCatalog.Resolve(spec.CatalogId);
+                return new SelfConfigSettingValue(
+                    canonical,
+                    spec.Read(_app.Config),
+                    spec.Link,
+                    entry != null ? ResolveSettingResource(entry.TitleKey) : spec.CatalogId,
+                    entry != null ? ResolveSettingResource(entry.SectionKey) : "",
+                    entry != null ? ResolveSettingResource(entry.DescriptionKey) : "");
+            }, System.Windows.Threading.DispatcherPriority.Normal, ct);
         }
 
+        /// <summary>Сохраняем только запрошенные поля и обновляем их редакторы, не трогая остальные черновики.</summary>
         public async Task UpdateSafeSettingsAsync(IReadOnlyDictionary<string, string> updates, CancellationToken ct)
         {
-            var cfg = _app.Config;
-            string? newTheme = null;
-            string? newLang = null;
-            bool uiChanged = false;
+            if (!AssistantSettingsChangesAllowed)
+                throw new SelfConfigException("settings_changes_disabled",
+                    "Assistant settings changes are disabled by the owner. Enable: " +
+                    SelfConfigSecurityPolicy.AssistantSettingsLink);
 
+            var cfg = _app.Config;
+
+            // ---- фаза 1: нормализация ВСЕХ значений до мутации (all-or-nothing) ----
+            var normalized = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var (k, rawVal) in updates)
             {
-                if (!SelfConfigSecurityPolicy.AllowedSettingKeys.Contains(k)) continue;
-                var val = rawVal?.Trim() ?? "";
-                switch (k.ToLowerInvariant())
-                {
-                    case "router_mode":
-                        if (val.Equals("pinned", StringComparison.OrdinalIgnoreCase))
-                            _app.IsSpacePinned = true;
-                        else if (val.Equals("auto", StringComparison.OrdinalIgnoreCase))
-                            _app.IsSpacePinned = false;
-                        else
-                            throw new SelfConfigException("invalid-value", "router_mode must be 'auto' or 'pinned'");
-                        break;
-
-                    case "theme":
-                        if (!val.Equals("dark", StringComparison.OrdinalIgnoreCase) &&
-                            !val.Equals("light", StringComparison.OrdinalIgnoreCase))
-                            throw new SelfConfigException("invalid-value", "theme must be 'dark' or 'light'");
-                        cfg.Ui.Theme = val.Equals("light", StringComparison.OrdinalIgnoreCase) ? "LightTheme" : "HackerTheme";
-                        newTheme = cfg.Ui.Theme;
-                        break;
-
-                    case "language":
-                        if (!val.Equals("ru", StringComparison.OrdinalIgnoreCase) &&
-                            !val.Equals("en", StringComparison.OrdinalIgnoreCase))
-                            throw new SelfConfigException("invalid-value", "language must be 'ru' or 'en'");
-                        cfg.Ui.Language = val.ToLowerInvariant();
-                        newLang = cfg.Ui.Language;
-                        break;
-
-                    case "tts_voice":
-                        if (!val.Equals("xenia", StringComparison.OrdinalIgnoreCase) &&
-                            !val.Equals("kseniya", StringComparison.OrdinalIgnoreCase) &&
-                            !val.Equals("baya", StringComparison.OrdinalIgnoreCase) &&
-                            !val.Equals("aidar", StringComparison.OrdinalIgnoreCase) &&
-                            !val.Equals("eugene", StringComparison.OrdinalIgnoreCase))
-                            throw new SelfConfigException("invalid-value", "tts_voice must be a Silero speaker: xenia|kseniya|baya|aidar|eugene");
-                        cfg.Voice.Local.SileroSpeaker = val.ToLowerInvariant();
-                        break;
-
-                    case "tts_speed":
-                        if (!double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out var spd)
-                            || spd < 0.5 || spd > 2.0)
-                            throw new SelfConfigException("invalid-value", "tts_speed must be between 0.5 and 2.0");
-                        cfg.Voice.Local.SpeechSpeed = spd;
-                        break;
-
-                    case "telegram_format":
-                        if (!val.Equals("rich", StringComparison.OrdinalIgnoreCase) &&
-                            !val.Equals("html", StringComparison.OrdinalIgnoreCase))
-                            throw new SelfConfigException("invalid-value", "telegram_format must be 'rich' or 'html'");
-                        cfg.Telegram.ParseMode = val.ToLowerInvariant();
-                        break;
-
-                    case "skip_precall_brief_text_chat":
-                        cfg.Memory.SkipPreCallBriefForTextChat = ParseBoolOrThrow(k, val);
-                        break;
-
-                    case "auto_recall":
-                        cfg.Memory.AutoRecall = ParseBoolOrThrow(k, val);
-                        break;
-
-                    case "window_opacity":
-                        if (!double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out var op)
-                            || op < 0.25 || op > 1.0)
-                            throw new SelfConfigException("invalid-value", "window_opacity must be between 0.25 and 1.0");
-                        cfg.Ui.WindowOpacity = op;
-                        uiChanged = true;
-                        break;
-
-                    case "karaoke_enabled":
-                        cfg.Karaoke.Enabled = ParseBoolOrThrow(k, val);
-                        break;
-
-                    case "voice_listen_mode":
-                        if (!val.Equals("mic_only", StringComparison.OrdinalIgnoreCase) &&
-                            !val.Equals("mic_and_loopback", StringComparison.OrdinalIgnoreCase))
-                            throw new SelfConfigException("invalid-value", "voice_listen_mode must be 'mic_only' or 'mic_and_loopback'");
-                        cfg.Voice.ListenMode = val.ToLowerInvariant();
-                        break;
-                }
+                var key = SelfConfigSafeSettings.ResolveKey(k);
+                if (key == null)
+                    throw new SelfConfigException("unknown_setting",
+                        $"Unknown whitelisted setting '{k}' — not editable by the assistant");
+                if (!SelfConfigSafeSettings.TryNormalizeValue(key, rawVal, out var canonical, out var err))
+                    throw new SelfConfigException("invalid-value", err);
+                normalized[key] = canonical;
             }
+            if (normalized.Count == 0)
+                return;
 
-            _app.SaveConfigSafe();
-
-            if (newTheme != null || newLang != null || uiChanged)
+            await _app.Dispatcher.InvokeAsync(() =>
             {
-                await _app.Dispatcher.InvokeAsync(() =>
+                ct.ThrowIfCancellationRequested();
+                if (!AssistantSettingsChangesAllowed)
+                    throw new SelfConfigException("settings_changes_disabled", SelfConfigSecurityPolicy.AssistantSettingsLink);
+                try { new ConfigLoader(_app.ConfigPath, _app.Logger!).SaveAssistantSettings(cfg, normalized); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
                 {
-                    if (newTheme != null) _app.ApplyTheme(newTheme);
-                    if (newLang != null) _app.ApplyLanguage(newLang);
-                    if (uiChanged) _app._overlay?.ApplyUiConfig(cfg.Ui);
-                });
-            }
-            await _app.RefreshOverlaySpaceStateAsync().ConfigureAwait(false);
+                    throw new SelfConfigException("settings-io-failed", $"Could not save config.json: {ex.Message}");
+                }
+                if (normalized.ContainsKey("theme")) _app.ApplyTheme(cfg.Ui.Theme);
+                if (normalized.ContainsKey("language")) _app.ApplyLanguage(cfg.Ui.Language);
+                _app._settingsWindow?.RefreshAssistantSettings(normalized);
+                _app.ApplyLiveConfigChanges();
+                _app._voiceWindow?.ApplyConfig(cfg.Voice);
+                _app._voiceWindow?.ApplyFaceTheme(cfg.Voice.FaceTheme);
+            }, System.Windows.Threading.DispatcherPriority.Normal, ct);
+            if (normalized.ContainsKey("router_mode")) await _app.RefreshOverlaySpaceStateAsync().ConfigureAwait(false);
         }
+
 
         public async Task<IReadOnlyList<SelfConfigSettingLink>> SearchSettingsAsync(
             string query, int limit, CancellationToken ct)
@@ -470,8 +532,12 @@ public partial class App
             => _app.TryFindResource(key)?.ToString() ?? key;
 
         private SelfConfigSettingLink ToSettingLink(SettingsCatalogEntry entry)
-            => new(entry.Id, ResolveSettingResource(entry.TitleKey),
-                ResolveSettingResource(entry.SectionKey), ResolveSettingResource(entry.DescriptionKey), entry.Link);
+        {
+            var key = SelfConfigSafeSettings.ResolveKey(entry.Id) ?? SelfConfigSafeSettings.ResolveKey("control." + entry.ControlName);
+            var spec = key == null ? null : SelfConfigSafeSettings.SpecFor(key);
+            return new(entry.Id, ResolveSettingResource(entry.TitleKey), ResolveSettingResource(entry.SectionKey),
+                ResolveSettingResource(entry.DescriptionKey), entry.Link, key, spec?.ValueDomain);
+        }
 
         // ====================== Самодиагностика ======================
 
@@ -695,6 +761,7 @@ public partial class App
         {
             var trimmed = idOrName.Trim();
             if (trimmed.Equals("general", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("general chat", StringComparison.OrdinalIgnoreCase) ||
                 trimmed.Equals("общий чат", StringComparison.OrdinalIgnoreCase) ||
                 trimmed == "0")
                 return null;
@@ -750,7 +817,7 @@ public partial class App
                 SpaceId: r.SpaceId,
                 SpaceName: spaceName,
                 DeliveryChannel: RoutineDbNames.ToDb(r.DeliveryChannel),
-                DedupEnabled: true,
+                DedupEnabled: r.DedupEnabled,
                 MaxTelegramMessages: 2,
                 PromptPreview: preview,
                 LastRunUtc: r.LastRunUtc,
@@ -758,9 +825,18 @@ public partial class App
                 LastError: r.LastError,
                 NextRunLocal: nextLocal,
                 ToolIds: selection.Ids,
-                ToolsMode: selection.Mode);
+                ToolsMode: selection.Mode)
+            {
+                PaidSearch = r.PaidSearch,
+                PaidSearchApproval = r.PaidSearchApproval,
+            };
         }
 
+
+        private SelfConfigSpaceInfo GeneralSpaceInfo(long? activeId, string mode) => new(
+            Id: 0, Name: UiText.Tr("Общий чат", "General chat"), Slug: "general", IsSystemArea: false,
+            IsIsolated: false, Kind: "general", WorkspacePath: SpaceWorkspaceResolver.GlobalWorkspacePath(_app.AppDataDir),
+            Description: null, RouterMode: mode, IsActive: activeId == null);
 
         private static SelfConfigSpaceInfo ToSpaceInfo(MemoryProject p, long? activeId, string routerMode)
             => new(
@@ -769,24 +845,12 @@ public partial class App
                 Slug: SpaceWorkspaceResolver.SlugFor(p.Name),
                 IsSystemArea: p.IsSystemArea,
                 IsIsolated: p.IsIsolated,
+                Kind: p.IsSystemArea ? "life_area" : p.Kind,
                 WorkspacePath: p.WorkspacePath,
                 Description: p.Description,
                 RouterMode: routerMode,
                 IsActive: activeId == p.Id);
 
-        private static bool ParseBoolOrThrow(string key, string val)
-        {
-            if (bool.TryParse(val, out var b)) return b;
-            if (val is "1" or "yes" or "on") return true;
-            if (val is "0" or "no" or "off") return false;
-            throw new SelfConfigException("invalid-value", $"{key} must be true/false");
-        }
 
-        /// <summary>Отображаемое имя TTS-голоса по движку: Silero speaker для silero-v4,
-        /// иначе id движка.</summary>
-        private static string EffectiveTtsVoice(VoiceLocalConfig local) =>
-            local.TtsEngine.Equals("silero-v4", StringComparison.OrdinalIgnoreCase)
-                ? local.SileroSpeaker
-                : local.TtsEngine;
     }
 }

@@ -13,6 +13,17 @@ internal static class MarkdownLinkOpener
     {
         if (string.IsNullOrWhiteSpace(url)) return;
         if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)) return;
+        if (uri.AbsoluteUri is Config.InstalledUserGuide.RussianLink or Config.InstalledUserGuide.EnglishLink)
+        {
+            var path = Config.InstalledUserGuide.Resolve(Native.StealthModeService.InstallationDirectory, uri.AbsoluteUri);
+            if (path != null)
+            {
+                try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); return; }
+                catch (System.ComponentModel.Win32Exception) { /* No PDF viewer or file removed. */ }
+            }
+            App.Current.Notifier.ShowWarning(Native.StealthModeService.DisplayName, App.Current.T("L_GuideOpenFailed"));
+            return;
+        }
         if (uri.Scheme == "buddy" && uri.Host == "settings")
         {
             var setting = SettingsCatalog.Resolve(Uri.UnescapeDataString(uri.AbsolutePath.Trim('/')));

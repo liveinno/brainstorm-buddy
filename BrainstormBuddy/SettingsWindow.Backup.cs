@@ -43,6 +43,7 @@ public partial class SettingsWindow
         BackupCreateBtn.IsEnabled = false;
         BackupValidateBtn.IsEnabled = false;
         BackupRestoreBtn.IsEnabled = false;
+        BackupBrowseBtn.IsEnabled = false;
         return true;
     }
 
@@ -55,6 +56,7 @@ public partial class SettingsWindow
         BackupCreateBtn.IsEnabled = true;
         BackupValidateBtn.IsEnabled = true;
         BackupRestoreBtn.IsEnabled = true;
+        BackupBrowseBtn.IsEnabled = true;
     }
 
     private void OnBackupProgress(ArchiveProgress p)
@@ -117,6 +119,9 @@ public partial class SettingsWindow
                 Filter = Bak("L_Bak_Filter"),
                 DefaultExt = ".bbpack",
                 AddExtension = true,
+                // Архивы по умолчанию — Документы\BrainstormBuddy (там же их
+                // ищет диалог восстановления).
+                InitialDirectory = App.Current.DefaultExportDir,
                 FileName = "BrainstormBuddy-" + DateTime.Now.ToString("yyyyMMdd-HHmm") + ".bbpack",
             };
             if (dlg.ShowDialog(this) != true) return;
@@ -210,40 +215,34 @@ public partial class SettingsWindow
     private async void OnValidateBackup(object sender, RoutedEventArgs e)
     {
         var password = BackupRestorePasswordBox.Password;
+        var archivePath = ResolveArchivePath();
+        if (archivePath == null) return;
+        if (string.IsNullOrEmpty(password))
+        {
+            ShowBackupStatus(Bak("L_Bak_PasswordEmpty"), ok: false);
+            BackupRestorePasswordBox.Focus();
+            return;
+        }
+
+        if (!BeginBackupOp()) return;
         try
         {
-            if (string.IsNullOrEmpty(password))
-            {
-                ShowBackupStatus(Bak("L_Bak_PasswordEmpty"), ok: false);
-                return;
-            }
-            var archivePath = PickArchiveFile();
-            if (archivePath == null) return;
-
-            if (!BeginBackupOp()) return;
-            try
-            {
-                var v = await Task.Run(() => PortableArchive.ValidateAsync(
-                    archivePath, password, _backupProgress, _backupCts!.Token));
-                ShowBackupStatus(BackupValidationSummary(v), v.IsValid);
-            }
-            catch (OperationCanceledException)
-            {
-                ShowBackupStatus(Bak("L_Bak_Cancelled"), ok: false);
-            }
-            catch (Exception ex)
-            {
-                ShowBackupStatus(ArchiveFailureText(ArchiveFailureKind.Io, ex.Message), ok: false);
-                App.Current.Logger?.Error("Backup validate failed", ex, "UI");
-            }
-            finally
-            {
-                EndBackupOp();
-            }
+            var v = await Task.Run(() => PortableArchive.ValidateAsync(
+                archivePath, password, _backupProgress, _backupCts!.Token));
+            ShowBackupStatus(BackupValidationSummary(v), v.IsValid);
+        }
+        catch (OperationCanceledException)
+        {
+            ShowBackupStatus(Bak("L_Bak_Cancelled"), ok: false);
+        }
+        catch (Exception ex)
+        {
+            ShowBackupStatus(ArchiveFailureText(ArchiveFailureKind.Io, ex.Message), ok: false);
+            App.Current.Logger?.Error("Backup validate failed", ex, "UI");
         }
         finally
         {
-            BackupRestorePasswordBox.Clear();
+            EndBackupOp();
         }
     }
 
@@ -254,51 +253,58 @@ public partial class SettingsWindow
 
     private async void OnRestoreBackup(object sender, RoutedEventArgs e)
     {
-        var password = BackupRestorePasswordBox.Password;
         try
         {
+            // Порядок пользователя: сначала архив (поле карточки или «Обзор»),
+            // затем пароль — оба читаются один раз, повторного выбора нет.
+            var archivePath = ResolveArchivePath();
+            if (archivePath == null) return;
+
+            var password = BackupRestorePasswordBox.Password;
             if (string.IsNullOrEmpty(password))
             {
                 ShowBackupStatus(Bak("L_Bak_PasswordEmpty"), ok: false);
+                BackupRestorePasswordBox.Focus();
                 return;
             }
-            var archivePath = PickArchiveFile();
-            if (archivePath == null) return;
+
+            // Архив внутри живого профиля погиб бы вместе с ним: swap при
+            // отложенном восстановлении переименовывает каталог профиля в
+            // резервную копию, а маркер продолжает ссылаться на старый путь.
+            // Отсекаем ДО дорогой проверки архива.
+            var profileFull = Path.GetFullPath(App.Current.AppDataDir)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var archiveFull = Path.GetFullPath(archivePath);
+            if (archiveFull.StartsWith(profileFull + Path.DirectorySeparatorChar,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                ShowBackupStatus(Bak("L_Bak_ArchiveInsideProfile"), ok: false);
+                return;
+            }
+
+            // Путь мог быть введён вручную — проверяем файл до PBKDF2.
+            if (!File.Exists(archiveFull))
+            {
+                ShowBackupStatus(Bak("L_Bak_MissingFile"), ok: false);
+                return;
+            }
 
             if (!BeginBackupOp()) return;
             try
             {
                 // Сначала проверяем архив целиком — пользователь видит состав
-                // и предупреждения до выбора папки назначения.
+                // и предупреждения до подтверждения замены профиля.
                 var v = await Task.Run(() => PortableArchive.ValidateAsync(
                     archivePath, password, _backupProgress, _backupCts!.Token));
                 var summary = BackupValidationSummary(v);
                 ShowBackupStatus(summary, v.IsValid);
                 if (!v.IsValid) return;
 
-                var dest = PickRestoreDestination();
-                if (dest == null)
-                {
-                    ShowBackupStatus(Bak("L_Bak_Cancelled"), ok: false);
-                    return;
-                }
-                // Restore в ТЕКУЩИЙ профиль: заменить нельзя, пока приложение
-                // держит stores — планируем отложенное восстановление при
-                // следующем запуске (до открытия хранилищ).
-                var destFull = Path.GetFullPath(dest)
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                var profileFull = Path.GetFullPath(App.Current.AppDataDir)
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                var deferred = string.Equals(destFull, profileFull,
-                    StringComparison.OrdinalIgnoreCase);
-                if (!deferred && !IsRestoreDestAllowed(dest))
-                {
-                    ShowBackupStatus(Bak("L_Bak_InvalidDest"), ok: false);
-                    return;
-                }
+                // Единственное подтверждение: текст прямо говорит о замене
+                // текущего профиля, сохранении резервной копии и перезапуске.
                 var notes = ComponentNotes(v.Components);
                 var confirm = string.Format(Bak("L_Bak_ConfirmRestoreFmt"),
-                    v.Manifest!.Entries.Count, dest, notes);
+                    v.Manifest!.Entries.Count, profileFull, notes);
                 if (AppMessageBox.Show(this, confirm, Bak("L_Bak_RestoreTitle"),
                         MessageBoxButton.OKCancel, MessageBoxImage.Warning)
                     != MessageBoxResult.OK)
@@ -306,46 +312,35 @@ public partial class SettingsWindow
                     ShowBackupStatus(Bak("L_Bak_Cancelled"), ok: false);
                     return;
                 }
-                if (deferred)
+
+                // Restore идёт ТОЛЬКО в текущий профиль: заменить его нельзя,
+                // пока приложение держит stores — планируем восстановление
+                // при следующем запуске (до открытия хранилищ) и перезапускаемся.
+                // Сторож ждёт смерти процесса (single-instance mutex живёт до
+                // конца OnExit) и поднимает приложение заново; без сторожа
+                // маркер всё равно записан — остаётся ручной перезапуск.
+                DeferredProfileRestore.Schedule(archivePath, profileFull, password);
+                if (DeferredProfileRestore.SpawnRestartWatchdog(
+                        log: msg => App.Current.Logger?.Warn(msg, "UI"),
+                        destinationProfile: profileFull))
                 {
-                    DeferredProfileRestore.Schedule(archivePath, dest, password);
-                    ShowBackupStatus(Bak("L_Bak_Scheduled"), ok: true);
-                    AppMessageBox.Show(this, Bak("L_Bak_RestartHint"),
-                        Bak("L_Bak_RestoreTitle"), MessageBoxButton.OK,
-                        MessageBoxImage.Information);
+                    App.Current.Logger?.Info(
+                        "Profile restore scheduled — restarting to apply", "UI");
+                    System.Windows.Application.Current.Shutdown();
                     return;
                 }
-                // StoresClosed: swap в ЧУЖОЙ каталог не трогает открытые
-                // файлы нашего профиля; IsRestoreDestAllowed отсекает любое
-                // пересечение с AppDataDir.
-                var r = await Task.Run(() => PortableArchive.RestoreAsync(
-                    archivePath, password, dest,
-                    new ArchiveRestoreOptions { StoresClosed = true },
-                    _backupProgress, _backupCts!.Token));
-                if (r.Restored)
-                {
-                    var backupNote = !string.IsNullOrEmpty(r.BackupDirectory)
-                        ? Environment.NewLine
-                          + string.Format(Bak("L_Bak_BackupKeptFmt"), r.BackupDirectory)
-                        : string.Empty;
-                    var warnings = r.Warnings.Count == 0 ? string.Empty
-                        : Environment.NewLine + string.Join(Environment.NewLine, r.Warnings);
-                    ShowBackupStatus(string.Format(Bak("L_Bak_RestoreDoneFmt"),
-                        r.Manifest?.Entries.Count ?? 0, r.DestinationProfile,
-                        backupNote, Bak("L_Bak_ExternalHint")) + warnings, ok: true);
-                    App.Current.Logger?.Info(
-                        $"Backup restored into {r.DestinationProfile}", "UI");
-                }
-                else
-                {
-                    ShowBackupStatus(ArchiveFailureText(r.Failure, r.Error), ok: false);
-                    App.Current.Logger?.Warn(
-                        $"Backup restore failed: {r.Failure}", "UI");
-                }
+                App.Current.Logger?.Warn(
+                    "Restart watchdog unavailable — user must relaunch manually", "UI");
+                ShowBackupStatus(Bak("L_Bak_Scheduled"), ok: true);
             }
             catch (OperationCanceledException)
             {
                 ShowBackupStatus(Bak("L_Bak_Cancelled"), ok: false);
+            }
+            catch (PortableArchiveException ex)
+            {
+                ShowBackupStatus(ArchiveFailureText(ex.Kind, ex.Message), ok: false);
+                App.Current.Logger?.Error("Backup restore failed", ex, "UI");
             }
             catch (Exception ex)
             {
@@ -364,62 +359,39 @@ public partial class SettingsWindow
     }
 
     // ------------------------------------------------------------------
-    // Диалоги и guard'ы
+    // Выбор архива
     // ------------------------------------------------------------------
 
-    private string? PickArchiveFile()
+    /// <summary>Кнопка «Обзор»: выбранный файл остаётся в поле — Restore не спрашивает его снова.</summary>
+    private void OnBrowseArchive(object sender, RoutedEventArgs e)
+        => PickArchiveFileIntoField();
+
+    /// <summary>
+    /// Путь архива из поля карточки; при пустом поле — диалог выбора с
+    /// записью результата обратно (второй раз файл не спрашиваем).
+    /// </summary>
+    private string? ResolveArchivePath()
+    {
+        var typed = BackupArchivePathBox.Text.Trim().Trim('"');
+        if (typed.Length > 0) return typed;
+        return PickArchiveFileIntoField();
+    }
+
+    private string? PickArchiveFileIntoField()
     {
         var dlg = new Microsoft.Win32.OpenFileDialog
         {
             Title = Bak("L_Bak_RestoreTitle"),
             Filter = Bak("L_Bak_Filter"),
             CheckFileExists = true,
+            // Архивы кладутся рядом с экспортами — Документы\BrainstormBuddy.
+            InitialDirectory = App.Current.DefaultExportDir,
         };
-        return dlg.ShowDialog(this) == true ? dlg.FileName : null;
+        if (dlg.ShowDialog(this) != true) return null;
+        BackupArchivePathBox.Text = dlg.FileName;
+        return dlg.FileName;
     }
 
-    private string? PickRestoreDestination()
-    {
-        using var dlg = new System.Windows.Forms.FolderBrowserDialog
-        {
-            Description = Bak("L_Bak_PickDestTitle"),
-            UseDescriptionForTitle = true,
-            ShowNewFolderButton = true,
-        };
-        // Стартуем в родителе профиля: удобнее всего выбрать соседнюю
-        // пустую папку (внутрь самого профиля restore не пустит guard).
-        var parent = Path.GetDirectoryName(
-            Path.GetFullPath(App.Current.AppDataDir));
-        if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent))
-            dlg.SelectedPath = parent;
-        return dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK
-            ? dlg.SelectedPath
-            : null;
-    }
-
-    /// <summary>
-    /// Restore идёт ТОЛЬКО в отдельный каталог, не пересекающийся с живым
-    /// профилем: destination не может быть самим AppDataDir (swap при живых
-    /// stores опасен), его предком (переименует каталог, внутри которого
-    /// лежит профиль) или потомком (новые файлы внутри данных, которые
-    /// используются прямо сейчас).
-    /// </summary>
-    private static bool IsRestoreDestAllowed(string dest)
-    {
-        var full = Path.GetFullPath(dest)
-            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        var profile = Path.GetFullPath(App.Current.AppDataDir)
-            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        if (string.Equals(full, profile, StringComparison.OrdinalIgnoreCase))
-            return false;
-        if (profile.StartsWith(full + Path.DirectorySeparatorChar,
-                StringComparison.OrdinalIgnoreCase))
-            return false;
-        if (full.StartsWith(profile + Path.DirectorySeparatorChar,
-                StringComparison.OrdinalIgnoreCase))
-            return false;
-        return true;
-    }
 
     // ------------------------------------------------------------------
     // Внешние пути архива (живут вне %APPDATA%\BrainstormBuddy)
@@ -517,17 +489,29 @@ public partial class SettingsWindow
     /// <summary>Человекочитаемая причина ArchiveFailureKind + деталь (без секретов).</summary>
     private string ArchiveFailureText(ArchiveFailureKind kind, string? detail)
     {
-        var key = kind switch
+        string text;
+        if (kind == ArchiveFailureKind.Locked)
         {
-            ArchiveFailureKind.WrongPassword => "L_Bak_Fail_WrongPassword",
-            ArchiveFailureKind.Corrupt => "L_Bak_Fail_Corrupt",
-            ArchiveFailureKind.InvalidFormat => "L_Bak_Fail_InvalidFormat",
-            ArchiveFailureKind.Traversal => "L_Bak_Fail_Traversal",
-            ArchiveFailureKind.MissingRequiredSource => "L_Bak_Fail_MissingSource",
-            ArchiveFailureKind.LifecycleNotClosed => "L_Bak_Fail_Lifecycle",
-            _ => "L_Bak_Fail_Io",
-        };
-        var text = Bak(key);
+            // Новый kind — строки в Strings.* не добавляем (общий ресурс):
+            // текст живёт только здесь.
+            text = UiText.Tr(
+                "Каталог профиля занят: запущенная копия Buddy или другая программа держит его файлы. Закройте их и повторите.",
+                "The profile folder is in use: a running Buddy copy or another program is holding its files. Close them and retry.");
+        }
+        else
+        {
+            var key = kind switch
+            {
+                ArchiveFailureKind.WrongPassword => "L_Bak_Fail_WrongPassword",
+                ArchiveFailureKind.Corrupt => "L_Bak_Fail_Corrupt",
+                ArchiveFailureKind.InvalidFormat => "L_Bak_Fail_InvalidFormat",
+                ArchiveFailureKind.Traversal => "L_Bak_Fail_Traversal",
+                ArchiveFailureKind.MissingRequiredSource => "L_Bak_Fail_MissingSource",
+                ArchiveFailureKind.LifecycleNotClosed => "L_Bak_Fail_Lifecycle",
+                _ => "L_Bak_Fail_Io",
+            };
+            text = Bak(key);
+        }
         if (!string.IsNullOrWhiteSpace(detail)) text += " " + detail;
         return text;
     }

@@ -49,6 +49,21 @@ public sealed class NemotronDiarizer : IStreamingSpeakerDiarizer
     private readonly Task _worker;
     private readonly SemaphoreSlim _gate = new(1, 1); // сериализация всех вызовов в нативный стрим
     private readonly HashSet<string> _seenSpeakers = new();
+    // ---- Soft-attribution (2.77.7) -----------------------------------------
+    // Нативный гистерезис (onset ~0.641) отвергает реальный, но слабый сигнал
+    // спикера: argmax-голосование сети есть, кандидат-спан не открывается, и
+    // диапазон уходит чужой метке. Поверх сегментов читаем per-frame probs и
+    // атрибутируем только устойчивые (>= SoftRunMinSec) и недиффузные
+    // (>= SoftRunMinMeanProb) участки, НЕ покрытые сегментами. Пороги — наши
+    // параметры обвязки, не ретюнинг нативного onset: модель уже проголосовала,
+    // мы проверяем устойчивость. Значения консервативны: короткие импульсы и
+    // размазанный шум без явного argmax-победителя по-прежнему отсекаются.
+    internal const double SoftRunMinSec = 0.50;
+    internal const double SoftRunMinMeanProb = 0.40;
+    // Покрытие сегментами >= FullCoverageRatio — probs не запрашиваем вообще
+    // (быстрый путь обычного диалога, без лишних копий таймлайна).
+    private const double FullCoverageRatio = 0.98;
+    private float[]? _probsBuf; // grow-only буфер под frame_probs (переиспользуется)
 
     private IntPtr _stream;
     private int _pushRate;            // rate первого push за жизнь объекта (0 = ещё нет)
@@ -345,13 +360,26 @@ public sealed class NemotronDiarizer : IStreamingSpeakerDiarizer
     private SpeakerIdentificationResult? DominantSpeaker(double onsetSec, double endSec,
         long onsetSample, long endSample, int streamRate)
     {
+        using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Diarizer);
         var segments = FetchSegmentsLocked();
-        var hit = SpeakerSegmentMapper.BestOverlapSpeaker(segments, onsetSec, endSec);
+        // Soft-слой: только если сегменты не покрывают диапазон почти целиком.
+        // Покрытое сегментами остаётся за нативной уверенностью; открытые части
+        // достаются устойчивому argmax-голосованию (sub-threshold спикеры).
+        var softRuns = Array.Empty<SpeakerSegmentMapper.SoftArgmaxRun>();
+        if (CoveredFraction(segments, onsetSec, endSec) < FullCoverageRatio)
+        {
+            var view = FetchFrameProbsLocked();
+            if (view is { } v)
+                softRuns = SpeakerSegmentMapper.SoftArgmaxRuns(
+                    v.Buf.AsSpan(0, v.Floats), v.Speakers, v.Base, v.SecPerFrame,
+                    onsetSec, endSec, SoftRunMinSec, SoftRunMinMeanProb);
+        }
+        var hit = SpeakerSegmentMapper.BestOverlapSpeaker(segments, softRuns, onsetSec, endSec);
         if (hit == null)
             return null;
 
         SpeakerTurnSpan[]? spans = null;
-        var subs = SpeakerSegmentMapper.SpeakerSpans(segments, onsetSec, endSec);
+        var subs = SpeakerSegmentMapper.SpeakerSpans(segments, softRuns, onsetSec, endSec);
         if (subs is { Length: > 0 })
         {
             var list = new List<SpeakerTurnSpan>(subs.Length);
@@ -371,6 +399,60 @@ public sealed class NemotronDiarizer : IStreamingSpeakerDiarizer
         var speakerId = $"S{hit.Value.Speaker}";
         var isNew = _seenSpeakers.Add(speakerId);
         return new SpeakerIdentificationResult(speakerId, hit.Value.Coverage, isNew, spans);
+    }
+
+    // Доля [onsetSec,endSec), покрытая сегментами (union, без двойного счёта).
+    private static double CoveredFraction(NemoDiarSegment[] segments, double onsetSec, double endSec)
+    {
+        var span = endSec - onsetSec;
+        if (span <= 0)
+            return 0;
+        var cuts = new List<(double S, double E)>();
+        foreach (var s in segments)
+        {
+            var cs = Math.Max(s.StartTime, onsetSec);
+            var ce = Math.Min(s.EndTime, endSec);
+            if (ce > cs)
+                cuts.Add((cs, ce));
+        }
+        if (cuts.Count == 0)
+            return 0;
+        cuts.Sort((x, y) => x.S.CompareTo(y.S));
+        var free = 0.0;
+        var cursor = onsetSec;
+        foreach (var (cs, ce) in cuts)
+        {
+            if (cs > cursor)
+                free += cs - cursor;
+            cursor = Math.Max(cursor, ce);
+        }
+        free += Math.Max(0.0, endSec - cursor);
+        return Math.Max(0.0, 1.0 - Math.Min(1.0, free / span));
+    }
+
+    // Снимок per-frame вероятностей текущего стрима (whole-timeline getter —
+    // буфер grow-only, вызов O(длина стрима) по памяти, только под _gate и
+    // только при неполном покрытии сегментами).
+    private (float[] Buf, int Floats, long Base, int Speakers, double SecPerFrame)? FetchFrameProbsLocked()
+    {
+        var nSpk = NemoSpeechNative.nemo_speech_diar_num_speakers(_model);
+        var spf = NemoSpeechNative.nemo_speech_diar_seconds_per_frame(_model);
+        var frames = NemoSpeechNative.nemo_speech_diar_frame_count(_stream);
+        var probsBase = NemoSpeechNative.nemo_speech_diar_frame_probs_start(_stream);
+        if (nSpk <= 0 || spf <= 0 || frames <= probsBase)
+            return null;
+        var need = checked((frames - probsBase) * nSpk);
+        if (need <= 0 || need > int.MaxValue)
+            return null;
+        if (_probsBuf == null || _probsBuf.Length < need)
+            _probsBuf = new float[need];
+        var st = NemoSpeechNative.nemo_speech_diar_frame_probs(_stream, _probsBuf, (nuint)need);
+        if (st != NemoStatus.Ok)
+        {
+            _logger?.Warn($"Nemotron frame_probs failed: {st} {NemoSpeechNative.LastErrorString()}", LogCategory);
+            return null;
+        }
+        return (_probsBuf, (int)need, probsBase, nSpk, spf);
     }
 
     // Все сегменты текущего стрима (two-call: count -> буфер). Под _gate.
@@ -640,13 +722,12 @@ public sealed class NemotronDiarizer : IStreamingSpeakerDiarizer
 
     private void PushLocked(in PushItem item)
     {
-        var sw = Stopwatch.StartNew();
+        using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Diarizer, item.Samples.LongLength * sizeof(float));
         var st = NemoSpeechNative.nemo_speech_diar_stream_push_f32(
             _stream, item.Samples, (nuint)item.Samples.Length, _pushRate);
         if (st == NemoStatus.Ok)
         {
             _pushedSamples += item.Samples.Length;
-            _logger?.Debug($"diar_push_ms={sw.ElapsedMilliseconds} n={item.Samples.Length} pushed_s={_pushedSamples / (double)_pushRate:F1}", LogCategory);
         }
         else
         {

@@ -74,7 +74,7 @@
     <sys:String x:Key="L_CM_CopyAnswer">Копировать ответ</sys:String>
     <sys:String x:Key="L_CM_Expand">Ответить расширенно</sys:String>
     <sys:String x:Key="L_CM_ClearExpanded">Сбросить расширенный ответ</sys:String>
-    <sys:String x:Key="L_CM_Focus">Фокус на этой паре</sys:String>
+    <sys:String x:Key="L_CM_Focus">Учитывать эту пару в следующих вопросах чата</sys:String>
     <sys:String x:Key="L_CM_ClearFocus">Снять фокус со всех</sys:String>
 
     <!-- Статусы (из кода) -->
@@ -85,10 +85,36 @@
 
     <!-- Настройки: сайдбар -->
     <sys:String x:Key="L_Tab_Api">API</sys:String>
-    <sys:String x:Key="L_Tab_Llm">LLM</sys:String>
+    <sys:String x:Key="L_Tab_Prompts">Промпты</sys:String>
     <sys:String x:Key="L_Tab_Audio">Аудио</sys:String>
     <sys:String x:Key="L_Tab_LocalStt">Распознавание речи (STT)</sys:String>
-    <sys:String x:Key="L_Tab_Overlay">Оверлей</sys:String>
+    <sys:String x:Key="L_Tab_Overlay">Главное окно</sys:String>
+    <sys:String x:Key="L_Tab_OverlayAccess">_Главное окно</sys:String>
+    <sys:String x:Key="L_Tab_Limits">Лимиты</sys:String>
+    <sys:String x:Key="L_Tab_LimitsAccess">_Лимиты</sys:String>
+    <sys:String x:Key="L_Tab_TaskManager">Диспетчер задач</sys:String>
+    <sys:String x:Key="L_Tab_TaskManagerAccess">Диспетчер _задач</sys:String>
+    <sys:String x:Key="L_Tab_TaskManagerHint">Просмотр задач и их состояния.</sys:String>
+    <sys:String x:Key="L_Tab_Permissions">Разрешения</sys:String>
+    <sys:String x:Key="L_Permission_Intro">Выберите, какие действия Buddy может выполнять. Для главного чата и Omni можно задать отдельные правила.</sys:String>
+    <sys:String x:Key="L_MainChatAllTools">Разрешить все инструменты главного чата</sys:String>
+    <sys:String x:Key="L_MainChatAllToolsHint">Buddy пропускает обычные запросы разрешения только в главном чате, даже после чтения внешних данных. Явные запреты и обязательные подтверждения сохраняются. Флажок не включает отключённые функции и не расширяет доступ, например к папкам. После чтения недоверенных данных Buddy блокирует чувствительные действия без отдельного разрешения, а не запрашивает подтверждение.</sys:String>
+    <sys:String x:Key="L_MainChatAllToolsRollback">Флажок меняете только вы. Сохранённые правила не меняются. Нажмите «Сохранить», чтобы применить настройку. Чтобы вернуться к сохранённым правилам, снимите флажок и снова нажмите «Сохранить». Перезапуск не нужен.</sys:String>
+    <sys:String x:Key="L_ExternalDataShortcuts">Разрешить отправку текста, прокрутку и ввод поискового запроса после чтения внешних данных</sys:String>
+    <sys:String x:Key="L_ExternalDataShortcutsHint">Если политика разрешает действие, Buddy может листать страницы, переходить по веб-адресам и отправлять текст или снимок вкладки из текущего запроса в личный Telegram администратора. Это не разрешает отправку произвольного файла или рабочего стола. Если включены оба флажка, чувствительное действие Omni после чтения страницы будет остановлено без повторных карточек.</sys:String>
+    <sys:String x:Key="L_Tour_MainPermission">Здесь задаётся базовое правило главного чата. Флажок «Разрешить все инструменты главного чата» выше снимает обычные запросы разрешения, но не меняет это правило и не снимает действующие запреты.</sys:String>
+    <sys:String x:Key="L_Tour_VoicePermission">Это правило для инструментов голосового помощника Omni. Оно не меняет разрешения главного чата. Обязательные проверки безопасности сохраняются.</sys:String>
+    <sys:String x:Key="L_Tour_OsPermission">Этот переключатель разрешает запуск программ и системных команд. Если запуск не нужен, оставьте его выключенным. Правила инструментов и текущего пространства продолжают действовать.</sys:String>
+    <sys:String x:Key="L_ToolApproveAlways">Разрешать всегда</sys:String>
+    <sys:String x:Key="L_ToolApproveAlwaysTip">Разрешает этому помощнику использовать этот инструмент. Отменить можно в разделе «Разрешения».</sys:String>
+    <sys:String x:Key="L_ToolApproveReasonAsk">В настройках этого действия выбрано «Спрашивать каждый раз».</sys:String>
+    <sys:String x:Key="L_ToolApproveReasonSpace">Текущее пространство требует подтверждения этого действия.</sys:String>
+    <sys:String x:Key="L_ToolApproveReasonUntrusted">Помощник использовал внешние данные. Для этого действия нужно отдельное подтверждение.</sys:String>
+    <sys:String x:Key="L_AssistantSettings">Разрешить помощнику менять настройки по моей просьбе</sys:String>
+    <sys:String x:Key="L_AssistantSettingsHint">Buddy может менять поддерживаемые настройки, например тему. Ключи доступа и разрешения меняете только вы.</sys:String>
+    <sys:String x:Key="L_FirstChatWelcome">Привет! Я Buddy. Могу объяснить, как пользоваться чатом, встречами и голосовым режимом, и дать ссылку прямо на нужную настройку. Если разрешите, я смогу по вашей просьбе менять настройки — например, включить караоке. [Разрешения помощника](buddy://settings/permissions.assistantsettings)</sys:String>
+    <sys:String x:Key="L_FirstChatGuide">Руководство пользователя</sys:String>
+    <sys:String x:Key="L_GuideOpenFailed">Не удалось открыть руководство. Проверьте, установлен ли PDF-файл и есть ли приложение для его просмотра.</sys:String>
     <sys:String x:Key="L_Tab_Karaoke">Караоке</sys:String>
     <sys:String x:Key="L_Tab_Hotkeys">Горячие клавиши</sys:String>
     <sys:String x:Key="L_Tab_About">О приложении</sys:String>
@@ -140,19 +166,30 @@
     <sys:String x:Key="L_Mcp_Hint">Входящие и исходящие MCP-подключения: агенты, каналы, права и инструменты чата.</sys:String>
     <sys:String x:Key="L_Mcp_ChatLimitsTitle">Лимиты цикла инструментов чата</sys:String>
     <sys:String x:Key="L_Mcp_ChatMaxSteps">Шагов максимум</sys:String>
-    <sys:String x:Key="L_Mcp_ChatMaxStepsHint">Вызовов инструментов за один ответ. 0 = без лимита. Дефолт 24.</sys:String>
+    <sys:String x:Key="L_Mcp_ChatMaxStepsAccess">Шагов _максимум</sys:String>
+    <sys:String x:Key="L_Mcp_ChatMaxStepsHint">Число вызовов инструментов за один ответ. 0 — без лимита. Для новых профилей: 99.</sys:String>
     <sys:String x:Key="L_Mcp_ChatMaxActiveSeconds">Активных секунд</sys:String>
-    <sys:String x:Key="L_Mcp_ChatMaxActiveSecondsHint">Активное время цикла инструментов; паузы и ожидание карточки не считаются. 0 = без лимита. Дефолт 300 (5 мин).</sys:String>
+    <sys:String x:Key="L_Mcp_ChatMaxActiveSecondsAccess">_Активных секунд</sys:String>
+    <sys:String x:Key="L_Mcp_ChatMaxActiveSecondsHint">Время работы инструментов без пауз и ожидания подтверждения. 0 — без лимита. Для новых профилей: 1200 секунд (20 минут).</sys:String>
     <sys:String x:Key="L_Mcp_ChatMaxTokens">Токенов максимум</sys:String>
-    <sys:String x:Key="L_Mcp_ChatMaxTokensHint">Суммарные токены цикла за ответ (контекст пересылается на каждом шаге). 0 = без лимита. Дефолт 2 000 000.</sys:String>
+    <sys:String x:Key="L_Mcp_ChatMaxTokensAccess">_Токенов максимум</sys:String>
+    <sys:String x:Key="L_Mcp_ChatMaxTokensHint">Суммарное число токенов за ответ. Контекст отправляется на каждом шаге. 0 — без лимита. Для новых профилей: 10 000 000.</sys:String>
     <sys:String x:Key="L_Mcp_ChatLimitsHint">Бюджет цикла инструментов за один ответ чата. 0 в любом поле = без лимита.</sys:String>
     <!-- Настройки: заголовки страниц (волна 03) -->
     <sys:String x:Key="L_SetPt_Api">Подключение к LLM</sys:String>
-    <sys:String x:Key="L_SetPt_Llm">Промпты и ответы</sys:String>
+    <sys:String x:Key="L_SetPt_Llm">Промпты</sys:String>
+    <sys:String x:Key="L_SetPt_CoreSystemPrompt">Основной системный промпт (действует во всех режимах)</sys:String>
+    <sys:String x:Key="L_SetPt_CoreSystemPromptHint">Этот блок добавляется к каждому запросу независимо от выбранного пресета и режима (чат, цели, голосовая Omni): идентичность Buddy и базовые правила работы с инструментами, веб-поиском, браузером и файлами. Поле показывает встроенный текст — отредактируйте его, чтобы изменить поведение во всех режимах; сброс возвращает исходный вариант.</sys:String>
+    <sys:String x:Key="L_SetPt_CoreSystemPromptReset">Сбросить к встроенному</sys:String>
+    <sys:String x:Key="L_SetPt_ToolsPromptPreview">Системный промпт инструментов и возможностей (текущий вид)</sys:String>
+    <sys:String x:Key="L_SetPt_ToolsPromptAddendum">Дополнение к промпту инструментов (необязательно)</sys:String>
+    <sys:String x:Key="L_SetPt_ToolsPromptAddendumHint">Текст дополнения встаёт следом за автоматическим списком «Доступные инструменты» в каждом запросе — например, свои правила вызова. Состав списка меняется на вкладке «Разрешения».</sys:String>
+    <sys:String x:Key="L_SetPt_ToolsPreviewUnavailable">Каталог инструментов ещё не инициализирован — предпросмотр появится после запуска Buddy.</sys:String>
     <sys:String x:Key="L_SetPt_Audio">Аудио</sys:String>
     <sys:String x:Key="L_SetPt_File">Транскрибация файлов</sys:String>
     <sys:String x:Key="L_SetPt_Stt">Распознавание речи</sys:String>
-    <sys:String x:Key="L_SetPt_Overlay">Оверлей</sys:String>
+    <sys:String x:Key="L_SetPt_Overlay">Главное окно</sys:String>
+    <sys:String x:Key="L_SetMain_ChatTitle">Поведение чата</sys:String>
     <sys:String x:Key="L_SetPt_Karaoke">Караоке</sys:String>
     <sys:String x:Key="L_SetPt_Hotkeys">Горячие клавиши</sys:String>
     <sys:String x:Key="L_SetPt_Profile">Резюме</sys:String>
@@ -172,6 +209,44 @@
     <sys:String x:Key="L_SetSearch_BackupRestore">Восстановить из архива</sys:String>
     <sys:String x:Key="L_SetSearch_BackupSection">Резервная копия и перенос</sys:String>
     <sys:String x:Key="L_SetSearch_BackupDescription">Перенос пользовательских данных между устройствами.</sys:String>
+    <sys:String x:Key="L_SetNav_Unavailable">Параметр недоступен в текущем режиме.</sys:String>
+    <sys:String x:Key="L_SetNav_ListEmpty">Выберите или добавьте элемент списка, чтобы изменить его настройки.</sys:String>
+    <sys:String x:Key="L_SetNav_RepeatedEditor">Измените нужную строку в этом разделе. Ссылка не выбирает строку.</sys:String>
+    <sys:String x:Key="L_SetNav_CustomProvider">Выберите или добавьте своего провайдера, чтобы открыть редактор.</sys:String>
+    <sys:String x:Key="L_SetNav_CustomProviderUrl">Адрес своего провайдера</sys:String>
+    <sys:String x:Key="L_SetNav_ProviderReasoning">Выбранный провайдер не показывает эту настройку рассуждений.</sys:String>
+    <sys:String x:Key="L_SetNav_ApiKey">Ключ API главного чата</sys:String>
+    <sys:String x:Key="L_SetNav_ManualEndpoint">Параметр доступен в ручном режиме нарезки аудио.</sys:String>
+    <sys:String x:Key="L_SetNav_RmsAuto">Ползунок RMS недоступен при включённой автокалибровке порога.</sys:String>
+    <sys:String x:Key="L_SetNav_Gigaam">Параметр доступен при выборе GigaAM.</sys:String>
+    <sys:String x:Key="L_SetNav_GigaamGpu">Видеокарта для GigaAM</sys:String>
+    <sys:String x:Key="L_SetNav_Whisper">Параметр доступен при выборе Whisper.</sys:String>
+    <sys:String x:Key="L_SetNav_WhisperGpu">Видеокарта для Whisper</sys:String>
+    <sys:String x:Key="L_SetNav_WhisperAccel">Настройки ускорения Whisper доступны при наличии совместимого модуля.</sys:String>
+    <sys:String x:Key="L_SetNav_RemoteStt">Параметр доступен для удалённого распознавания речи.</sys:String>
+    <sys:String x:Key="L_SetNav_SttCompat">Параметр доступен для Docker и удалённого распознавания речи.</sys:String>
+    <sys:String x:Key="L_SetNav_Diarization">Включите разделение говорящих, чтобы выбрать движок.</sys:String>
+    <sys:String x:Key="L_SetNav_CloudVoice">Параметр доступен в облачном режиме Omni.</sys:String>
+    <sys:String x:Key="L_SetNav_LocalVoice">Параметр доступен в режиме локального каскада.</sys:String>
+    <sys:String x:Key="L_SetNav_SeparateVoiceLlm">Выберите отдельный сервер диалога, чтобы изменить параметр.</sys:String>
+    <sys:String x:Key="L_SetNav_VoiceTtsEngine">Выбранный движок озвучки не поддерживает этот параметр.</sys:String>
+    <sys:String x:Key="L_SetNav_KaraokeFade">Включите затухание истории, чтобы настроить прозрачность старых строк.</sys:String>
+    <sys:String x:Key="L_SetNav_OcrEnabled">Включите распознавание текста с экрана, чтобы изменить параметр.</sys:String>
+    <sys:String x:Key="L_SetNav_SeparateMemory">Выберите отдельную модель памяти, чтобы изменить параметр.</sys:String>
+    <sys:String x:Key="L_SetNav_RemoteEmbeddings">Параметр доступен при использовании удалённых эмбеддингов.</sys:String>
+    <sys:String x:Key="L_SetNav_LocalEmbeddings">Параметр доступен при использовании локальных эмбеддингов.</sys:String>
+    <sys:String x:Key="L_SetNav_MeetingSearch">Включите поиск по прошлым встречам, чтобы настроить время поиска.</sys:String>
+    <sys:String x:Key="L_SetNav_RetentionDays">Выберите свой срок хранения, чтобы указать число дней.</sys:String>
+    <sys:String x:Key="L_SetNav_SkipBrief">Пропускать сводку перед звонком в текстовом чате</sys:String>
+    <sys:String x:Key="L_SetNav_SkipBriefHint">Buddy откроет новый текстовый чат без окна брифа. Запись о встрече всё равно создаётся.</sys:String>
+    <sys:String x:Key="L_SetNav_PinSpace">Закрепить текущее пространство</sys:String>
+    <sys:String x:Key="L_SetNav_PinSpaceHint">Buddy не переключает закреплённое пространство автоматически.</sys:String>
+    <sys:String x:Key="L_SetNav_RoutineTime">Время запуска по расписанию</sys:String>
+    <sys:String x:Key="L_SetNav_RoutineTimed">Параметр доступен для расписаний с заданным временем запуска.</sys:String>
+    <sys:String x:Key="L_SetNav_RoutineOnce">Выберите разовое расписание, чтобы указать дату.</sys:String>
+    <sys:String x:Key="L_SetNav_RoutineInterval">Выберите расписание с интервалом, чтобы указать интервал.</sys:String>
+    <sys:String x:Key="L_SetNav_RoutineWeekdays">Выберите расписание по дням недели, чтобы указать дни.</sys:String>
+    <sys:String x:Key="L_SetNav_RestorePassword">Пароль для восстановления из архива</sys:String>
     <sys:String x:Key="L_Tab_Backup">Резервная копия</sys:String>
     <sys:String x:Key="L_SetPt_Backup">Резервная копия и перенос</sys:String>
 
@@ -186,7 +261,10 @@
     <sys:String x:Key="L_Bak_IncludeLogs">Включить журналы диагностики</sys:String>
     <sys:String x:Key="L_Bak_CreateBtn">Создать резервную копию…</sys:String>
     <sys:String x:Key="L_Bak_RestoreCardTitle">Восстановить из архива</sys:String>
-    <sys:String x:Key="L_Bak_RestoreDesc">Восстановление распаковывает архив в выбранную папку после проверки пароля и целостности. Текущий профиль приложения при работающей программе не затрагивается — выберите отдельную папку, затем задайте для неё переменную BUDDY_DATA_DIR или подмените профиль при закрытом приложении.</sys:String>
+    <sys:String x:Key="L_Bak_RestoreDesc">Выберите файл резервной копии и введите пароль. Buddy проверит архив, перезапустится и восстановит встречи, память и остальные сохранённые данные. Текущие данные останутся в отдельной резервной копии.</sys:String>
+    <sys:String x:Key="L_Bak_ArchiveFile">Файл резервной копии (.bbpack)</sys:String>
+    <sys:String x:Key="L_Bak_Browse">Обзор…</sys:String>
+    <sys:String x:Key="L_Bak_MissingFile">Файл резервной копии не найден. Проверьте путь или выберите файл снова.</sys:String>
     <sys:String x:Key="L_Bak_PasswordRestore">Пароль архива</sys:String>
     <sys:String x:Key="L_Bak_ValidateBtn">Проверить архив…</sys:String>
     <sys:String x:Key="L_Bak_RestoreBtn">Восстановить из архива…</sys:String>
@@ -200,15 +278,10 @@
     <sys:String x:Key="L_Bak_ValidFmt">Архив корректен: {0} файлов, {1}, создан {2:dd.MM.yyyy HH:mm}.{3}</sys:String>
     <sys:String x:Key="L_Bak_ValidTitle">Проверка архива</sys:String>
     <sys:String x:Key="L_Bak_InvalidTitle">Архив не прошёл проверку</sys:String>
-    <sys:String x:Key="L_Bak_PickDestTitle">Выберите папку для восстановления профиля</sys:String>
-    <sys:String x:Key="L_Bak_ConfirmRestoreFmt">Восстановить {0} файлов в:&#x0A;{1}{2}&#x0A;&#x0A;Если папка не пуста, её текущее содержимое сохранится в резервную копию. Продолжить?</sys:String>
+    <sys:String x:Key="L_Bak_ConfirmRestoreFmt">Восстановить файлы ({0}) и перезапустить Buddy?&#x0A;{1}{2}&#x0A;&#x0A;Перед заменой Buddy сохранит резервную копию текущих данных.</sys:String>
     <sys:String x:Key="L_Bak_RestoreTitle">Восстановление профиля</sys:String>
-    <sys:String x:Key="L_Bak_RestoreDoneFmt">Восстановлено {0} файлов в:&#x0A;{1}{2}{3}</sys:String>
     <sys:String x:Key="L_Bak_Scheduled">Восстановление запланировано при следующем запуске — закройте и откройте приложение.</sys:String>
-    <sys:String x:Key="L_Bak_RestartHint">Архив будет применён к текущему профилю при следующем запуске.&#x0A;Закройте приложение и запустите его снова.</sys:String>
-    <sys:String x:Key="L_Bak_ExternalHint">Чтобы запустить BrainstormBuddy с этим профилем, задайте переменную окружения BUDDY_DATA_DIR или скопируйте папку в %APPDATA%\BrainstormBuddy при закрытом приложении.</sys:String>
-    <sys:String x:Key="L_Bak_InvalidDest">Выберите отдельную папку, не пересекающуюся с текущим профилем приложения.</sys:String>
-    <sys:String x:Key="L_Bak_BackupKeptFmt">Прежнее содержимое сохранено: {0}</sys:String>
+    <sys:String x:Key="L_Bak_ArchiveInsideProfile">Архив находится в папке, которую Buddy заменит. Переместите архив, например в «Документы», и выберите его снова.</sys:String>
     <sys:String x:Key="L_Bak_Cancelled">Операция отменена.</sys:String>
     <sys:String x:Key="L_Bak_Failed">Не удалось выполнить операцию.</sys:String>
     <sys:String x:Key="L_Bak_CreateDoneFmt">Архив создан: {0} файлов, {1}.&#x0A;{2}{3}</sys:String>
@@ -241,6 +314,7 @@
     <sys:String x:Key="L_Theme">Тема оформления:</sys:String>
 
     <sys:String x:Key="L_StreamLlm">Стриминг ответа (буквы появляются сразу)</sys:String>
+    <sys:String x:Key="L_StreamLlmAccess">_Стриминг ответа (буквы появляются сразу)</sys:String>
     <sys:String x:Key="L_StreamLlmHint">Показывать ответ LLM по мере генерации; выкл — блок целиком</sys:String>
 
     <sys:String x:Key="L_About_Site">Сайт программы:&#160;</sys:String>
@@ -449,6 +523,11 @@
     <sys:String x:Key="L_Mem_MeetingSearchHint">Перед ответом ищет подходящие фрагменты в журналах прошлых встреч. Если выключено, ответы не используют историю встреч.</sys:String>
     <sys:String x:Key="L_Mem_MeetingSearchTimeout">Таймаут поиска по встречам:</sys:String>
     <sys:String x:Key="L_Mem_MeetingSearchTimeoutHint">Сколько ждать поиск, прежде чем ответить без него. При таймауте точные совпадения по словам сохраняются, может недоставать только смысловых.</sys:String>
+    <sys:String x:Key="L_Mem_MeetingSearchScope">Область поиска по встречам:</sys:String>
+    <sys:String x:Key="L_Mem_ScopeActive">Только текущая сфера / проект (и общие)</sys:String>
+    <sys:String x:Key="L_Mem_ScopeAll">Во всех сферах и проектах (кроме изолированных)</sys:String>
+    <sys:String x:Key="L_Mem_ScopeGlobal">Только Общий чат</sys:String>
+    <sys:String x:Key="L_Mem_MeetingSearchScopeHint">Какие журналы прошлых встреч проверяются перед ответом: только текущего пространства и общего чата, всех пространств и проектов кроме изолированных, либо только Общего чата.</sys:String>
     <sys:String x:Key="L_Mem_RecallMaxTokens">Максимум токенов памяти в контексте:</sys:String>
     <sys:String x:Key="L_Mem_AutoBudget">Бюджет памяти на автоответ:</sys:String>
     <sys:String x:Key="L_Mem_ExtraSearchBudget">Бюджет дополнительного поиска:</sys:String>
@@ -567,6 +646,10 @@
     <sys:String x:Key="L_PB_DeltaNewOpenFmt">Новых открытых пунктов: {0}</sys:String>
     <sys:String x:Key="L_PB_DeltaCarriedFmt">Незакрытых с прошлой встречи: {0}</sys:String>
     <sys:String x:Key="L_PB_SkipForTextChat">Не показывать перед новым текстовым чатом</sys:String>
+    <sys:String x:Key="L_PB_FactIrrelevant">Неактуально</sys:String>
+    <sys:String x:Key="L_PB_TT_FactIrrelevant">Отметить факт неактуальным — он перестанет подмешиваться в ответы</sys:String>
+    <sys:String x:Key="L_PB_FactDelete">Удалить</sys:String>
+    <sys:String x:Key="L_PB_TT_FactDelete">Удалить факт из памяти безвозвратно</sys:String>
     <sys:String x:Key="L_MCS_TabTitle">Пространства и сферы</sys:String>
     <sys:String x:Key="L_MCS_SpaceLabel">Пространство:</sys:String>
     <sys:String x:Key="L_MCS_AutoOrganize">Авто-разложить</sys:String>
@@ -619,8 +702,8 @@
     <sys:String x:Key="L_MCS_ToolWorkMeeting">Рабочая встреча</sys:String>
     <sys:String x:Key="L_MCS_ToolPersonalCopilot">Личный копилот</sys:String>
     <sys:String x:Key="L_MCS_ToolCustom">Личный копилот (свой список)</sys:String>
-    <sys:String x:Key="L_MCS_AllowlistLabel">Tool allowlist (JSON)</sys:String>
-    <sys:String x:Key="L_MCS_AllowlistTt">JSON-список разрешённых инструментов для этого пространства</sys:String>
+    <sys:String x:Key="L_MCS_AllowlistLabel">Правила доступа к инструментам (JSON)</sys:String>
+    <sys:String x:Key="L_MCS_AllowlistTt">Укажите разрешения (allowed_tools), запреты (denied_tools) и действия с обязательным подтверждением (confirm_tools). Флажок разрешения всех инструментов главного чата не отменяет запреты и обязательные подтверждения пространства.</sys:String>
     <sys:String x:Key="L_MCS_PlaybookLabel">Правила пространства (AGENTS.md)</sys:String>
     <sys:String x:Key="L_MCS_PlaybookTt">Markdown-инструкции, попадающие в контекст встреч этого пространства</sys:String>
     <sys:String x:Key="L_MCS_PlaybookImport">Импорт AGENTS.md...</sys:String>
@@ -672,20 +755,38 @@
     <sys:String x:Key="L_Msg_Yes">Да</sys:String>
     <sys:String x:Key="L_Msg_No">Нет</sys:String>
     <sys:String x:Key="L_Msg_Cancel">Отмена</sys:String>
-    <sys:String x:Key="L_Ui_MaxAnswerChars">Лимит длины ответа в оверлее (символов)</sys:String>
-    <sys:String x:Key="L_Ui_MaxAnswerCharsHint">Ответы длиннее лимита обрезаются с многоточием. 0 — без обрезки.</sys:String>
+    <sys:String x:Key="L_Ui_AnswerCollapseLines">Сворачивать длинные ответы после (строк)</sys:String>
+    <sys:String x:Key="L_Ui_AnswerCollapseLinesHint">Ответ длиннее порога показывается свёрнутым — первые N строк и плашка «развернуть весь текст»; клик по ней раскрывает/сворачивает ответ. 0 — не сворачивать, выводить целиком. По умолчанию 100.</sys:String>
     <sys:String x:Key="L_Ui_BubblePadding">Отступы текста внутри пузырей (px)</sys:String>
     <sys:String x:Key="L_Ui_BubblePaddingHint">Внутренние поля вокруг текста вопроса и ответа в оверлее.</sys:String>
-    <sys:String x:Key="L_Answer_Truncated">… ответ обрезан — увеличьте лимит символов</sys:String>
+    <sys:String x:Key="L_Ui_MessageGap">Интервал между сообщениями (px)</sys:String>
+    <sys:String x:Key="L_Ui_MessageGapAccess">Интервал _между сообщениями (px)</sys:String>
+    <sys:String x:Key="L_Ui_MessageGapHint">Вертикальный интервал между сообщениями пользователя и агента. Предпросмотр и чат обновляются сразу.</sys:String>
+    <sys:String x:Key="L_Ui_MessageGapPreviewUser">Ваше сообщение</sys:String>
+    <sys:String x:Key="L_Ui_MessageGapPreviewAgent">Ответ агента</sys:String>
+    <sys:String x:Key="L_Answer_SourceDetailsFmt">Источники ({0})</sys:String>
     <sys:String x:Key="L_Sum_PromptLabel">Промпт резюме встречи</sys:String>
-    <sys:String x:Key="L_Sum_PromptHint">Пусто = встроенный промпт протокола. Поле принимает полный системный промпт.</sys:String>
+    <sys:String x:Key="L_Sum_PromptHint">Поле показывает встроенный промпт протокола — отредактируйте текст, чтобы доработать резюме; кнопка сброса возвращает исходный вариант (совпадение с дефолтом сохраняется как «без переопределения»).</sys:String>
     <sys:String x:Key="L_Sum_PromptReset">Сбросить к значению по умолчанию</sys:String>
     <sys:String x:Key="L_Tex_RememberRulesHint">Правила сохранятся в настройках и будут применяться к следующим извлечениям этого и других файлов.</sys:String>
     <sys:String x:Key="L_Mem_WhenWritesHint">Когда пишется память: LLM сама решает по промпту — явная просьба «запомни …» или долговременный факт (имя, решение, дедлайн) из разговора. Ничего уговаривать не нужно; фоновой записи по расписанию нет. SaveMode ниже — только формат сохранения встречи, не частота записи фактов.</sys:String>
     <!-- ===== Settings window (bug #56) ===== -->
     <sys:String x:Key="L_SetAbout_Desc">Невидимый AI-ассистент для живых звонков, совещаний и интервью. Слушает звук звонка и ваш микрофон, распознаёт речь и подсказывает ответы в прозрачном оверлее поверх всех окон. Умеет читать экран (OCR) и запоминать факты встреч.</sys:String>
-    <sys:String x:Key="L_SetAg_Enable">Включить мульти-агенты</sys:String>
-    <sys:String x:Key="L_SetAg_Scenario">Сценарий:</sys:String>
+    <sys:String x:Key="L_SetAg_Enable">Разрешить специалистам отвечать</sys:String>
+    <sys:String x:Key="L_SetAg_Off">Выключено. Поставьте галочку, чтобы выбранные роли могли отвечать. Запрос расходует токены, даже если роль молчит.</sys:String>
+    <sys:String x:Key="L_SetAg_On">Включено. Запрос к каждой отмеченной роли расходует токены, даже если роль молчит.</sys:String>
+    <sys:String x:Key="L_SetAg_Help">Выберите сценарий и отметьте нужные роли. Новые роли выключены. Нажмите «Сохранить», чтобы запомнить выбор.</sys:String>
+    <sys:String x:Key="L_SetAg_Scope">Специалисты получают только текст. У специалистов нет инструментов и прав основного помощника.</sys:String>
+    <sys:String x:Key="L_SetAg_Scenario">Сценарий специалистов:</sys:String>
+    <sys:String x:Key="L_SetAg_Roles">Роли в этом сценарии</sys:String>
+    <sys:String x:Key="L_SetAg_AddHint">Новая роль выключена. Добавьте инструкцию и отметьте готовую роль.</sys:String>
+    <sys:String x:Key="L_Agent_Add">Добавить специалиста</sys:String>
+    <sys:String x:Key="L_Agent_Edit">Настроить роль</sys:String>
+    <sys:String x:Key="L_Agent_Name">Название</sys:String>
+    <sys:String x:Key="L_Agent_When">Когда отвечать, а когда молчать</sys:String>
+    <sys:String x:Key="L_Agent_Prompt">Инструкция специалисту</sys:String>
+    <sys:String x:Key="L_Agent_Model">Модель у текущего провайдера (пусто — основная)</sys:String>
+    <sys:String x:Key="L_Agent_Remove">Удалить из сценария</sys:String>
     <sys:String x:Key="L_SetApi_AddHeader">+ заголовок</sys:String>
     <sys:String x:Key="L_SetApi_AddProviderHint">Добавить своего провайдера</sys:String>
     <sys:String x:Key="L_SetApi_ApiKeyHint">Ключ провайдера (для облака). Для локального Ollama/LM Studio ключ не нужен.</sys:String>
@@ -721,6 +822,10 @@
     <sys:String x:Key="L_SetApi_EffortInherit">(по профилю)</sys:String>
     <sys:String x:Key="L_SetApi_EffortNone">(не слать)</sys:String>
     <sys:String x:Key="L_SetApi_FetchModelsHint">Получить список моделей провайдера</sys:String>
+    <sys:String x:Key="L_SetApi_ScanLocalBtn">Найти локальные</sys:String>
+    <sys:String x:Key="L_TT_ScanLocalModels">Запросить список моделей у локального эндпоинта — только по клику, без сканирования сети</sys:String>
+    <sys:String x:Key="L_SetApi_SavedProviders">Настроенные профили (клик переключает):</sys:String>
+    <sys:String x:Key="L_TT_SavedProviderChip">Переключиться на этот профиль — ключ и модель восстановятся из сохранённого состояния</sys:String>
     <sys:String x:Key="L_SetApi_HeadersLabel">Дополнительные заголовки (для gateways; {session} — автоподстановка):</sys:String>
     <sys:String x:Key="L_SetApi_KeyToggleHint">Скрыть/показать ключ</sys:String>
     <sys:String x:Key="L_SetApi_ModelExample">Пример: tencent/hy3:free (OpenRouter) · openai/gpt-oss-120b (Groq) · deepseek-v4.1-flash (OpenCode Go). ID модели — со страницы модели у провайдера. Кнопка ↻ подгружает список моделей.</sys:String>
@@ -822,12 +927,15 @@
     <sys:String x:Key="L_SetKar_Wrap">Перенос строк</sys:String>
     <sys:String x:Key="L_SetLlm_DeletePreset">Удалить пресет</sys:String>
     <sys:String x:Key="L_SetLlm_HistorySizeLabel">Размер истории чата (сообщений):</sys:String>
+    <sys:String x:Key="L_SetLlm_HistorySizeAccess">Размер _истории чата (сообщений):</sys:String>
     <sys:String x:Key="L_SetLlm_HistorySizeNote">(сообщения не удаляются — это лишь размер контекста для LLM; в протокол и экспорт идёт вся история)</sys:String>
     <sys:String x:Key="L_SetLlm_MaxTokensHint">При обрезке (finish_reason=length) увеличьте</sys:String>
     <sys:String x:Key="L_SetLlm_MaxTokensLabel">Макс. токенов ответа:</sys:String>
+    <sys:String x:Key="L_SetLlm_MaxTokensAccess">Макс. _токенов ответа:</sys:String>
     <sys:String x:Key="L_SetLlm_MaxTokensText">Лимит длины ответа. ~180 = короткая подсказка суфлёра. Reasoning-модели (deepseek-r*/v*, o*, qwq) сжигают токены на скрытые размышления — ставьте 600–1000, иначе возможны пустые ответы.</sys:String>
     <sys:String x:Key="L_Llm_MaxTokens_Hint">Лимит длины ответа. ~180 = короткая подсказка суфлёра. Reasoning-модели (deepseek-r*/v*, o*, qwq) сжигают токены на скрытые размышления — ставьте 600–1000, иначе возможны пустые ответы.</sys:String>
     <sys:String x:Key="L_SetLlm_MergeMicLoop">Объединять [Динамик] и [Микрофон] в один запрос к LLM</sys:String>
+    <sys:String x:Key="L_SetLlm_MergeMicLoopAccess">_Объединять [Динамик] и [Микрофон] в один запрос к LLM</sys:String>
     <sys:String x:Key="L_SetLlm_NewEmpty">+ Новый пустой</sys:String>
     <sys:String x:Key="L_SetLlm_PresetNameLabel">Имя пресета:</sys:String>
     <sys:String x:Key="L_SetLlm_PresetsTitle">Пресеты промптов</sys:String>
@@ -862,9 +970,11 @@
     <sys:String x:Key="L_SetOvl_EngineerMode">Инженерный режим (тонкие настройки на главном экране)</sys:String>
     <sys:String x:Key="L_SetOvl_EngineerModeHint">Показывает на оверлее ползунки паузы/чанка, пресеты скорости речи и эквалайзер. Выключено — главный экран чистый. Применяется по «Сохранить».</sys:String>
     <sys:String x:Key="L_SetOvl_FontSizeLabel">Размер шрифта в оверлее (pt):</sys:String>
-    <sys:String x:Key="L_SetOvl_OpacityLabel">Прозрачность (0.2 — почти прозрачный, 1.0 — непрозрачный):</sys:String>
+    <sys:String x:Key="L_SetOvl_OpacityLabel">Прозрачность всего окна (0.2 — почти прозрачное, 1.0 — непрозрачное):</sys:String>
     <sys:String x:Key="L_SetOvl_PositionLabel">Позиция на экране:</sys:String>
     <sys:String x:Key="L_SetOvl_RememberGeometry">Запоминать положение и размер окна</sys:String>
+    <sys:String x:Key="L_SetOvl_AlwaysOnTop">Всегда поверх других окон</sys:String>
+    <sys:String x:Key="L_SetOvl_AlwaysOnTopHint">Применяется сразу и сохраняется для главного окна.</sys:String>
     <sys:String x:Key="L_Set_PosCustom">Пользовательская (запомненная)</sys:String>
     <sys:String x:Key="L_SetOvl_StealthHint">Например: FocusCoach — процесс будет виден как FocusCoach.exe. Применяется при следующем запуске.</sys:String>
     <sys:String x:Key="L_SetOvl_StealthLabel">Стелс-режим — имя процесса в Диспетчере задач (без «.exe», пусто = выкл):</sys:String>
@@ -878,9 +988,16 @@
     <sys:String x:Key="L_SetOvl_SessionStats">Показывать строку статистики (токены / контекст / часы) внизу оверлея</sys:String>
     <sys:String x:Key="L_SetOvl_ShowMeetingSources">Показывать источники прошлых встреч под ответом</sys:String>
     <sys:String x:Key="L_SetOvl_ShowMeetingSourcesHint">Ссылки на реплики прошлых встреч выводятся одной компактной горизонтальной строкой. Снимите галку, чтобы скрыть блок целиком.</sys:String>
+    <sys:String x:Key="L_SetOvl_Steering">Подмешивать мои реплики в ответ, который ещё пишется</sys:String>
+    <sys:String x:Key="L_SetOvl_SteeringHint">Пока Buddy формирует ответ или выполняет цель, ваши фразы с микрофона и текст из поля ввода добавляются в тот же запрос — модель увидит их до следующего обращения. Реплики собеседника (динамик) не подмешиваются.</sys:String>
+    <sys:String x:Key="L_SetOvl_LiveTokenRate">Показывать скорость генерации (ток/с) в главном окне</sys:String>
+    <sys:String x:Key="L_SetOvl_LiveTokenRateHint">Метка скорости в пузыре ответа: во время стриминга и на шагах tool-loop показывает текущий темп генерации, на готовом ответе остаётся итоговое значение «N ток/с».</sys:String>
     <sys:String x:Key="L_SetProf_AvoidLabel">Не умею / избегать:</sys:String>
     <sys:String x:Key="L_SetProf_Save">Сохранить резюме</sys:String>
     <sys:String x:Key="L_SetProf_SummaryLabel">Краткое резюме (факты, числа, проекты — ассистент берёт данные строго отсюда):</sys:String>
+    <sys:String x:Key="L_SetProf_AllScenarios">Подставлять резюме во всех сценариях</sys:String>
+    <sys:String x:Key="L_SetProf_AllScenariosHint">Снято — резюме видно ассистенту только в сценарии «Собеседование». Работает и при выключенных инструментах чата. Пустое резюме не подставляется.</sys:String>
+    <sys:String x:Key="L_TT_ProfileAllScenarios">Отмечено — резюме попадает в контекст при любом сценарии; снято — только в «Собеседовании»</sys:String>
     <sys:String x:Key="L_SetScr_FailFmt">Не удалось распознать: {0}</sys:String>
     <sys:String x:Key="L_SetScr_MonitorFmt">Монитор {0}</sys:String>
     <sys:String x:Key="L_SetScr_MonitorPrimary">Основной</sys:String>
@@ -1012,6 +1129,7 @@
     <sys:String x:Key="L_Set_ModelsCountFmt">✓ Моделей: {0} — выберите из списка.</sys:String>
     <sys:String x:Key="L_Set_ModelsLoading">Загружаю список моделей…</sys:String>
     <sys:String x:Key="L_Set_ModelsUnavailable">Список моделей недоступен — введите ID модели вручную.</sys:String>
+    <sys:String x:Key="L_Set_ModelsNotLocal">Эндпоинт не локальный — обнаружение моделей работает только для локальных адресов (localhost/LAN).</sys:String>
     <sys:String x:Key="L_Set_OnboardingBtn">Запустить обучение</sys:String>
     <sys:String x:Key="L_Set_OnboardingHint">Интерактивный тур по настройкам и главному экрану</sys:String>
     <sys:String x:Key="L_Set_OpenLogsFolder">Открыть папку с логами</sys:String>
@@ -1027,6 +1145,7 @@
     <sys:String x:Key="L_Set_PresetDeleteTitle">Удаление</sys:String>
     <sys:String x:Key="L_Set_PresetDeletedTitle">Пресет удалён</sys:String>
     <sys:String x:Key="L_Set_PresetNameHint">Введите имя пресета</sys:String>
+    <sys:String x:Key="L_Set_PresetNameConflict">Введите непустое имя, которого нет в списке пресетов.</sys:String>
     <sys:String x:Key="L_Set_PresetNameTitle">Имя пресета</sys:String>
     <sys:String x:Key="L_Set_PresetNewName">Новый пресет </sys:String>
     <sys:String x:Key="L_Set_PresetSavedTitle">Пресет сохранён</sys:String>
@@ -1049,7 +1168,9 @@
     <sys:String x:Key="L_Set_ThemeDark">Тёмная тема</sys:String>
     <sys:String x:Key="L_Set_ThemeLight">Светлая тема</sys:String>
     <sys:String x:Key="L_Set_Title">Настройки</sys:String>
-    <sys:String x:Key="L_Set_UnitChars">симв.</sys:String>
+    <sys:String x:Key="L_Set_UnitChars"> символов</sys:String>
+    <sys:String x:Key="L_Set_UnitTokens"> токенов</sys:String>
+    <sys:String x:Key="L_Set_UnitFacts"> фактов</sys:String>
     <sys:String x:Key="L_Set_UnitMs">мс</sys:String>
     <sys:String x:Key="L_Set_UnitS">с</sys:String>
     <sys:String x:Key="L_Set_Version">Версия:</sys:String>
@@ -1231,7 +1352,7 @@
     <sys:String x:Key="L_Ovl_CloakOff">Сквозной режим: выключен (клики обрабатываются)</sys:String>
     <sys:String x:Key="L_Ovl_CloakOn">Сквозной режим: включен (клики проходят насквозь)</sys:String>
     <sys:String x:Key="L_Ovl_CloakBannerTitle">Сквозной режим: клики мыши проходят насквозь</sys:String>
-    <sys:String x:Key="L_Ovl_CloakBannerFmt">Отключить: {0} (или иконка в трее → Настройки) → вкладка «Оверлей» → снимите «Сквозной режим» и нажмите «Сохранить».</sys:String>
+    <sys:String x:Key="L_Ovl_CloakBannerFmt">Отключить: {0} (или иконка в трее → Настройки) → вкладка «Главное окно» → снимите «Сквозной режим» и нажмите «Сохранить».</sys:String>
     <sys:String x:Key="L_Ovl_ScreenshotOff">Окно видно в захвате экрана — щёлкните чтобы скрыть (Ctrl+Shift+C)</sys:String>
     <sys:String x:Key="L_Ovl_ScreenshotOn">Режим скриншота: показать окно для захвата (Ctrl+Shift+C)</sys:String>
     <sys:String x:Key="L_Ovl_AutoScrollOn">Автоскролл: ВКЛ (щёлкните чтобы выключить)</sys:String>
@@ -1239,6 +1360,9 @@
     <sys:String x:Key="L_Ovl_MicMuted">Микрофон выключен — звук не распознаётся (щёлкните, чтобы включить)</sys:String>
     <sys:String x:Key="L_Ovl_SpeakerMuted">Динамик выключен — звук системы не распознаётся (щёлкните, чтобы включить)</sys:String>
     <sys:String x:Key="L_Ovl_LlmOffActive">LLM выключен — чистый транскрибатор (щёлкните, чтобы включить)</sys:String>
+    <sys:String x:Key="L_Ovl_CapturePausedTip">Захват на паузе — микрофон и динамик не распознаются (Ctrl+Shift+P — снять)</sys:String>
+    <sys:String x:Key="L_Ovl_LlmPausedTip">LLM на паузе — вопросы копятся в буфер (Ctrl+Shift+Y — снять)</sys:String>
+    <sys:String x:Key="L_Ovl_VoiceOffTip">Omni выключена — щёлкните, чтобы запустить голосовой режим</sys:String>
     <sys:String x:Key="L_Ovl_ErrorFmt">[ошибка] {0}</sys:String>
     <sys:String x:Key="L_Ovl_OpenSettingsHint">Открыть настройки →</sys:String>
     <sys:String x:Key="L_Ovl_SttUnavailable">Распознавание речи недоступно</sys:String>
@@ -1264,8 +1388,8 @@
     <sys:String x:Key="L_Kar_Demo7">Спросите в ответ, какой у них сейчас стек распознавания речи — это покажет экспертность.</sys:String>
     <sys:String x:Key="L_Kar_Demo8">Сворачивайте тему: предложите показать живое демо прямо на этом звонке.</sys:String>
     <sys:String x:Key="L_Kar_PrevQ">Расскажите о вашем опыте работы с асинхронными системами?</sys:String>
-    <sys:String x:Key="L_Kar_PrevA1">Упомяните очереди сообщений, паттерны retry/backoff и конкретный проект с Kafka/RabbitMQ.</sys:String>
-    <sys:String x:Key="L_Kar_PrevA2">Хорошо ляжет цифра: «обработка N сообщений/сек с гарантией at-least-once».</sys:String>
+    <sys:String x:Key="L_Kar_PrevA1">**Очередь сообщений:** при временном сбое обработчик повторяет запрос.</sys:String>
+    <sys:String x:Key="L_Kar_PrevA2">Например, `retry` возвращает сообщение в очередь, а *backoff* увеличивает паузу.</sys:String>
 
     <!-- App.xaml.cs: трей-меню и балун -->
     <sys:String x:Key="L_Tray_Show">Показать оверлей</sys:String>
@@ -1389,8 +1513,8 @@
     <sys:String x:Key="L_Status_Expanding">Расширяю ответ…</sys:String>
     <sys:String x:Key="L_Status_Expanded">Ответ расширен</sys:String>
     <sys:String x:Key="L_Status_ExpandFailedFmt">Расширение не удалось: {0}</sys:String>
-    <sys:String x:Key="L_Status_MemoryOn">Память: вкл</sys:String>
-    <sys:String x:Key="L_Status_MemoryOff">Память: выкл</sys:String>
+    <sys:String x:Key="L_Status_MemoryOn">Чтение фактов: вкл</sys:String>
+    <sys:String x:Key="L_Status_MemoryOff">Чтение фактов: выкл</sys:String>
 
     <!-- App.xaml.cs: баннер здоровья STT/LLM, метки спикеров, экспорт, пузыри -->
     <sys:String x:Key="L_Banner_BothErrTitle">Ошибка распознавания и ИИ</sys:String>
@@ -1708,6 +1832,8 @@
     <sys:String x:Key="L_ImgMenu_Open">Открыть изображение</sys:String>
     <sys:String x:Key="L_ImgMenu_SaveAs">Сохранить как...</sys:String>
     <sys:String x:Key="L_ImgMenu_Copy">Копировать изображение</sys:String>
+    <sys:String x:Key="L_ImgViewerCopy">Копировать</sys:String>
+    <sys:String x:Key="L_ImgViewerSave">Сохранить</sys:String>
     <sys:String x:Key="L_ImgMenu_AddToMsg">Добавить к сообщению</sys:String>
     <sys:String x:Key="L_ImgMenu_Remove">Убрать из сообщения</sys:String>
     <sys:String x:Key="L_ImgCopied">Изображение скопировано</sys:String>
@@ -1776,14 +1902,194 @@
     <sys:String x:Key="L_SetVoice_OpenPromptsTip">Открыть раздел «Промпты» и перейти к системной инструкции Omni (делегирование задач)</sys:String>
     <sys:String x:Key="L_SetVoice_SysInstructionsSection">Голосовой режим: системная инструкция</sys:String>
     <sys:String x:Key="L_SetBuddyTools_Section">Инструменты и политика</sys:String>
+    <sys:String x:Key="L_Web_Title">Веб-поиск</sys:String>
+    <sys:String x:Key="L_Web_Intro">Встроенный поиск работает без ключа. XMLStock добавляет Google и Яндекс с оплатой за запрос.</sys:String>
+    <sys:String x:Key="L_Web_Connect">Подключить XMLStock</sys:String>
+    <sys:String x:Key="L_Web_Privacy">Вставьте персональный URL из кабинета XMLStock сюда, а не в чат. Buddy хранит ID и ключ в Windows, вне профиля и его копий. XMLStock получает запрос и регион, а не историю чата или документы.</sys:String>
+    <sys:String x:Key="L_Web_Url">Персональный URL сервиса</sys:String>
+    <sys:String x:Key="L_Web_SaveUrl">Сохранить подключение</sys:String>
+    <sys:String x:Key="L_Web_Tariffs">Тарифы XMLStock</sys:String>
+    <sys:String x:Key="L_Web_ManageKey">Ввести или удалить ключ</sys:String>
+    <sys:String x:Key="L_Web_KeySource">Сервис для этого ключа</sys:String>
+    <sys:String x:Key="L_Web_ServiceChoose">Выберите сервис</sys:String>
+    <sys:String x:Key="L_Web_UserId">ID пользователя</sys:String>
+    <sys:String x:Key="L_Web_Key">Ключ API</sys:String>
+    <sys:String x:Key="L_Web_SaveKey">Сохранить или заменить ключ</sys:String>
+    <sys:String x:Key="L_Web_RemoveKey">Удалить ключ</sys:String>
+    <sys:String x:Key="L_Web_NoCredentials">Сервисы XMLStock не подключены.</sys:String>
+    <sys:String x:Key="L_Web_ConnVerifiedFmt">{0} — доступ проверен</sys:String>
+    <sys:String x:Key="L_Web_ConnUnverifiedFmt">{0} — ключ сохранён, доступ не проверен</sys:String>
+    <sys:String x:Key="L_Web_CredentialSavedFmt">{0}: формат принят. Сеть не проверена.</sys:String>
+    <sys:String x:Key="L_Web_CredentialFirstFmt">{0}: формат принят. Сеть не проверена. Включён режим «По запросу».</sys:String>
+    <sys:String x:Key="L_Web_CredentialRemovedFmt">Удалён ключ только для {0}.</sys:String>
+    <sys:String x:Key="L_Web_InvalidUrl">Вставьте персональный HTTPS-адрес поддерживаемого сервиса с xmlstock.com.</sys:String>
+    <sys:String x:Key="L_Web_InvalidPair">Выберите точный сервис. Введите ID и ключ сервиса.</sys:String>
+    <sys:String x:Key="L_Web_CredentialFailed">Не удалось изменить реквизиты XMLStock в Windows.</sys:String>
+    <sys:String x:Key="L_Web_CredentialSavedModeErrorFmt">{0}: ключ сохранён локально. Buddy не смог сохранить режим «По запросу».</sys:String>
+    <sys:String x:Key="L_Web_CredentialReplaceFmt">Заменить ключ для {0}? Buddy сбросит цены и разрешение на надбавки для этого сервиса.</sys:String>
+    <sys:String x:Key="L_Web_RemoveConfirmFmt">Удалить сохранённый ключ только для {0}?</sys:String>
+    <sys:String x:Key="L_Web_TariffsFailed">Не удалось открыть страницу тарифов XMLStock.</sys:String>
+    <sys:String x:Key="L_Web_Google">Google</sys:String>
+    <sys:String x:Key="L_Web_Live">Яндекс Live</sys:String>
+    <sys:String x:Key="L_Web_Proxy">Яндекс XML Proxy</sys:String>
+    <sys:String x:Key="L_Web_Wordstat">Яндекс Wordstat</sys:String>
+    <sys:String x:Key="L_Web_Mode">Платный поиск</sys:String>
+    <sys:String x:Key="L_Web_ModeOff">Выключен</sys:String>
+    <sys:String x:Key="L_Web_ModeRequest">По запросу</sys:String>
+    <sys:String x:Key="L_Web_ModeAuto">Автоматически в пределах бюджета</sys:String>
+    <sys:String x:Key="L_Web_ModeOffHint">В этом режиме Buddy не отправляет платные запросы.</sys:String>
+    <sys:String x:Key="L_Web_ModeRequestHint">Выберите платный источник в чате или попросите искать платно. Обычный веб-поиск остаётся бесплатным.</sys:String>
+    <sys:String x:Key="L_Web_ModeAutoHint">Buddy может расходовать бюджет без просьбы выбрать платный источник. Для расписаний нужно отдельное разрешение.</sys:String>
+    <sys:String x:Key="L_Web_AutoConfirmFmt">Разрешить автоматический платный поиск? Лимиты: {0} запросов на задачу, {1} запросов или {2} ₽ в день, {3} запросов или {4} ₽ в месяц. Для расписаний нужно отдельное разрешение.</sys:String>
+    <sys:String x:Key="L_Web_Source">Источник веб-поиска</sys:String>
+    <sys:String x:Key="L_Web_SourceAuto">Автовыбор</sys:String>
+    <sys:String x:Key="L_Web_Stop">Остановить платный поиск</sys:String>
+    <sys:String x:Key="L_Web_Stopped">Платный поиск выключен. XMLStock может списать плату за уже отправленный запрос.</sys:String>
+    <sys:String x:Key="L_Web_StoppedSessionOnly">Платный поиск остановлен до перезапуска Buddy. Не удалось сохранить изменение. Проверьте режим перед поиском после перезапуска.</sys:String>
+    <sys:String x:Key="L_Web_SaveHint">Нажмите «Сохранить», чтобы применить режим, источник и лимиты. При сохранении Buddy не обращается в XMLStock.</sys:String>
+    <sys:String x:Key="L_Web_SaveFailed">Не удалось сохранить настройки XMLStock.</sys:String>
+    <sys:String x:Key="L_Web_Budget">Бюджет платного поиска</sys:String>
+    <sys:String x:Key="L_Web_BudgetHint">Лимиты действуют во всех каналах этого Buddy. Платные запросы останавливаются при первом достигнутом лимите. Здесь 0 запрещает платные запросы. В кабинете XMLStock 0 означает «без лимита». Задайте лимиты провайдера отдельно.</sys:String>
+    <sys:String x:Key="L_Web_TaskRequests">Запросов на задачу</sys:String>
+    <sys:String x:Key="L_Web_DayRequests">Запросов в день</sys:String>
+    <sys:String x:Key="L_Web_MonthRequests">Запросов в месяц</sys:String>
+    <sys:String x:Key="L_Web_DayRubles">Рублей в день</sys:String>
+    <sys:String x:Key="L_Web_MonthRubles">Рублей в месяц</sys:String>
+    <sys:String x:Key="L_Web_InvalidCount">Введите целое число запросов, не меньше нуля.</sys:String>
+    <sys:String x:Key="L_Web_InvalidMoney">Введите сумму от 0 до 1 000 000 000 ₽. Допустимо до шести знаков после запятой.</sys:String>
+    <sys:String x:Key="L_Web_UsageDayFmt">Сегодня: {0} из {1} запросов, занято {2} из {3} ₽. Осталось: {4} запросов, {5} ₽.</sys:String>
+    <sys:String x:Key="L_Web_UsageMonthFmt">В этом месяце: {0} из {1} запросов, занято {2} из {3} ₽. Осталось: {4} запросов, {5} ₽.</sys:String>
+    <sys:String x:Key="L_Web_UsageZoneFmt">Периоды: {0} / {1} ({2}). Неясное списание: {3} ₽ сегодня / {4} ₽ в этом месяце.</sys:String>
+    <sys:String x:Key="L_Web_UsageNear">Израсходовано не менее 80% одного из локальных лимитов.</sys:String>
+    <sys:String x:Key="L_Web_UsageExhausted">Один из локальных лимитов исчерпан или равен нулю.</sys:String>
+    <sys:String x:Key="L_Web_UsageUnknown">Нет данных о расходах Buddy. Часть бюджета уже может быть занята.</sys:String>
+    <sys:String x:Key="L_Web_BalanceLabel">Баланс провайдера</sys:String>
+    <sys:String x:Key="L_Web_BalanceUnknown">Баланс провайдера неизвестен. Фактические списания видны в кабинете XMLStock.</sys:String>
+    <sys:String x:Key="L_Web_BalanceFmt">Баланс провайдера: {0} ₽ (обновлён {1:g}).</sys:String>
+    <sys:String x:Key="L_Web_BalanceLoading">Проверяем баланс провайдера…</sys:String>
+    <sys:String x:Key="L_Web_BalanceRefresh">Проверить баланс провайдера</sys:String>
+    <sys:String x:Key="L_Web_Probe">Пробный поиск</sys:String>
+    <sys:String x:Key="L_Web_ProbeHint">Выберите сервис — Buddy сразу покажет пробу и точную максимальную цену. Одно нажатие отправляет один запрос на общую тему по сохранённым лимитам; без фильтров, повторов и надбавок.</sys:String>
+    <sys:String x:Key="L_Web_ProbeSource">Точный сервис для пробы</sys:String>
+    <sys:String x:Key="L_Web_ProbePlanFmt">{0} — {1}&#10;Не более 1 запроса и {2} ₽. Без ИИ-обзора, Turbo или замены источника.</sys:String>
+    <sys:String x:Key="L_Web_ProbeConfirm">Отправить один раз</sys:String>
+    <sys:String x:Key="L_Web_ProbeRunningFmt">{0}: проверяем доступ…</sys:String>
+    <sys:String x:Key="L_Web_ProbeUnavailable">Пробный поиск недоступен.</sys:String>
+    <sys:String x:Key="L_Web_ProbeSuccessFmt">{0}: доступ проверен. Результатов: {1}.</sys:String>
+    <sys:String x:Key="L_Web_ProbeNoResultsFmt">{0} принял запрос, но не вернул результаты. XMLStock мог списать плату за запрос.</sys:String>
+    <sys:String x:Key="L_Web_ProbePendingFmt">{0} поставил запрос в очередь. Доступ пока не проверен. Buddy не будет опрашивать очередь.</sys:String>
+    <sys:String x:Key="L_Web_ProbeUnauthorizedFmt">{0} не принял реквизиты.</sys:String>
+    <sys:String x:Key="L_Web_ProbeMissingFmt">Сначала сохраните ключ для {0}.</sys:String>
+    <sys:String x:Key="L_Web_ProbeNoPriceFmt">Подтвердите действующую верхнюю цену для {0} перед пробой.</sys:String>
+    <sys:String x:Key="L_Web_ProbeBudget">Сохранённый бюджет не позволяет отправить пробный запрос.</sys:String>
+    <sys:String x:Key="L_Web_ProbeDisabled">Платный поиск выключен. Включите режим и сохраните настройки перед пробой.</sys:String>
+    <sys:String x:Key="L_Web_ProbePolicy">Политика инструментов не разрешает пробный запрос.</sys:String>
+    <sys:String x:Key="L_Web_ProbeUnsupported">Сохранённые параметры не поддерживают этот пробный запрос.</sys:String>
+    <sys:String x:Key="L_Web_ProbeRejectedFmt">{0} отклонил пробный запрос.</sys:String>
+    <sys:String x:Key="L_Web_ProbeProxyUnresolved">Windows не определила маршрут к XMLStock. Проверьте системные настройки прокси. Buddy не отправлял запрос.</sys:String>
+    <sys:String x:Key="L_Web_ProbeUncertain">Результат пробы неизвестен. XMLStock мог списать плату. Buddy не повторял запрос.</sys:String>
+    <sys:String x:Key="L_Web_ProbePlanChanged">Условия пробы изменились. Проверьте их перед отправкой.</sys:String>
+    <sys:String x:Key="L_Web_ProbeEstimateFmt">Оценка расхода: {0} ₽.</sys:String>
+    <sys:String x:Key="L_Web_Rates">Цены и платные дополнения</sys:String>
+    <sys:String x:Key="L_Web_RateHint">Для обычной выдачи Google и Яндекса Buddy использует опубликованные базовые цены. Ручной предел нужен для своего тарифа, надбавок и Wordstat. Указывайте полную цену за один запрос, не за 1 000.</sys:String>
+    <sys:String x:Key="L_Web_RateOperation">Операция для настройки цены</sys:String>
+    <sys:String x:Key="L_Web_MaxPrice">Максимум рублей за запрос</sys:String>
+    <sys:String x:Key="L_Web_RateValidFor">Срок действия</sys:String>
+    <sys:String x:Key="L_Web_RateOneDay">1 день</sys:String>
+    <sys:String x:Key="L_Web_RateWeek">7 дней</sys:String>
+    <sys:String x:Key="L_Web_RateMonth">30 дней</sys:String>
+    <sys:String x:Key="L_Web_SaveRate">Подтвердить верхнюю цену</sys:String>
+    <sys:String x:Key="L_Web_RemoveRate">Сбросить верхнюю цену</sys:String>
+    <sys:String x:Key="L_Web_RateUnset">Верхняя цена не подтверждена.</sys:String>
+    <sys:String x:Key="L_Web_RatePublishedFmt">{0} ₽ за запрос по базовому тарифу XMLStock · оценка действует до {1:g}.</sys:String>
+    <sys:String x:Key="L_Web_RateFmt">{0} ₽ за запрос · цена подтверждена вручную {1:g} · действует до {2:g}.</sys:String>
+    <sys:String x:Key="L_Web_RateExpired">Подтверждённая цена сейчас не действует.</sys:String>
+    <sys:String x:Key="L_Web_RateInvalid">Введите цену больше 0 и не выше 1 000 000 000 ₽. Допустимо до шести знаков после запятой.</sys:String>
+    <sys:String x:Key="L_Web_RateSaved">Верхняя цена сохранена локально.</sys:String>
+    <sys:String x:Key="L_Web_RateRemoved">Верхняя цена сброшена.</sys:String>
+    <sys:String x:Key="L_Web_RateConfirmFmt">Подтвердить максимум {0} ₽ за запрос «{1}» до {2:g}? Убедитесь, что сумма покрывает полную цену в кабинете XMLStock.</sys:String>
+    <sys:String x:Key="L_Web_AddOnConfirmFmt">Разрешить «{0}» только по вашей явной просьбе? Сейчас максимум {1} ₽ за запрос. Подтверждение не отправит запрос.</sys:String>
+    <sys:String x:Key="L_Web_AddOnNoRateFmt">Сначала подтвердите полную цену для режима «{0}». Для ИИ-обзора также нужна действующая цена обычного поиска Google.</sys:String>
+    <sys:String x:Key="L_Web_GoogleAi">Google с ИИ-обзором</sys:String>
+    <sys:String x:Key="L_Web_LiveTurbo">Яндекс Live Turbo</sys:String>
+    <sys:String x:Key="L_Web_WordstatWords">Wordstat — популярные фразы</sys:String>
+    <sys:String x:Key="L_Web_WordstatHistory">Wordstat — динамика спроса</sys:String>
+    <sys:String x:Key="L_Web_WordstatRegions">Wordstat — статистика по регионам</sys:String>
+    <sys:String x:Key="L_Web_WordstatRegionsTree">Wordstat — справочник регионов</sys:String>
+    <sys:String x:Key="L_Web_AllowAi">Разрешить ИИ-обзор по запросу</sys:String>
+    <sys:String x:Key="L_Web_AiHint">Ответ ИИ Google — не первоисточник. XMLStock берёт доплату, только если Google вернул обзор.</sys:String>
+    <sys:String x:Key="L_Web_AllowTurbo">Разрешить Turbo по запросу</sys:String>
+    <sys:String x:Key="L_Web_TurboHint">Turbo работает быстрее и стоит дороже. Количество ссылок не увеличивается.</sys:String>
+    <sys:String x:Key="L_Web_Filters">Фильтры поиска</sys:String>
+    <sys:String x:Key="L_Web_FilterHint">Начните вводить название, чтобы выбрать регион. У Google и Яндекса разные ID регионов. Для картинок Google укажите страну, а не город. Доступность фильтров зависит от источника и типа поиска.</sys:String>
+    <sys:String x:Key="L_Web_GoogleRegion">Регион Google</sys:String>
+    <sys:String x:Key="L_Web_LiveRegion">Регион Яндекс Live</sys:String>
+    <sys:String x:Key="L_Web_ProxyRegion">Регион Яндекс XML Proxy</sys:String>
+    <sys:String x:Key="L_Web_GoogleLanguage">Язык интерфейса Google (не язык сайтов)</sys:String>
+    <sys:String x:Key="L_Web_LiveLanguage">Язык сайтов в Яндекс Live</sys:String>
+    <sys:String x:Key="L_Web_ImageCountry">Страна для Картинок Google</sys:String>
+    <sys:String x:Key="L_Web_Device">Устройство поиска</sys:String>
+    <sys:String x:Key="L_Web_Desktop">Компьютер</sys:String>
+    <sys:String x:Key="L_Web_Mobile">Телефон</sys:String>
+    <sys:String x:Key="L_Web_Tablet">Планшет (Яндекс XML Proxy)</sys:String>
+    <sys:String x:Key="L_Web_Period">Период поиска</sys:String>
+    <sys:String x:Key="L_Web_PeriodAny">За всё время</sys:String>
+    <sys:String x:Key="L_Web_PeriodDay">За сутки</sys:String>
+    <sys:String x:Key="L_Web_PeriodWeek">За неделю (Google)</sys:String>
+    <sys:String x:Key="L_Web_PeriodTwoWeeks">За две недели (Яндекс Live)</sys:String>
+    <sys:String x:Key="L_Web_PeriodMonth">За месяц</sys:String>
+    <sys:String x:Key="L_Web_PeriodYear">За год (Google)</sys:String>
+    <sys:String x:Key="L_Web_SafeSearch">Семейный фильтр (Google и Яндекс XML Proxy)</sys:String>
+    <sys:String x:Key="L_Web_DefaultFilter">По умолчанию у провайдера</sys:String>
+    <sys:String x:Key="L_Web_SavedFilterFmt">Сохранённое значение: {0}</sys:String>
+    <sys:String x:Key="L_Web_RegionMoscow">Москва</sys:String>
+    <sys:String x:Key="L_Web_RegionPetersburg">Санкт-Петербург</sys:String>
+    <sys:String x:Key="L_Web_RegionKazan">Казань</sys:String>
+    <sys:String x:Key="L_Web_RegionYekaterinburg">Екатеринбург</sys:String>
+    <sys:String x:Key="L_Web_RegionNovosibirsk">Новосибирск</sys:String>
+    <sys:String x:Key="L_Web_RegionLondon">Лондон</sys:String>
+    <sys:String x:Key="L_Web_RegionNewYork">Нью-Йорк</sys:String>
+    <sys:String x:Key="L_Web_RegionRussia">Россия</sys:String>
+    <sys:String x:Key="L_Web_RegionUs">США</sys:String>
+    <sys:String x:Key="L_Web_RegionUk">Великобритания</sys:String>
+    <sys:String x:Key="L_Web_RegionGermany">Германия</sys:String>
+    <sys:String x:Key="L_Web_LangEn">Английский</sys:String>
+    <sys:String x:Key="L_Web_LangRu">Русский</sys:String>
+    <sys:String x:Key="L_Web_LangDe">Немецкий</sys:String>
+    <sys:String x:Key="L_Web_LangFr">Французский</sys:String>
+    <sys:String x:Key="L_Web_LangEs">Испанский</sys:String>
+    <sys:String x:Key="L_Web_LangUk">Украинский</sys:String>
+    <sys:String x:Key="L_Web_LangBe">Белорусский</sys:String>
+    <sys:String x:Key="L_Web_LangId">Индонезийский</sys:String>
+    <sys:String x:Key="L_Web_LangKk">Казахский</sys:String>
+    <sys:String x:Key="L_Web_LangTt">Татарский</sys:String>
+    <sys:String x:Key="L_Web_LangTr">Турецкий</sys:String>
+    <sys:String x:Key="L_Web_Fallback">Использовать бесплатный поиск, если платный недоступен</sys:String>
+    <sys:String x:Key="L_Web_FallbackHint">Только при автовыборе источника и если политика инструментов разрешает веб-поиск. Buddy не подменяет явно указанный источник.</sys:String>
     <sys:String x:Key="L_SetBuddyTools_VoicePolicy">Политика голосового агента</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_MainPolicy">Политика основной LLM</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_MainPolicy">Базовая политика основной LLM</sys:String>
     <sys:String x:Key="L_SetBuddyTools_MemoryPolicy">Политика memory_save</sys:String>
     <sys:String x:Key="L_SetBuddyTools_PolicyAllow">Разрешать всё</sys:String>
     <sys:String x:Key="L_SetBuddyTools_PolicyAsk">Спрашивать каждый раз</sys:String>
     <sys:String x:Key="L_SetBuddyTools_PolicyDeny">Запретить</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileRoots">Корни файловых инструментов (по строке)</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileRootsTip">file_read/file_write/app_launch ограничены этими папками. Пусто = ничего не разрешено.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileRoots">Разрешённые папки</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileRootsTip">Buddy может использовать эти папки по действующей политике инструментов. Другие пути требуют отдельного разрешения. Чтобы отозвать разрешение, удалите папку из списка.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_AddFolder">Добавить папку…</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_RemoveFolder">Убрать папку</sys:String>
+    <sys:String x:Key="L_FileConsent_Title">Разрешить доступ к этому пути?</sys:String>
+    <sys:String x:Key="L_FileConsent_OpFmt">Инструмент: {0}. Операция: {1}.</sys:String>
+    <sys:String x:Key="L_FileConsent_Op_Read">чтение</sys:String>
+    <sys:String x:Key="L_FileConsent_Op_Write">запись или переименование</sys:String>
+    <sys:String x:Key="L_FileConsent_Op_Delete">удаление</sys:String>
+    <sys:String x:Key="L_FileConsent_Op_Execute">обработка файла</sys:String>
+    <sys:String x:Key="L_FileConsent_Op_Open">открытие</sys:String>
+    <sys:String x:Key="L_FileConsent_Op_Send">отправка файла</sys:String>
+    <sys:String x:Key="L_FileConsent_AlwaysFmt">«Всегда» сохранит разрешение для папки: {0}</sys:String>
+    <sys:String x:Key="L_FileConsent_Hint">«Разрешить» действует только на эту операцию. «Нет» не сохраняет решение.</sys:String>
+    <sys:String x:Key="L_FileConsent_SettingsLink">Изменить разрешённые папки</sys:String>
+    <sys:String x:Key="L_FileConsent_Allow">Разрешить</sys:String>
+    <sys:String x:Key="L_FileConsent_Deny">Нет</sys:String>
+    <sys:String x:Key="L_FileConsent_Always">Всегда</sys:String>
     <sys:String x:Key="L_SetBuddyTools_DesktopObservation">Наблюдение рабочего стола (окна, OCR)</sys:String>
     <sys:String x:Key="L_SetBuddyTools_DesktopObservationTip">desktop_list_windows/desktop_observe: агент видит список окон и содержимое экрана.</sys:String>
     <sys:String x:Key="L_SetBuddyTools_DesktopControl">Управление окнами Windows (клики, ввод)</sys:String>
@@ -1808,6 +2114,8 @@
     <sys:String x:Key="L_SetBuddyTools_CmdArgsTip">JSON-объект аргументов инструмента, например {"mask":"*.txt"}. Пусто или «Не требуются» — для инструментов без аргументов.</sys:String>
     <sys:String x:Key="L_SetBuddyTools_CmdToolUnknown">Неизвестный id инструмента — сохранение заблокировано (нужен StableId из каталога)</sys:String>
     <sys:String x:Key="L_SetBuddyTools_EffectivePolicies">Эффективные политики инструментов</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_EffectivePoliciesHint">Предпросмотр правил для Omni и главного чата. Таблица не учитывает правила текущего пространства, внешние данные, отключённые функции и другие ограничения конкретного вызова.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_InteractiveMain">Главный чат</sys:String>
     <sys:String x:Key="L_SetBuddyTools_ActorScope">Область правила: для обоих акторов или только голосовой/основной LLM (ключ вида «Voice:группа» в конфиге)</sys:String>
     <sys:String x:Key="L_SetBuddyTools_ActorBoth">оба</sys:String>
     <sys:String x:Key="L_SetBuddyTools_ActorVoice">голос</sys:String>
@@ -1827,17 +2135,17 @@
     <sys:String x:Key="L_SetBuddyTools_OsCommandsWarn">Внимание: ассистент сможет запускать приложения и выполнять команды на этом компьютере.</sys:String>
     <!-- bb059: лимиты инструментов os.command/file_read/file_grep (ранее зашиты). 0 = без лимита. -->
     <sys:String x:Key="L_SetBuddyTools_OsCommandAllowlist">Разрешённые команды os.command (по строке)</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_OsCommandAllowlistTip">Глобальный allowlist: строка «git status» разрешает её и продолжения («git status -s»); «python» — «python script.py». Пусто = все команды по политике; при непустом списке команда вне него требует карточки подтверждения.</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_OsCommandTimeout">Таймаут os.command, сек</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_OsCommandOutputLimit">Лимит вывода, символов</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_OsCommandTimeoutTip">Верхняя граница таймаута команды. 0 = без лимита. Дефолт 180.</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_OsCommandOutputLimitTip">Максимум символов на поток (stdout и stderr по отдельности) у os.command. 0 = без лимита. Дефолт 32768.</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileReadMaxLines">file_read: строк максимум</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileReadMaxLinesTip">Верхняя граница аргумента lines у file_read. 0 = без лимита. Дефолт 200.</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxMatches">file_grep: совпадений максимум</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxMatchesTip">Верхняя граница аргумента limit у file_grep. 0 = без лимита. Дефолт 200.</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxFiles">file_grep: файлов максимум</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxFilesTip">Сколько файлов максимум сканирует file_grep. 0 = без лимита. Дефолт 500.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_OsCommandAllowlistTip">Строка «git status» разрешает также «git status -s». Пустой список не добавляет ограничений. Buddy выполняет команды вне непустого списка только с отдельным подтверждением. Это ограничение сохраняется при включении всех инструментов главного чата.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_OsCommandTimeout">Таймаут команд ОС (os_command), сек</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_OsCommandOutputLimit">Лимит вывода команд (os_command), символов</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_OsCommandTimeoutTip">Сколько секунд агент ждёт завершения команды ОС (os_command) до принудительного срыва. Слишком долгие команды гасятся по этому таймауту. 0 = без лимита. Дефолт 180.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_OsCommandOutputLimitTip">Максимум символов вывода на поток (stdout и stderr по отдельности) у os_command: вывод длиннее лимита обрезается с пометкой усечения. 0 = без лимита. Дефолт 32768.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileReadMaxLines">Чтение файла: макс. строк (file_read)</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileReadMaxLinesTip">Верхняя граница аргумента lines у file_read — сколько строк файла агент может прочитать за один вызов; файл длиннее лимита читается частями по офсету. 0 = без лимита. Дефолт 200.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxMatches">Поиск по файлам: макс. совпадений (file_grep)</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxMatchesTip">Верхняя граница аргумента limit у file_grep — сколько совпадений с шаблоном возвращается в ответ модели; остальные помечаются усечёнными. 0 = без лимита. Дефолт 200.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxFiles">Поиск по файлам: макс. файлов (file_grep)</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxFilesTip">Сколько файлов максимум сканирует file_grep за один вызов — защита от долгого обхода больших каталогов; при срабатывании поиск честно помечается неполным. 0 = без лимита. Дефолт 500.</sys:String>
     <sys:String x:Key="L_SetBuddyTools_UnknownTool">Неизвестный id инструмента — сохранится как пользовательская запись</sys:String>
     <sys:String x:Key="L_SetVoice_LoadStartupMemory">Подгружать стартовую память при открытии окна</sys:String>
     <sys:String x:Key="L_SetVoice_Facts">Активных фактов памяти на старте: </sys:String>
@@ -1860,6 +2168,13 @@
     <sys:String x:Key="L_SetVoice_WindowOpacity">Прозрачность окна (0.25 — почти прозрачное, 1.0 — непрозрачное): </sys:String>
     <sys:String x:Key="L_SetVoice_WindowOpacityHint">Прозрачность всего голосового окна целиком, применяется сразу. Не влияет на прозрачность оверлея и стелс-режим.</sys:String>
     <sys:String x:Key="L_SetVoice_FaceTheme">Цвет 3D-головы Omni</sys:String>
+    <sys:String x:Key="L_ParticleMode">Что показывать в окне Omni</sys:String>
+    <sys:String x:Key="L_ParticleClassic">Голова и фигуры; текст по вашей просьбе</sys:String>
+    <sys:String x:Key="L_ParticleMixed">Голова, фигуры и фразы по выбору Omni</sys:String>
+    <sys:String x:Key="L_ParticleSymbols">Фигуры и автоматические субтитры речи Omni, без головы</sys:String>
+    <sys:String x:Key="L_ParticlePreviewHint">Показать анимацию в окне Omni. Микрофон и голосовая модель не включаются.</sys:String>
+    <sys:String x:Key="L_LlmSpeedBtn">Проверить скорость LLM</sys:String>
+    <sys:String x:Key="L_TT_LlmSpeed">Отправить короткий тест без истории чата и измерить скорость ответа выбранной модели.</sys:String>
     <sys:String x:Key="L_SetVoice_FaceTheme_Auto">Авто (под фон за окном)</sys:String>
     <sys:String x:Key="L_SetVoice_FaceTheme_Dark">Тёмная (для светлого фона)</sys:String>
     <sys:String x:Key="L_SetVoice_FaceTheme_Light">Светлая неоновая (для тёмного фона)</sys:String>
@@ -1936,6 +2251,12 @@
     <sys:String x:Key="L_VoiceLaunch_Starting">Запускаю голосовой режим…</sys:String>
     <sys:String x:Key="L_VoiceLaunch_Started">Голосовой режим запущен</sys:String>
     <sys:String x:Key="L_VoiceLaunch_Cancelled">Запуск отменён</sys:String>
+    <sys:String x:Key="L_VoiceStop_Stopping">Выключаю голосовой режим…</sys:String>
+    <sys:String x:Key="L_VoiceStop_Stopped">Голосовой режим выключен</sys:String>
+    <sys:String x:Key="L_VoiceStop_AlreadyOff">Голосовой режим уже выключен</sys:String>
+    <sys:String x:Key="L_VoiceStop_Cancelled">Выключение отменено</sys:String>
+    <sys:String x:Key="L_VoiceStop_StillActive">Голосовой режим ещё активен — повторите «выключи омни»</sys:String>
+    <sys:String x:Key="L_VoiceStop_Clarify">Что выключить? Скажите «выключи омни» — голосовой режим, «пауза встречи» — паузу записи, «выключи микрофон» — микрофон</sys:String>
     <sys:String x:Key="L_VoiceLaunch_NoMainLlmEndpoint">Не задан адрес основной LLM (Api.BaseUrl) для локального голосового каскада</sys:String>
     <sys:String x:Key="L_VoiceLaunch_NoMainLlmModel">Не задана модель основной LLM для локального голосового каскада</sys:String>
     <sys:String x:Key="L_VoiceLaunch_NoLocalLlmEndpoint">Не задан адрес локальной голосовой LLM в настройках голосового режима</sys:String>
@@ -1965,9 +2286,9 @@
     <sys:String x:Key="L_SetVoiceL_CheckLlm">Проверить отклик локальной LLM</sys:String>
     <sys:String x:Key="L_SetVoiceL_TtsSection">Локальный синтез речи (TTS внутри процесса, без Python)</sys:String>
     <sys:String x:Key="L_SetVoiceL_TtsEngine">Движок TTS</sys:String>
-    <sys:String x:Key="L_SetVoiceL_TtsAuto">Авто (Qwen3-TTS на GPU → Silero v4 на CPU)</sys:String>
+    <sys:String x:Key="L_SetVoiceL_TtsAuto">Авто (Qwen3-TTS на GPU → Silero 5.6 на CPU)</sys:String>
     <sys:String x:Key="L_SetVoiceL_TtsQwen">Qwen3-TTS 0.6B (ONNX, клонирование голоса)</sys:String>
-    <sys:String x:Key="L_SetVoiceL_TtsSilero">Silero v4 RU (TorchSharp, только CPU)</sys:String>
+    <sys:String x:Key="L_SetVoiceL_TtsSilero">Silero 5.6 RU (TorchSharp, только CPU)</sys:String>
     <sys:String x:Key="L_SetVoiceL_TtsAccel">Ускорение ONNX-сессий TTS</sys:String>
     <sys:String x:Key="L_SetVoiceL_AccelAuto">Авто (CUDA → DirectML → CPU)</sys:String>
     <sys:String x:Key="L_SetVoiceL_AccelCuda">CUDA (NVIDIA)</sys:String>
@@ -1981,8 +2302,8 @@
     <sys:String x:Key="L_SetVoiceL_RefWav">Референсный WAV голоса (5–15 с)</sys:String>
     <sys:String x:Key="L_SetVoiceL_RefTranscript">Транскрипт референса</sys:String>
     <sys:String x:Key="L_SetVoiceL_RefTranscriptTip">Дословный текст референсной записи — повышает точность клонирования голоса</sys:String>
-    <sys:String x:Key="L_SetVoiceL_SileroSpeaker">Диктор Silero v4</sys:String>
-    <sys:String x:Key="L_SetVoiceL_SileroCpuHint">Silero v4 работает на CPU — настройки ускорения и видеокарты выше относятся только к Qwen3-TTS</sys:String>
+    <sys:String x:Key="L_SetVoiceL_SileroSpeaker">Диктор Silero 5.6</sys:String>
+    <sys:String x:Key="L_SetVoiceL_SileroCpuHint">Silero 5.6 работает на CPU — настройки ускорения и видеокарты выше относятся только к Qwen3-TTS</sys:String>
     <sys:String x:Key="L_SetVoiceL_Speed">Темп речи: </sys:String>
     <sys:String x:Key="L_SetVoiceL_LifecycleSection">Жизненный цикл и статус</sys:String>
     <sys:String x:Key="L_SetVoiceL_UnloadOnClose">Выгружать TTS-модели при закрытии голосового окна</sys:String>
@@ -2028,7 +2349,7 @@
     <sys:String x:Key="L_Tg_ShowToken">Показать</sys:String>
     <sys:String x:Key="L_Tg_TokenHint">Формат 123456:ABC… — выдаёт @BotFather при создании бота.</sys:String>
     <sys:String x:Key="L_Tg_AdminsLabel">ID администраторов (через запятую)</sys:String>
-    <sys:String x:Key="L_Tg_AdminsHint">Числовой user_id Telegram (например 144423069) — узнайте свой через @userinfobot. Только эти пользователи могут управлять Buddy: белый список защищает ПК от чужих команд. Пусто = никому.</sys:String>
+    <sys:String x:Key="L_Tg_AdminsHint">Числовой user_id Telegram (например 123456789) — узнайте свой через @userinfobot. Только эти пользователи могут управлять Buddy: белый список защищает ПК от чужих команд. Пусто = никому.</sys:String>
     <sys:String x:Key="L_Tg_VoiceEngineLabel">Движок распознавания голосовых</sys:String>
     <sys:String x:Key="L_Tg_Engine_Gigaam">Встроенный GigaAM (офлайн)</sys:String>
     <sys:String x:Key="L_Tg_Engine_Whisper">Whisper локально</sys:String>
@@ -2108,7 +2429,7 @@
     <sys:String x:Key="L_TT_HeaderKey">Имя HTTP-заголовка, например X-Org-Id</sys:String>
     <sys:String x:Key="L_TT_HeaderValue">Значение заголовка</sys:String>
     <sys:String x:Key="L_TT_HistDelete">Удалить выбранные встречи с диска</sys:String>
-    <sys:String x:Key="L_TT_HistorySize">Сколько последних пар «вопрос-ответ» хранить на экране</sys:String>
+    <sys:String x:Key="L_TT_HistorySize">Сколько последних сообщений Buddy хранит как контекст для модели</sys:String>
     <sys:String x:Key="L_TT_Hotkey">Горячая клавиша в формате Ctrl+Shift+клавиша; пусто — выкл</sys:String>
     <sys:String x:Key="L_TT_IdleMin">Через сколько минут простоя выгружать модели из памяти</sys:String>
     <sys:String x:Key="L_TT_KarAlign">Выравнивание строки вдоль выбранного края</sys:String>
@@ -2126,7 +2447,7 @@
     <sys:String x:Key="L_TT_LocalSttPing">Проверить связь с локальным STT-сервером</sys:String>
     <sys:String x:Key="L_TT_LocalSttRemove">Удалить локальный STT-сервер и его данные</sys:String>
     <sys:String x:Key="L_TT_LoopTail">Сколько держать запись системного звука после конца реплики</sys:String>
-    <sys:String x:Key="L_TT_MainPolicy">Политика доступа Buddy к инструментам из основного чата</sys:String>
+    <sys:String x:Key="L_TT_MainPolicy">Базовое правило доступа к инструментам. Флажок «Разрешить все инструменты главного чата» не меняет это правило.</sys:String>
     <sys:String x:Key="L_TT_McpConnEnable">Включить или отключить это MCP-подключение</sys:String>
     <sys:String x:Key="L_TT_McpReport">Отчёт последней проверки MCP-подключений</sys:String>
     <sys:String x:Key="L_TT_Meetings">Сколько последних встреч подмешивать в стартовый контекст голоса</sys:String>
@@ -2151,7 +2472,7 @@
     <sys:String x:Key="L_TT_OcrPreview">Превью того, что видит OCR на выбранном мониторе</sys:String>
     <sys:String x:Key="L_TT_OcrThreshold">Порог изменения экрана для запуска OCR; меньше — чувствительнее</sys:String>
     <sys:String x:Key="L_TT_OpenLogs">Открыть папку с логами приложения</sys:String>
-    <sys:String x:Key="L_TT_OvlOpacity">Непрозрачность оверлея: меньше — прозрачнее</sys:String>
+    <sys:String x:Key="L_TT_OvlOpacity">Прозрачность всего главного окна, включая текст и фон. Меньше значение — прозрачнее окно.</sys:String>
     <sys:String x:Key="L_TT_OvlPosition">Где на экране появляется окно оверлея</sys:String>
     <sys:String x:Key="L_TT_PostRoll">Сколько миллисекунд после конца речи досылать</sys:String>
     <sys:String x:Key="L_TT_PreRoll">Сколько миллисекунд звука до начала речи сохранять в буфере</sys:String>
@@ -2192,7 +2513,7 @@
     <sys:String x:Key="L_TT_TgToken">Токен бота от @BotFather; хранится в конфиге, не попадает в логи</sys:String>
     <sys:String x:Key="L_TT_Theme">Тема оформления приложения</sys:String>
     <sys:String x:Key="L_TT_TtsAccel">Ускорение локального TTS и ONNX: CUDA, DirectML или CPU</sys:String>
-    <sys:String x:Key="L_TT_TtsEngine">Движок синтеза речи: Silero v4 (локально, CPU)</sys:String>
+    <sys:String x:Key="L_TT_TtsEngine">Движок синтеза речи: Silero 5.6 (локально, CPU)</sys:String>
     <sys:String x:Key="L_TT_TtsSpeed">Скорость синтезированной речи, x0.5–x2.0</sys:String>
     <sys:String x:Key="L_TT_VoiceApiKey">API-ключ голосового режима; не попадает в логи</sys:String>
     <sys:String x:Key="L_TT_VoiceBaseUrl">Endpoint голосового API (OpenAI Realtime / совместимый)</sys:String>
@@ -2223,6 +2544,8 @@
 
     <!-- Хранилище (2.56.0) -->
     <sys:String x:Key="L_Tab_Storage">Хранилище</sys:String>
+    <sys:String x:Key="L_Tab_Vault">Сейф паролей</sys:String>
+    <sys:String x:Key="L_Vault_SettingsHint">Windows шифрует пароли для текущего пользователя. Buddy не передаёт их модели. Расширение Browser Relay заполняет поля только на разрешённом сайте.</sys:String>
     <sys:String x:Key="L_SetPt_Storage">Хранилище</sys:String>
     <sys:String x:Key="L_Stor_Summary">Сюда Buddy сохраняет входящие файлы и голосовые из Telegram, вложения чата, транскрипты встреч, логи, скриншоты, модели и резервные копии.</sys:String>
     <sys:String x:Key="L_Stor_Scanning">Сканирую хранилище…</sys:String>
@@ -2263,6 +2586,9 @@
     <sys:String x:Key="L_Routine_SchedInterval">Интервал (мин)</sys:String>
     <sys:String x:Key="L_Routine_SchedOneTime">Разово</sys:String>
     <sys:String x:Key="L_Routine_DateTip">Дата разового запуска</sys:String>
+    <sys:String x:Key="L_Routine_CalendarOpen">Открыть календарь</sys:String>
+    <sys:String x:Key="L_Routine_CalendarPrevious">Предыдущий период</sys:String>
+    <sys:String x:Key="L_Routine_CalendarNext">Следующий период</sys:String>
     <sys:String x:Key="L_Routine_ErrDate">Выберите дату разового запуска.</sys:String>
     <sys:String x:Key="L_Routine_OnceFmt">Разово {0} {1}</sys:String>
     <sys:String x:Key="L_Routine_TimeTip">Время запуска HH:mm (локальное): выберите из списка или введите точное, например 06:17</sys:String>
@@ -2270,11 +2596,15 @@
     <sys:String x:Key="L_Routine_Min">мин</sys:String>
     <sys:String x:Key="L_Routine_CatchUp">Догонять пропущенный запуск сегодня</sys:String>
     <sys:String x:Key="L_Routine_CatchUpTt">Если ПК спал в момент запуска — выполнить задание при пробуждении (не чаще раза в день)</sys:String>
+    <sys:String x:Key="L_Routine_Dedup">Дедупликация элементов (мониторинг)</sys:String>
+    <sys:String x:Key="L_Routine_DedupTt">Дайджест «одна строка — один элемент вида - [название](URL)»: повторы уже присланного не отправляются, при формате-нарушении прогон падает с ошибкой</sys:String>
     <sys:String x:Key="L_Routine_Space">Целевое Пространство</sys:String>
     <sys:String x:Key="L_Routine_SpaceTt">Куда писать результат: пространство или общий чат</sys:String>
     <sys:String x:Key="L_Routine_Channel">Канал доставки</sys:String>
     <sys:String x:Key="L_Routine_Prompt">Промпт задания</sys:String>
     <sys:String x:Key="L_Routine_Tools">Разрешённые инструменты</sys:String>
+    <sys:String x:Key="L_Routine_AllowAllTools">Разрешить все</sys:String>
+    <sys:String x:Key="L_Routine_AllowAllToolsTip">Отметить все инструменты в списке — задание сможет вызывать любой из них без ручной отметки каждого</sys:String>
     <sys:String x:Key="L_Routine_MaxSteps">Лимит шагов (от 1, без верхней границы)</sys:String>
     <sys:String x:Key="L_Routine_Timeout">Таймаут, сек (от 5, без верхней границы)</sys:String>
     <sys:String x:Key="L_Routine_SaveBtn">Сохранить задание</sys:String>
@@ -2324,6 +2654,19 @@
     <sys:String x:Key="L_Routine_TriggerCatchUp">Догоняющий</sys:String>
     <sys:String x:Key="L_Routine_TriggerManual">Вручную</sys:String>
     <sys:String x:Key="L_Routine_TriggerScheduled">По расписанию</sys:String>
+    <sys:String x:Key="L_Routine_Skipped">Нет новых элементов</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_Title">Платный поиск (XMLStock)</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_Consent">Разрешить платный поиск для этого задания</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_BudgetHint">Лимиты действуют для каждого запуска по расписанию и по кнопке «Запустить сейчас». Общие дневной и месячный лимиты тоже действуют. Ноль в любом из полей запрещает платные запросы.</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_RequestLimit">Запросов за запуск</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_RubleLimit">Лимит расходов за запуск (₽)</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_ReuseCache">Использовать свежие результаты из кеша без оплаты</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_ErrQueries">Введите целое неотрицательное число запросов за запуск.</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_ErrRubles">Введите сумму от 0 до {0} ₽. Допустимо до шести знаков после запятой.</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_Confirm">Разрешить отправлять запросы задания «{0}» в XMLStock? За запуск можно отправить до {1} платных запросов на сумму до {2} ₽ по оценке. Общие лимиты тоже действуют.</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_Usage">Платный поиск: отправлено запросов — {0} · оценка расходов — {1} ₽ · из кеша — {2}</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_UnknownUsage"> · расход не подтверждён, до {0} ₽</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_UsageUnavailable">Платный поиск: нет данных о расходах за этот запуск.</sys:String>
     <sys:String x:Key="L_Space_GeneralChat">Общий чат</sys:String>
     <sys:String x:Key="L_Space_ChipDefault">Авто · Общий чат</sys:String>
     <sys:String x:Key="L_Space_ChipTooltip">Пространство: выбор и режим (Авто / Закреплено)</sys:String>
@@ -2335,12 +2678,15 @@
     <sys:String x:Key="L_Space_NewThread">Новый тред</sys:String>
     <sys:String x:Key="L_Space_NewThreadTooltip">Новый тред в текущем пространстве</sys:String>
     <sys:String x:Key="L_Space_Goal">Цель</sys:String>
-    <sys:String x:Key="L_Space_GoalTooltip">Закрепить цель треда (1–3 строки, попадает в контекст LLM)</sys:String>
+    <sys:String x:Key="L_Space_GoalTooltip">Задать задачу и начать её выполнение в этом чате</sys:String>
     <sys:String x:Key="L_Space_Compact">Сжать</sys:String>
     <sys:String x:Key="L_Space_CompactTooltip">Сжать в чистый тред (Compact Handoff): выжимка в новый чистый чат</sys:String>
     <sys:String x:Key="L_Space_GoalPreviewTooltip">Цель треда — открыть редактор</sys:String>
-    <sys:String x:Key="L_Space_GoalSave">Сохранить</sys:String>
-    <sys:String x:Key="L_Space_GoalSaveTooltip">Сохранить цель треда</sys:String>
-    <sys:String x:Key="L_Space_GoalClear">Очистить</sys:String>
-    <sys:String x:Key="L_Space_GoalClearTooltip">Снять цель треда</sys:String>
+    <sys:String x:Key="L_Space_GoalSave">Запустить</sys:String>
+    <sys:String x:Key="L_Space_GoalSaveTooltip">Сохранить цель и начать выполнение</sys:String>
+    <sys:String x:Key="L_Space_GoalClear">Снять цель</sys:String>
+    <sys:String x:Key="L_Space_GoalClearTooltip">Остановить работу и снять цель треда</sys:String>
+    <sys:String x:Key="L_Space_GoalDismissTooltip">Закрыть редактор — цель не меняется</sys:String>
+    <sys:String x:Key="L_Goal_PasteImage">Вставить изображение</sys:String>
+    <sys:String x:Key="L_Goal_PasteImageTip">Вставить изображения из буфера обмена в цель</sys:String>
 </ResourceDictionary>

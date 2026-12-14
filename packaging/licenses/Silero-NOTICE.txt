@@ -1,0 +1,11 @@
+Silero Models — Russian TTS v5_6_ru. Creator: Silero Team.
+Model: https://models.silero.ai/models/tts/ru/v5_6_ru.pt
+Source and documentation: https://github.com/snakers4/silero-models/tree/e382298387332f2bf461fe6eadfde99104611b0c
+The original package distributed with this installer is unmodified (147664410 bytes).
+SHA-256: 04cc9b1d08ce38bcaa9d02c488d80d3e6806d17f7eaa7c95982f36a3cbf50b2e
+
+Model and adapted model material: Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International.
+Full license: LICENSE.txt in this directory, or https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode.
+The BrainstormBuddy NoDerivatives restriction does not apply to this material. No endorsement by Silero Team is implied. Provided without warranties; see Section 5 of the model license.
+
+Modifications in the Buddy adapter: the original accent, homograph and synthesis graphs are repackaged as native TorchScript modules for libtorch. Small typed entry points expose their operations to .NET; tokenizer and stress dictionaries are read as data. The original model is not retrained. Adapted model graphs, dictionaries and bridges remain available under CC BY-NC-SA 4.0.

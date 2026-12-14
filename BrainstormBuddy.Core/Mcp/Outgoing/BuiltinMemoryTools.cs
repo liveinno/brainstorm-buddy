@@ -208,6 +208,7 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
               "query":{"type":"string","description":"Что искать в прошлых встречах (слова пользователя, не словарь)"},
               "date_from":{"type":"string","description":"Начало периода включительно: YYYY-MM-DD или вчера/сегодня"},
               "date_to":{"type":"string","description":"Конец периода включительно: YYYY-MM-DD; для одного дня равен date_from"},
+              "space":{"type":"string","description":"Сфера/проект: 'active' (текущая сфера и Общий чат), 'all' (все неизолированные сферы), 'global' (только Общий чат) или точное название сферы, например 'Здоровье'"},
               "limit":{"type":"integer","minimum":1,"maximum":50,"description":"Максимум фрагментов (по умолчанию 10)"}
             },"required":[]}
             """).RootElement.Clone(), McpActionRisk.ReadOnly),
@@ -273,6 +274,7 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
         string argsJson, IProgress<McpToolProgress>? progress, CancellationToken ct)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
+        if (_memoryEnabled?.Invoke() == false) return Fail("Fact reading is disabled for this thread.", sw);
         var state = Current;
         var args = ParseArgs(argsJson);
         var query = args.Query;
@@ -375,6 +377,7 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
         string argsJson, IProgress<McpToolProgress>? progress, CancellationToken ct)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
+        if (_meetingsEnabled?.Invoke() == false) return Fail("Past-meeting search is disabled.", sw);
         var state = Current;
         var args = ParseArgs(argsJson);
         var query = args.Query?.Trim() ?? "";
@@ -413,7 +416,8 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
         var limit = Math.Clamp(args.Limit ?? 10, 1, 50);
         var signature = "meeting|" + query.ToLowerInvariant() + "|" +
                         (from?.ToString("yyyy-MM-dd") ?? "-") + "|" +
-                        (to?.ToString("yyyy-MM-dd") ?? "-") + "|" + limit;
+                        (to?.ToString("yyyy-MM-dd") ?? "-") + "|" + limit +
+                        "|" + (args.Space ?? "");
         lock (state.Gate)
         {
             if (!state.SearchSeen.Add(signature))
@@ -445,11 +449,13 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
             DateTo = to,
             IncludeMeetingsInRange = true,
             ExcludeMeetingId = _currentMeetingId?.Invoke(),
+            SpaceFilter = string.IsNullOrWhiteSpace(args.Space) ? null : args.Space.Trim(),
         };
         var result = await _searchMeetings(query, options, ct).ConfigureAwait(false);
 
         var payload = new StringBuilder();
         payload.Append("{\"today\":").Append(JsonSerializer.Serialize(today.ToString("yyyy-MM-dd")))
+               .Append(",\"space\":").Append(JsonSerializer.Serialize(options.SpaceFilter))
                .Append(",\"dateFilter\":{\"from\":")
                .Append(from == null ? "null" : JsonSerializer.Serialize(MeetingDateQuery.Format(from.Value)))
                .Append(",\"to\":")
@@ -592,6 +598,7 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
         var source = ParseArgs(argsJson).Source;
         if (string.IsNullOrWhiteSpace(source))
             return Task.FromResult(Fail("нужен source из результата поиска", sw));
+        if (!CanReadSource(source.Trim())) return Task.FromResult(Fail("Source reading is disabled.", sw));
 
         progress?.Report(new McpToolProgress(null, null,
             UiText.Tr("Читаю найденные источники…", "Reading found sources…")));
@@ -683,10 +690,14 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
     /// Доступные source из уже выполненных поисков этого запроса (до 20) -
     /// чтобы модель повторила чтение с точным id, а не угадывала.
     /// </summary>
-    private static List<string> AvailableSourceIds(RequestState state)
+    private bool CanReadSource(string source) => source.StartsWith("mem:", StringComparison.Ordinal)
+        ? _memoryEnabled?.Invoke() != false
+        : _meetingsEnabled?.Invoke() != false;
+
+    private List<string> AvailableSourceIds(RequestState state)
     {
         lock (state.Gate)
-            return state.Sources.Keys.Take(20).ToList();
+            return state.Sources.Keys.Where(CanReadSource).Take(20).ToList();
     }
 
     private static string? BuildSearchNote(RequestState state, int returned, int duplicates,
@@ -793,7 +804,8 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
         string? Meeting, string? MeetingDate, string? Time, string? Speaker);
 
     private sealed record ParsedArgs(string? Query, int? Limit, string? Source,
-        string? DateFrom = null, string? DateTo = null, string? Scope = null, string? Person = null);
+        string? DateFrom = null, string? DateTo = null, string? Scope = null, string? Person = null,
+        string? Space = null);
 
     private static ParsedArgs ParseArgs(string argsJson)
     {
@@ -807,7 +819,7 @@ public sealed class BuiltinMemoryTools : IMcpToolTransport
             int? Int(string name) => root.TryGetProperty(name, out var v) &&
                 v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i) ? i : null;
             return new ParsedArgs(Str("query"), Int("limit"), Str("source"),
-                Str("date_from"), Str("date_to"), Str("scope"), Str("person"));
+                Str("date_from"), Str("date_to"), Str("scope"), Str("person"), Str("space"));
         }
         catch (JsonException)
         {

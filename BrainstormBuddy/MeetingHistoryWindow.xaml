@@ -172,6 +172,7 @@
                                         <TextBlock Text="{Binding AttachmentCount, Mode=OneWay}" FontSize="12"
                                                    Foreground="{DynamicResource TextDimBrush}"/>
                                     </StackPanel>
+                                    <controls:ThreadWorkBadge DockPanel.Dock="Left" Status="{Binding WorkStatus, Mode=OneWay}"/>
                                     <TextBlock Text="{Binding DisplayTitle, Mode=OneWay}" FontSize="14" FontWeight="SemiBold"
                                                Foreground="{DynamicResource TextBrightBrush}"
                                                LineHeight="20" LineStackingStrategy="BlockLineHeight"

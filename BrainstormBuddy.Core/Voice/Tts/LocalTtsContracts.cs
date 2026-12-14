@@ -6,7 +6,7 @@ public enum LocalTtsEngineKind
 {
     Auto,
     Qwen3Tts,
-    SileroV4
+    SileroV56
 }
 
 public enum LocalTtsAcceleration
@@ -23,7 +23,12 @@ public enum LocalTtsAcceleration
 public sealed record LocalTtsAudioChunk(
     ReadOnlyMemory<byte> Pcm16Mono,
     int SampleRateHz,
-    bool IsFinalChunk = false);
+    bool IsFinalChunk = false)
+{
+    /// <summary>Text synthesized into this PCM segment. Silence placeholders have no text.</summary>
+    public string? SpokenText { get; init; }
+    public int TrailingSilenceMs { get; init; }
+}
 
 /// <summary>
 /// Состояние и фактический execution provider локального TTS-движка.
@@ -106,7 +111,7 @@ public sealed record LocalTtsPreviewResult(
 
 /// <summary>
 /// Контракт внутрипроцессного C# TTS-движка (без дочерних процессов Python).
-/// Реализации: OnnxLocalTtsEngine (Qwen3-TTS 0.6B ONNX) и SileroLocalTtsEngine (Silero v4 RU CPU).
+/// Реализации: SileroV56TtsEngine (Silero 5.6 RU, CPU) и OnnxLocalTtsEngine (опциональная разработческая сборка).
 /// </summary>
 public interface ILocalTtsEngine : IAsyncDisposable
 {
@@ -144,7 +149,7 @@ public interface ILocalTtsModelDownloader
 
 /// <summary>
 /// Координатор жизненного цикла локальных TTS-двигов в процессе:
-/// автовыбор Qwen3-TTS ONNX -> Silero v4 CPU, кеш прогретых сессий между репликами,
+/// выбор локального движка, кеш прогретых сессий между репликами,
 /// автовыгрузка по таймауту простоя / при закрытии VoiceWindow и ручное освобождение VRAM.
 /// </summary>
 public interface ILocalTtsManager : IAsyncDisposable
@@ -166,6 +171,7 @@ public interface ILocalTtsManager : IAsyncDisposable
     IAsyncEnumerable<LocalTtsAudioChunk> SynthesizeStreamingAsync(
         string text,
         VoiceLocalConfig config,
+        string? sileroProsodyText = null,
         CancellationToken ct = default);
 
     Task<LocalTtsPreviewResult> SynthesizePreviewAsync(

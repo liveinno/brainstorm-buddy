@@ -1,16 +1,15 @@
-"""Сшивает _frag/aN_*.py в user_content_bb.py / admin_content_bb.py.
+"""Load the two user guides from one ordered manifest, without generating Python files.
 
-Каждый фрагмент экспортирует chapters(h) -> list[(title, html)].
-Генерируемые *_bb.py грузят фрагменты по пути (не импорт-пакет).
+Each fragment provides chapters(h) -> list[(title, html)]. The administrator
+manual has its own entry point and is deliberately not part of this manifest.
+Run this file on its own to list missing bilingual sources without starting Word.
 """
-import importlib.util
-import sys
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
-FRAG = BASE / "_frag"
-
-USER_FRAGS = [
+LANG_DIRS = {"ru": BASE / "_frag", "en": BASE / "_frag_en"}
+USER_FRAGS = (
     "a1_start_overlay.py",
     "a2_api_llm.py",
     "a3_audio_stt.py",
@@ -24,27 +23,37 @@ USER_FRAGS = [
     "a11_backup_search.py",
     "a13_voice.py",
     "a14_tools.py",
-]
-ADMIN_FRAGS = [
-    "a7_admin.py",
-]
-
-HEADER = '"""Сгенерировано stitch_content.py из _frag/*. Не редактировать вручную."""\nimport importlib.util as _ilu\nfrom pathlib import Path as _P\n\n\ndef _load(name):\n    p = _P(__file__).resolve().parent / "_frag" / name\n    s = _ilu.spec_from_file_location("_frag_" + name.replace(".py", ""), p)\n    m = _ilu.module_from_spec(s)\n    s.loader.exec_module(m)\n    return m\n\n\n_MODS = [_load(n) for n in {frags!r}]\n\n\ndef build(h, version):\n    chapters = []\n    for m in _MODS:\n        chapters += m.chapters(h)\n    return chapters\n'
+    "a15_workspace_services.py",
+)
 
 
-def gen(out_name: str, frags: list[str]) -> None:
-    missing = [f for f in frags if not (FRAG / f).is_file()]
+def check_sources(languages):
+    missing = [LANG_DIRS[lang] / name for lang in languages for name in USER_FRAGS
+               if not (LANG_DIRS[lang] / name).is_file()]
     if missing:
-        print(f"MISSING for {out_name}: {missing}", file=sys.stderr)
-        sys.exit(1)
-    (BASE / out_name).write_text(HEADER.format(frags=frags), encoding="utf-8")
-    print(f"wrote {out_name} <- {len(frags)} frags")
+        raise FileNotFoundError("Missing user-guide fragments:\n" + "\n".join(map(str, missing)))
 
 
-def main() -> None:
-    gen("user_content_bb.py", USER_FRAGS)
-    gen("admin_content_bb.py", ADMIN_FRAGS)
+def user_chapters(lang, h):
+    chapters = []
+    for name in USER_FRAGS:
+        path = LANG_DIRS[lang] / name
+        spec = spec_from_file_location(f"_bb_{lang}_{path.stem}", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load {path}")
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        section = module.chapters(h)
+        if not isinstance(section, list) or not section or not all(
+            isinstance(pair, tuple) and len(pair) == 2
+            and all(isinstance(text, str) and text.strip() for text in pair)
+            for pair in section
+        ):
+            raise ValueError(f"{path}: expected one or more (chapter title, body) pairs")
+        chapters.extend(section)
+    return chapters
 
 
 if __name__ == "__main__":
-    main()
+    check_sources(LANG_DIRS)
+    print(f"Both user guides have all {len(USER_FRAGS)} source fragments.")

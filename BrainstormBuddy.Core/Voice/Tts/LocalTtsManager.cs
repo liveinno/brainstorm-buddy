@@ -10,10 +10,10 @@ namespace BrainstormBuddy.Voice.Tts;
 /// Координатор жизненного цикла локальных TTS-движков внутри процесса BrainstormBuddy.
 ///
 /// Обязанности:
-/// - автовыбор "auto": Qwen3-TTS 0.6B ONNX (GPU/DirectML) -> Silero v4 (CPU);
+/// - автовыбор "auto": Qwen3-TTS 0.6B ONNX (GPU/DirectML) -> Silero 5.6 (CPU);
 ///    с видимой причиной перехода в статусе. 2.61.0: Qwen3-TTS по умолчанию
 ///    выключен (см. _qwenEnabled / BUDDY_QWEN_TTS) — auto и сохранённый
-///    "qwen3-tts" нормализуются в Silero v4, реализация сохранена для ре-энейбла;
+///    "qwen3-tts" нормализуются в Silero 5.6, реализация сохранена для ре-энейбла;
 ///  - кеш прогретого движка между фразами (модель не выгружается между репликами);
 ///  - сериализация смены модели/выгрузки относительно активных синтезов;
 ///  - мгновенная отмена: CancellationToken пробрасывается в движок без очередей;
@@ -43,7 +43,7 @@ public sealed class LocalTtsManager : ILocalTtsManager
 
     // 2.61.0: Qwen3-TTS отключён в рантайме (ONNX-веса ~5.6 ГБ, долгий CPU-путь).
     // При false любой выбор (в т.ч. сохранённый "qwen3-tts"/"auto") нормализуется
-    // в Silero v4: Qwen не инспектируется, не докачивается и не создаётся. Код
+    // в Silero 5.6: Qwen не инспектируется, не докачивается и не создаётся. Код
     // движка остаётся — ре-энейбл одной переменной окружения BUDDY_QWEN_TTS=1.
     private readonly bool _qwenEnabled;
 
@@ -131,6 +131,7 @@ public sealed class LocalTtsManager : ILocalTtsManager
             : "Локальный TTS не загружен";
 
     public LocalTtsEngineStatus? CurrentStatus => _currentStatus;
+    public long? ActiveTensorPayloadBytes => (Volatile.Read(ref _active)?.Engine as SileroV56TtsEngine)?.TensorPayloadBytes;
 
     public event Action<LocalTtsEngineStatus>? StatusChanged;
 
@@ -145,8 +146,8 @@ public sealed class LocalTtsManager : ILocalTtsManager
         var result = new List<LocalTtsEngineStatus>(2);
         var active = _active;
         var kinds = _qwenEnabled
-            ? new[] { LocalTtsEngineKind.Qwen3Tts, LocalTtsEngineKind.SileroV4 }
-            : new[] { LocalTtsEngineKind.SileroV4 };
+            ? new[] { LocalTtsEngineKind.Qwen3Tts, LocalTtsEngineKind.SileroV56 }
+            : new[] { LocalTtsEngineKind.SileroV56 };
         foreach (var kind in kinds)
         {
             if (active != null && KindOfEngine(active.Engine) == kind)
@@ -302,7 +303,7 @@ public sealed class LocalTtsManager : ILocalTtsManager
     /// <summary>
     /// Гарантирует прогретый движок под конфиг: кешированный возвращается как есть,
     /// при смене настроек старый дожидается конца синтезов и выгружается.
-    /// В "auto" недоступный Qwen3-TTS заменяется на Silero v4 с видимой причиной.
+    /// В "auto" недоступный Qwen3-TTS заменяется на Silero 5.6 с видимой причиной.
     /// Ошибки возвращаются в статусе (Available=false + ErrorMessage), не бросаясь наружу.
     /// </summary>
     public async Task<LocalTtsEngineStatus> EnsureWarmAsync(VoiceLocalConfig config, CancellationToken ct = default)
@@ -376,7 +377,7 @@ public sealed class LocalTtsManager : ILocalTtsManager
         // Докачка при первом запуске: модели нет ни в одном корне — скачиваем в
         // фоне с видимым прогрессом, вместо мгновенного «модель не найдена».
         // Выбор объёма: явный выбор честим как просили; "auto" сначала тянет
-        // лёгкий Silero (~39 МБ — быстрый первый голос), тяжёлый Qwen3-TTS
+        // лёгкий Silero (~141 МБ — быстрый первый голос), тяжёлый Qwen3-TTS
         // (~5.6 ГБ) качаем только если Silero тоже недоступен. Прогресс виден
         // через DownloadProgress — трафик не уходит молча.
         // 2.61.0: при выключенном Qwen докачиваем только Silero — requested
@@ -384,7 +385,7 @@ public sealed class LocalTtsManager : ILocalTtsManager
         if (_modelDownloader != null && plan.Any(c => !c.ModelPresent))
         {
             var want = layout.SileroModelPath == null
-                ? LocalTtsEngineKind.SileroV4
+                ? LocalTtsEngineKind.SileroV56
                 : _qwenEnabled && requested == LocalTtsEngineKind.Qwen3Tts
                     ? LocalTtsEngineKind.Qwen3Tts
                     : (LocalTtsEngineKind?)null;
@@ -464,14 +465,14 @@ public sealed class LocalTtsManager : ILocalTtsManager
             // на фразу — голос мёртв, хотя warmup формально «успешен». Если
             // backend разрешился в CPU (ни CUDA, ни DirectML не поднялись),
             // кандидат считается провалившимся и выбор идёт к следующему —
-            // Silero v4 (сотни мс на фразу). Нет следующего кандидата —
+            // Silero 5.6 (сотни мс на фразу). Нет следующего кандидата —
             // CPU-Qwen останется честной ошибкой плана, а не молчаливым ступором.
             if (requested == LocalTtsEngineKind.Auto
                 && candidate.Kind == LocalTtsEngineKind.Qwen3Tts
                 && IsCpuBackend(engine.ActiveBackend)
                 && plan.SkipWhile(c => !ReferenceEquals(c, candidate)).Skip(1).Any(c => c.ModelPresent))
             {
-                var reason = $"Qwen3-TTS разрешил backend {engine.ActiveBackend} — CPU-синтез непригоден для диалога (десятки секунд на фразу); auto выбирает Silero v4";
+                var reason = $"Qwen3-TTS разрешил backend {engine.ActiveBackend} — CPU-синтез непригоден для диалога (десятки секунд на фразу); auto выбирает Silero 5.6";
                 errors.Add($"{candidate.DisplayName}: {reason}");
                 _logger?.Warn($"TTS auto-fallback: {reason}", "VoiceTts");
                 await SafeDisposeAsync(engine).ConfigureAwait(false);
@@ -498,7 +499,7 @@ public sealed class LocalTtsManager : ILocalTtsManager
             // чистый ответ) — не роняем прогретый движок исключением наружу.
             var status = SafeInspect(engine, config, new LocalTtsEngineStatus(
                 Available: true,
-                EngineId: candidate.Kind == LocalTtsEngineKind.Qwen3Tts ? "qwen3-tts" : "silero-v4",
+                EngineId: candidate.Kind == LocalTtsEngineKind.Qwen3Tts ? "qwen3-tts" : "silero-v56",
                 DisplayName: candidate.DisplayName, ActiveBackend: "-",
                 IsLoaded: true, ModelPath: "", EstimatedVramMb: 0));
             if (requested == LocalTtsEngineKind.Auto && errors.Count > 0)
@@ -517,7 +518,7 @@ public sealed class LocalTtsManager : ILocalTtsManager
         // Ничего не поднялось: честный статус с агрегированной причиной.
         var failed = new LocalTtsEngineStatus(
             Available: false,
-            EngineId: EngineIdOf(requested == LocalTtsEngineKind.Auto ? LocalTtsEngineKind.SileroV4 : requested),
+            EngineId: EngineIdOf(requested == LocalTtsEngineKind.Auto ? LocalTtsEngineKind.SileroV56 : requested),
             DisplayName: DisplayNameOf(requested),
             ActiveBackend: "-",
             IsLoaded: false,
@@ -540,10 +541,10 @@ public sealed class LocalTtsManager : ILocalTtsManager
 
     /// <summary>
     /// План попыток: явный выбор — один кандидат (ошибки видимы, без скрытого fallback);
-    /// "auto" — Qwen3-TTS затем Silero v4. Явное "cuda" без NVIDIA GPU пропускает Qwen
+    /// "auto" — Qwen3-TTS затем Silero 5.6. Явное "cuda" без NVIDIA GPU пропускает Qwen
     /// сразу (DirectML/CPU-режимы Qwen в auto допускаются — решает движок).
     /// 2.61.0: при _qwenEnabled=false Qwen-кандидат в план не добавляется вовсе —
-    /// auto и сохранённый явный "qwen3-tts" (ParseEngineKind уже отдал SileroV4)
+    /// auto и сохранённый явный "qwen3-tts" (ParseEngineKind уже отдал SileroV56)
     /// сводятся к единственному кандидату Silero.
     /// </summary>
     private IReadOnlyList<EngineCandidate> BuildCandidatePlan(
@@ -568,28 +569,28 @@ public sealed class LocalTtsManager : ILocalTtsManager
             }
             // RAM-гейт auto-режима: жёсткий лимит <2.5 ГБ или критически мало
             // свободной памяти ОС — Qwen3 CPU-фолбэк раздувается до ~12 ГБ и вешает
-            // машину: в auto честно пропускаем его и уходим в лёгкий Silero v4.
+            // машину: в auto честно пропускаем его и уходим в лёгкий Silero 5.6.
             // Явный "qwen3-tts" сюда не заходит — он идёт с memorySaving-флагами ORT.
             if (requested == LocalTtsEngineKind.Auto)
             {
                 var freeMb = AvailablePhysicalRamMb();
                 if (ShouldPreferSileroForRam(config.MaxRamMb, freeMb))
                 {
-                    _logger?.Warn($"Qwen3 TTS пропущен: требует >2.5 ГБ RAM (лимит MaxRamMb={config.MaxRamMb}, свободно≈{freeMb} МБ) — авто-переключение на лёгкий Silero v4", "VoiceTts");
+                    _logger?.Warn($"Qwen3 TTS пропущен: требует >2.5 ГБ RAM (лимит MaxRamMb={config.MaxRamMb}, свободно≈{freeMb} МБ) — авто-переключение на лёгкий Silero 5.6", "VoiceTts");
                     return new EngineCandidate(LocalTtsEngineKind.Qwen3Tts, "Qwen3-TTS 0.6B ONNX",
-                        false, $"Qwen3 требует >2.5 ГБ RAM (лимит {config.MaxRamMb} МБ, свободно≈{freeMb} МБ) — auto → Silero v4");
+                        false, $"Qwen3 требует >2.5 ГБ RAM (лимит {config.MaxRamMb} МБ, свободно≈{freeMb} МБ) — auto → Silero 5.6");
                 }
             }
             return new EngineCandidate(LocalTtsEngineKind.Qwen3Tts, "Qwen3-TTS 0.6B ONNX", true, "");
         }
         EngineCandidate Silero() => layout.SileroModelPath == null
-            ? new EngineCandidate(LocalTtsEngineKind.SileroV4, "Silero v4 (CPU)",
+            ? new EngineCandidate(LocalTtsEngineKind.SileroV56, "Silero 5.6 (CPU)",
                 false, $"не найден {LocalTtsModelResolver.SileroModelFileName} (models/tts)")
-            : new EngineCandidate(LocalTtsEngineKind.SileroV4, "Silero v4 (CPU)", true, "");
+            : new EngineCandidate(LocalTtsEngineKind.SileroV56, "Silero 5.6 (CPU)", true, "");
 
         if (!_qwenEnabled)
         {
-            // Qwen снят с рантайма: единственный кандидат — Silero v4.
+            // Qwen снят с рантайма: единственный кандидат — Silero 5.6.
             // Запрошенный Qwen3Tts сюда не доходит (ParseEngineKind нормализует),
             // ветка оставлена защитно на случай прямого вызова.
             return new[] { Silero() };
@@ -597,7 +598,7 @@ public sealed class LocalTtsManager : ILocalTtsManager
         return requested switch
         {
             LocalTtsEngineKind.Qwen3Tts => new[] { Qwen() },
-            LocalTtsEngineKind.SileroV4 => new[] { Silero() },
+            LocalTtsEngineKind.SileroV56 => new[] { Silero() },
             _ => new[] { Qwen(), Silero() },
         };
     }
@@ -638,6 +639,7 @@ public sealed class LocalTtsManager : ILocalTtsManager
     public async IAsyncEnumerable<LocalTtsAudioChunk> SynthesizeStreamingAsync(
         string text,
         VoiceLocalConfig config,
+        string? sileroProsodyText = null,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
         LocalTtsEngineStatus status;
@@ -685,7 +687,9 @@ public sealed class LocalTtsManager : ILocalTtsManager
             IAsyncEnumerator<LocalTtsAudioChunk>? stream = null;
             try
             {
-                var request = BuildRequest(text, config, layout!);
+                // Use the engine pinned for this stream, not the previous status or the saved setting.
+                var spoken = engine.EngineId == SileroV56Assets.ModelId ? sileroProsodyText ?? text : text;
+                var request = BuildRequest(spoken, config, layout!);
                 stream = engine.SynthesizeStreamingAsync(request, ct).GetAsyncEnumerator(ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -773,13 +777,12 @@ public sealed class LocalTtsManager : ILocalTtsManager
 
         var chunks = new List<LocalTtsAudioChunk>();
         double firstChunkMs = 0;
-        var synth = Stopwatch.StartNew();
         try
         {
-            await foreach (var chunk in SynthesizeStreamingAsync(sampleText, config, ct)
-                               .ConfigureAwait(false))
+            await foreach (var chunk in SynthesizeStreamingAsync(sampleText, config, ct: ct).ConfigureAwait(false))
             {
-                if (chunks.Count == 0) firstChunkMs = synth.Elapsed.TotalMilliseconds;
+                if (chunk.Pcm16Mono.IsEmpty) continue;
+                if (chunks.Count == 0) firstChunkMs = total.Elapsed.TotalMilliseconds;
                 chunks.Add(chunk);
             }
         }
@@ -794,18 +797,22 @@ public sealed class LocalTtsManager : ILocalTtsManager
                 AudioDurationSec: 0, ErrorMessage: ex.Message);
         }
 
-        var pcm = new List<byte>(chunks.Sum(c => c.Pcm16Mono.Length));
-        var sampleRate = 0;
+        if (chunks.Count == 0)
+            return new LocalTtsPreviewResult(false, status, [], 0, 0, total.Elapsed.TotalMilliseconds, 0,
+                "Движок не вернул аудио для этой фразы.");
+        var sampleRate = chunks[0].SampleRateHz;
+        var pcm = new byte[chunks.Sum(c => c.Pcm16Mono.Length)];
+        var offset = 0;
         foreach (var c in chunks)
         {
-            if (c.SampleRateHz > 0) sampleRate = c.SampleRateHz;
-            pcm.AddRange(c.Pcm16Mono.ToArray());
+            c.Pcm16Mono.Span.CopyTo(pcm.AsSpan(offset));
+            offset += c.Pcm16Mono.Length;
         }
-        var seconds = sampleRate > 0 ? pcm.Count / 2.0 / sampleRate : 0;
+        var seconds = sampleRate > 0 ? pcm.Length / 2.0 / sampleRate : 0;
         return new LocalTtsPreviewResult(
             Ok: true,
             EngineStatus: _currentStatus ?? status,
-            Pcm16Mono: pcm.ToArray(),
+            Pcm16Mono: pcm,
             SampleRateHz: sampleRate,
             WarmupOrFirstChunkMs: firstChunkMs,
             TotalSynthesisMs: total.Elapsed.TotalMilliseconds,
@@ -1253,7 +1260,7 @@ public sealed class LocalTtsManager : ILocalTtsManager
             ReferenceWavPath: refWav,
             ReferenceTranscript: refText,
             SileroSpeaker: string.IsNullOrWhiteSpace(config.SileroSpeaker) ? "xenia" : config.SileroSpeaker.Trim(),
-            SileroSampleRate: config.SileroSampleRate is >= 8000 and <= 48000 ? config.SileroSampleRate : 48000,
+            SileroSampleRate: config.SileroSampleRate is 8000 or 24000 or 48000 ? config.SileroSampleRate : 48000,
             SpeechSpeed: config.SpeechSpeed is >= 0.5 and <= 2.0 ? config.SpeechSpeed : 1.0,
             Acceleration: ParseAcceleration(config.TtsAcceleration));
     }
@@ -1271,7 +1278,7 @@ public sealed class LocalTtsManager : ILocalTtsManager
         string.Join('\x1F',
             // Сырая строка → нормализованный вид движка: при выключенном Qwen
             // сохранённый "qwen3-tts" резолвится в тот же Silero, что и
-            // "silero-v4" — не триггерим лишний re-warmup. "auto" остаётся
+            // "silero-v56" — не триггерим лишний re-warmup. "auto" остаётся
             // отдельным токеном (поведение включённого режима не меняется).
             ParseEngineKind(config.TtsEngine, _qwenEnabled).ToString(),
             config.TtsAcceleration ?? "",
@@ -1286,15 +1293,15 @@ public sealed class LocalTtsManager : ILocalTtsManager
 
     /// <summary>Разбор TtsEngine → вид движка. При выключенном Qwen любой
     /// qwen-токен (в т.ч. сохранённый "qwen3-tts" старой установки) нормализуется
-    /// консервативно в SileroV4 — движок не выбирается, не качается, не греется.
+    /// консервативно в SileroV56 — движок не выбирается, не качается, не греется.
     /// "auto" остаётся Auto: при включённом Qwen это каскад, при выключенном —
     /// план всё равно сводится к Silero (см. BuildCandidatePlan).</summary>
     internal static LocalTtsEngineKind ParseEngineKind(string? value, bool qwenEnabled = true) =>
         value?.Trim().ToLowerInvariant() switch
         {
             "qwen3-tts" or "qwen" or "qwen3"
-                => qwenEnabled ? LocalTtsEngineKind.Qwen3Tts : LocalTtsEngineKind.SileroV4,
-            "silero-v4" or "silero" or "silero_v4" => LocalTtsEngineKind.SileroV4,
+                => qwenEnabled ? LocalTtsEngineKind.Qwen3Tts : LocalTtsEngineKind.SileroV56,
+            SileroV56Assets.ModelId or "silero-v4" or "silero" or "silero_v4" => LocalTtsEngineKind.SileroV56,
             _ => LocalTtsEngineKind.Auto,
         };
 
@@ -1320,23 +1327,23 @@ public sealed class LocalTtsManager : ILocalTtsManager
         return kind switch
         {
             LocalTtsEngineKind.Qwen3Tts => new OnnxLocalTtsEngine(config, _logger),
-            LocalTtsEngineKind.SileroV4 => new SileroLocalTtsEngine(config, _logger),
-            _ => new SileroLocalTtsEngine(config, _logger),
+            LocalTtsEngineKind.SileroV56 => new SileroV56TtsEngine(config, layout.SileroModelPath, _logger),
+            _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "Expected a concrete local speech engine"),
         };
     }
 
     private LocalTtsEngineKind KindOfEngine(ILocalTtsEngine engine) =>
         engine.EngineId.Contains("silero", StringComparison.OrdinalIgnoreCase)
-            ? LocalTtsEngineKind.SileroV4
+            ? LocalTtsEngineKind.SileroV56
             : LocalTtsEngineKind.Qwen3Tts;
 
     private static string EngineIdOf(LocalTtsEngineKind kind) =>
-        kind == LocalTtsEngineKind.SileroV4 ? "silero-v4" : "qwen3-tts";
+        kind == LocalTtsEngineKind.SileroV56 ? "silero-v56" : "qwen3-tts";
 
     private static string DisplayNameOf(LocalTtsEngineKind kind) => kind switch
     {
         LocalTtsEngineKind.Qwen3Tts => "Qwen3-TTS 0.6B ONNX",
-        LocalTtsEngineKind.SileroV4 => "Silero v4 (CPU)",
+        LocalTtsEngineKind.SileroV56 => "Silero 5.6 (CPU)",
         _ => "Локальный TTS (auto)",
     };
 

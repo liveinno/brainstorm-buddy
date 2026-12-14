@@ -1,7 +1,7 @@
 namespace BrainstormBuddy.Tools.Impl;
 
 /// <summary>
-/// Гард файловых инструментов: нормализация, traversal, reparse/symlink-резолв
+/// Гард файловых инструментов: нормализация, отказ при перенаправлении
 /// и проверка вхождения в FileRoots. Пустой список корней = deny любого пути.
 /// Roots читаются через делегат на каждый вызов — горячее обновление конфига.
 /// </summary>
@@ -16,11 +16,10 @@ public sealed class FileRootsGuard
     public bool HasRoots => NormalizeRoots().Count > 0;
 
     /// <summary>
-    /// Нормализованные (reparse-резолвнутые) корни на момент вызова.
-    /// Для инструментов перебора (file.find): обход всегда проверяет
-    /// каждый путь через IsInside — корни не раскрываются модели в ошибках.
+    /// Корни на момент вызова. Перенаправленный корень не даёт прав на новое место.
     /// Возвращённые корни могут не существовать — вызывающий сам считает
     /// пропущенные (Directory.Exists), пустой список здесь = только «не настроено».
+    /// </summary>
     public IReadOnlyList<string> CurrentRoots => NormalizeRoots();
 
     /// <summary>
@@ -43,29 +42,18 @@ public sealed class FileRootsGuard
             denyReason = "path is empty";
             return false;
         }
-        string? expanded;
-        string full;
-        try
-        {
-            expanded = Environment.ExpandEnvironmentVariables(raw.Trim());
-            full = Path.GetFullPath(expanded);
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            denyReason = "path is invalid";
-            return false;
-        }
+        var expanded = Environment.ExpandEnvironmentVariables(raw);
 
         // Относительный путь от LLM не привязан к рабочему каталогу приложения:
         // пробуем его относительно каждого корня. Существующий файл внутри
         // корня выигрывает; иначе берём кандидата под первым корнем (write).
-        if (!Path.IsPathRooted(expanded!))
+        if (!Path.IsPathRooted(expanded))
         {
             string? firstCandidate = null;
             foreach (var root in roots)
             {
-                var candidate = ResolveExistingLinks(Path.GetFullPath(Path.Combine(root, expanded)));
-                if (!IsInside(candidate, root)) continue; // ".." вылезает за корень
+                var candidate = NormalizeOperand(expanded, root);
+                if (candidate == null || !IsInside(candidate, root)) continue;
                 firstCandidate ??= candidate;
                 if (File.Exists(candidate) || Directory.Exists(candidate))
                 {
@@ -84,13 +72,12 @@ public sealed class FileRootsGuard
             return false;
         }
 
-        // Цепочка существующих предков может содержать symlink/junction,
-        // выводящий за пределы корня — резолвим их до проверки вхождения.
-        var resolved = ResolveExistingLinks(full);
+        // Проверяем сам операнд и существующих предков, не подменяя ссылку целью.
+        var resolved = NormalizeOperand(expanded);
 
         foreach (var root in roots)
         {
-            if (IsInside(resolved, root))
+            if (resolved != null && IsInside(resolved, root))
             {
                 fullPath = resolved;
                 return true;
@@ -119,110 +106,136 @@ public sealed class FileRootsGuard
         foreach (var r in _roots() ?? Array.Empty<string>())
         {
             if (string.IsNullOrWhiteSpace(r)) continue;
-            try
-            {
-                var root = Path.GetFullPath(Environment.ExpandEnvironmentVariables(r.Trim()));
-                root = ResolveExistingLinks(root);
-                list.Add(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-            }
-            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-            {
-                // Битый корень в конфиге просто не участвует в разрешениях.
-            }
+            var root = NormalizeRoot(Environment.ExpandEnvironmentVariables(r));
+            if (root != null) list.Add(root);
         }
         return list;
     }
 
-    /// <summary>
-    /// Резолвит reparse points по всей существующей цепочке пути.
-    /// Последний компонент может не существовать (file_write/rename) —
-    /// проверяем предков снизу вверх.
-    /// </summary>
-    internal static string ResolveExistingLinks(string fullPath)
+    // Разрешение FileRoots/workspace относится к сохранённому пути. Если каталог
+    // заменён ссылкой, его новая цель не становится доверенным корнем.
+    internal static string? NormalizeRoot(string path)
     {
-        var current = fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        var tail = new List<string>();
-
-        for (var guard = 0; guard < 64; guard++)
-        {
-            if (current.Length == 0)
-                break;
-
-            var exists = File.Exists(current) || Directory.Exists(current);
-            if (!exists)
-            {
-                var parent = Path.GetDirectoryName(current);
-                if (parent == null)
-                    break;
-                tail.Add(Path.GetFileName(current));
-                current = parent;
-                continue;
-            }
-
-            // Самый глубокий существующий узел: если он (или любой из его
-            // предков до корня диска) — reparse point, GetFinalPathNameByHandle
-            // нет; используем ResolveLinkTarget по цепочке предков.
-            var resolved = ResolveChain(current);
-            for (var i = tail.Count - 1; i >= 0; i--)
-                resolved = Path.Combine(resolved, tail[i]);
-            return Path.GetFullPath(resolved);
-        }
-        return fullPath;
+        if (HasParentSegment(path)) return null;
+        var root = NormalizeOperand(path);
+        return root != null && !File.Exists(root) ? root : null;
     }
 
-    /// <summary>Идёт от узла вверх к корню тома, разворачивая каждый reparse point.</summary>
-    private static string ResolveChain(string existingPath)
+    internal static bool HasParentSegment(string path)
     {
-        // Собираем сегменты от листа к корню; каждый существующий сегмент
-        // проверяем на ReparsePoint.
-        var segments = new List<string>();
-        var cur = existingPath;
-        string? anchor = null;
-        while (cur != null)
+        for (var start = 0; start < path.Length;)
         {
-            var parent = Path.GetDirectoryName(cur);
-            if (parent == null) { anchor = cur; break; }
-            segments.Add(Path.GetFileName(cur));
-            cur = parent;
+            var end = path.AsSpan(start).IndexOfAny(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var length = end < 0 ? path.Length - start : end;
+            if (length == 2 && path[start] == '.' && path[start + 1] == '.') return true;
+            start += length + 1;
         }
-        if (anchor == null) return existingPath;
-
-        var resolved = anchor;
-        for (var i = segments.Count - 1; i >= 0; i--)
-        {
-            var candidate = Path.Combine(resolved, segments[i]);
-            var target = TryResolveLinkTarget(candidate);
-            resolved = target ?? candidate;
-        }
-        return Path.GetFullPath(resolved);
+        return false;
     }
 
-    private static string? TryResolveLinkTarget(string path)
+    // Не расширяем права с имени ссылки на её цель, даже если она тоже внутри корня.
+    internal static string? NormalizeOperand(string path, string? relativeTo = null)
+    {
+        var full = AbsolutePath(path, relativeTo);
+        return !SpaceToolPolicy.IsUnavailableOrProtected(full, out _) ? full : null;
+    }
+
+    // Вход уже прошёл ExpandEnvironmentVariables (ровно один раз для ввода пользователя).
+    internal static string? AbsolutePath(string path, string? relativeTo = null)
     {
         try
         {
-            FileSystemInfo? info = Directory.Exists(path)
-                ? new DirectoryInfo(path)
-                : File.Exists(path)
-                    ? new FileInfo(path)
-                    : null;
-            if (info == null || (info.Attributes & FileAttributes.ReparsePoint) == 0)
-                return null;
-            var target = info.ResolveLinkTarget(returnFinalTarget: true);
-            return target?.FullName;
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            if (!Path.IsPathFullyQualified(path))
+            {
+                if (relativeTo == null || Path.IsPathRooted(path)) return null;
+                path = Path.Combine(relativeTo, path);
+            }
+            // GetFullPath убирает компоненты. До него не даём исчезнуть ADS,
+            // именам устройств и завершающим пробелам/точкам. Остаточные пары
+            // %...% не должны повторно раскрыться при сохранении корня.
+            var percent = path.IndexOf('%');
+            if (percent >= 0 && path.IndexOf('%', percent + 1) >= 0) return null;
+            if (OperatingSystem.IsWindows())
+            {
+                path = path.Replace('/', '\\');
+                if (!IsOrdinaryWindowsPath(path)) return null;
+            }
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         }
-        catch (IOException) { return null; }
-        catch (UnauthorizedAccessException) { return null; }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException)
+        {
+            return null;
+        }
     }
 
-    /// <summary>path внутри root (строго: либо сам root, либо под ним). Регистронезависимо.</summary>
-    internal static bool IsInside(string path, string root)
+    // Локальное дерево обычных файлов. Имена устройств, потоки NTFS, короткие
+    // псевдонимы и сетевые пространства имён нельзя сверять как обычные пути DOS.
+    private static readonly char[] InvalidNameChars = Path.GetInvalidFileNameChars();
+
+    private static bool IsOrdinaryWindowsPath(string full)
     {
+        if (full.Length < 3 || !char.IsAsciiLetter(full[0]) || full[1] != ':' || full[2] != '\\') return false;
+        for (var start = 3; start < full.Length;)
+        {
+            var end = full.IndexOf('\\', start);
+            if (end < 0) end = full.Length;
+            var name = full.AsSpan(start, end - start);
+            start = end + 1;
+            if (name.IsEmpty || name.SequenceEqual(".") || name.SequenceEqual("..")) continue;
+            if (name.IndexOfAny(InvalidNameChars) >= 0 || name[^1] is '.' or ' ') return false;
+            var tilde = name.LastIndexOf('~');
+            if (tilde >= 0 && tilde + 1 < name.Length && char.IsAsciiDigit(name[tilde + 1])) return false;
+            var dot = name.IndexOf('.');
+            var stem = (dot >= 0 ? name[..dot] : name).TrimEnd(' ');
+            if (stem.Equals("CON", StringComparison.OrdinalIgnoreCase) || stem.Equals("NUL", StringComparison.OrdinalIgnoreCase) ||
+                stem.Equals("PRN", StringComparison.OrdinalIgnoreCase) || stem.Equals("AUX", StringComparison.OrdinalIgnoreCase) ||
+                stem.Equals("CONIN$", StringComparison.OrdinalIgnoreCase) || stem.Equals("CONOUT$", StringComparison.OrdinalIgnoreCase) ||
+                (stem.Length == 4 && (stem.StartsWith("COM", StringComparison.OrdinalIgnoreCase) ||
+                    stem.StartsWith("LPT", StringComparison.OrdinalIgnoreCase)) && "0123456789¹²³".Contains(stem[3]))) return false;
+        }
+        return true;
+    }
+
+    // File.Exists не различает отсутствующий файл, битую ссылку и отказ доступа.
+    // Проверяем каждый существующий компонент. Несуществующий хвост допустим
+    // для записи, но отказ в доступе или любой reparse point запрещает весь путь.
+    internal static string? ResolvePhysical(string full)
+    {
+        try
+        {
+            var existing = Path.GetPathRoot(full)!;
+            var attributes = File.GetAttributes(existing);
+            if ((attributes & FileAttributes.ReparsePoint) != 0) return null;
+            for (var start = existing.Length; start < full.Length;)
+            {
+                if ((attributes & FileAttributes.Directory) == 0) return null;
+                var end = full.IndexOf(Path.DirectorySeparatorChar, start);
+                var candidate = end < 0 ? full : full[..end];
+                try { attributes = File.GetAttributes(candidate); }
+                catch (FileNotFoundException) { break; }
+                catch (DirectoryNotFoundException) { break; }
+                if ((attributes & FileAttributes.ReparsePoint) != 0) return null;
+                existing = candidate;
+                if (end < 0) break;
+                start = end + 1;
+            }
+            return !OperatingSystem.IsWindows() || WindowsFileIdentity.MatchesOrdinaryPath(existing) ? full : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Граница компонента пути. На Windows файловая система регистронезависима
+    /// (пользователь/LLM могут написать «c:\users\temp\documents» при корне «C:\Users\Temp\Documents»).</summary>
+    internal static bool IsInside(string path, string root, StringComparison? comparison = null)
+    {
+        var cmp = comparison ?? (OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
         var p = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         var r = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        if (p.Equals(r, StringComparison.OrdinalIgnoreCase))
-            return true;
-        return p.StartsWith(r + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-            || p.StartsWith(r + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        return p.Equals(r, cmp) || (p.Length > r.Length && p.StartsWith(r, cmp) &&
+            (p[r.Length] == Path.DirectorySeparatorChar || p[r.Length] == Path.AltDirectorySeparatorChar));
     }
 }

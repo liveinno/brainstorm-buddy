@@ -58,9 +58,8 @@ public class ConfigLoaderTests
             var config = loader.Load();
 
             Assert.NotNull(config);
-            Assert.Equal(0.90, config.Ui.WindowOpacity);
-            // Дефолт порога речи для новых установок (требование владельца): 0.004
-            Assert.Equal(0.004, config.Audio.RmsThreshold);
+            Assert.Equal(new AppConfig().Ui.WindowOpacity, config.Ui.WindowOpacity);
+            Assert.Equal(AudioConfig.DefaultRmsThreshold, config.Audio.RmsThreshold);
             Assert.Equal(ConfigLoader.CurrentSchemaVersion, config.SchemaVersion);
             Assert.True(File.Exists(path), "Default config file should be created");
         }

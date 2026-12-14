@@ -91,20 +91,51 @@ public sealed record VoiceAudioOutputChunk(
     int SampleRateHz,
     float RmsAmplitude,
     string? ResponseId = null,
-    string? ItemId = null);
+    string? ItemId = null)
+{
+    /// <summary>Text of this synthesized segment, not the raw LLM answer. Null for unlabelled PCM.</summary>
+    public string? SpokenText { get; init; }
+    public int TrailingSilenceMs { get; init; }
+    public CancellationToken SpeechCancellation { get; init; }
+    /// <summary>Caption-only stream identity for protocols without a native response ID.</summary>
+    public string? CaptionResponseId { get; init; }
+    public string? CaptionItemId { get; init; }
+}
 
 public sealed record VoiceTranscriptEvent(
     VoiceTurnRole Role,
     string Text,
     bool IsFinal,
     VoiceAudioSource? Source = null,
-    string? TurnId = null);
+    string? TurnId = null)
+{
+    /// <summary>Only supplied by the cloud output-audio transcription channel.</summary>
+    public VoiceAudioTranscript? AudioTranscript { get; init; }
+}
+
+public readonly record struct VoiceAudioTranscript(
+    string? ResponseId = null, string? EventId = null, bool IsSnapshot = false, string? ItemId = null);
+
+public readonly record struct VoiceCaptionBoundary(string? ResponseId, string? ItemId = null, bool Cancelled = false);
+
+/// <summary>Cloud generation can end before the queued PCM finishes playing.</summary>
+public interface IVoiceCaptionBoundaries
+{
+    event Action<VoiceCaptionBoundary>? CaptionBoundary;
+}
+
+/// <summary>PCM handed to playback and queued PCM, in milliseconds in one output-buffer epoch.</summary>
+public readonly record struct VoicePlaybackClock(int Epoch, double PlayedMs, double QueuedMs, bool IsAvailable);
 
 public sealed record VoiceToolCallRequest(
     string CallId,
     string ToolName,
     JsonElement Arguments,
-    string? ResponseId = null);
+    string? ResponseId = null)
+{
+    // Only the host transport can bind a call to the lifetime of a local turn.
+    internal CancellationToken TurnCancellation { get; init; }
+}
 
 public sealed record VoiceToolCallResult(
     string CallId,
@@ -119,7 +150,13 @@ public sealed record VoiceToolCallResult(
     // выбирает кадр: серверный вызов уже закрыт ack-ом, поэтому результат идёт
     // новым элементом conversation, а не повторным function_call_output
     // (иначе шлюз отвечает unknown_call_id).
-    bool IsDeferredFollowUp = false);
+    bool IsDeferredFollowUp = false,
+    // Готовый текст для озвучки БЕЗ повторного хода в LLM: локальный каскад
+    // синтезирует его напрямую через TTS-насос (результат поручения звучит
+    // сразу, без второго вызова модели и без двойной речи). Облачные
+    // транспорты игнорируют поле — их аудио генерирует только серверная
+    // модель, поэтому для них путь follow-up через response.create неизменен.
+    string? DirectSpeech = null);
 
 public sealed record VoiceUsageReport(
     int InputTextTokens,
@@ -212,10 +249,20 @@ public sealed class VoiceToolContext
     public BuddyToolScope Scope { get; init; } = BuddyToolScope.Full;
     /// <summary>Структурный origin вызова; null → адаптер выставит Actor=Voice.</summary>
     public BuddyToolOrigin? Origin { get; init; }
-    /// <summary>Approval-карточка единого gate — вызывается только при policy Ask
-    /// (AllowAll — никогда; RequiresConfirmation — маркер, не gate).
-    /// null → AskEach = отказ.</summary>
+    /// <summary>Подтверждение для Ask, Confirm или защиты после недоверенного ввода.
+    /// Если карточка нужна, но обработчика нет, вызов отклоняется.</summary>
     public BuddyApprovalHandler? ApprovalHandler { get; init; }
+    /// <summary>Политика активного пространства на момент вызова. Задаёт только хост.</summary>
+    public string? SpaceToolAllowlistJson { get; init; }
+    public long? PolicySpaceId { get; init; }
+    public string? SpaceWorkspacePath { get; init; }
+    public Func<bool>? IsCurrentChat { get; init; }
+    /// <summary>Общий признак недоверенного ввода для инструментов этого голосового хода.</summary>
+    public BuddyToolTurnState? TurnState { get; init; }
+    /// <summary>BB-2.62: host-контракт согласия file.* за пределами корней;
+    /// пробрасывается в BuddyToolContext голосовых вызовов. null → выход за
+    /// корни = отказ без карточки (согласия нет и у voice-канала).</summary>
+    public BuddyFileConsentHandler? FileConsentHandler { get; init; }
 }
 
 public sealed record VoiceToolExecutionResult(
@@ -278,7 +325,8 @@ public sealed record VoiceDelegationRequest(
     // BB-079: структурная корреляция к исходному tool-call голосовой сессии
     // (без разбора текста), + scope вызывающего для intersection-политики.
     string? OriginCallId = null,
-    BuddyToolScope? ToolScope = null);
+    BuddyToolScope? ToolScope = null,
+    BuddyToolTurnState? TurnState = null);
 
 public sealed record VoiceDelegationCompleted(
     string JobId,
@@ -289,6 +337,13 @@ public sealed record VoiceDelegationCompleted(
     bool Success,
     string? Error = null);
 
+public sealed record VoiceDelegatedJobInfo(
+    string JobId,
+    string TaskPreview,
+    VoiceDelegationScope Scope,
+    VoiceDelegationOutputMode OutputMode,
+    long EnqueuedUtcMs);
+
 public sealed record VoiceMeetingSnapshot(
     string? MeetingId,
     string MeetingTitle,
@@ -297,7 +352,10 @@ public sealed record VoiceMeetingSnapshot(
     IReadOnlyList<string> AttachedDocuments,
     IReadOnlyList<string> EnabledMcpServers,
     bool MainLlmBusy,
-    int ActiveBackgroundJobs);
+    int ActiveBackgroundJobs,
+    // Активные фоновые поручения (id + краткий текст): по ним Omni может
+    // ссылаться на конкретную джобу при отмене — счётчика одного мало.
+    IReadOnlyList<VoiceDelegatedJobInfo>? ActiveDelegatedJobs = null);
 
 public interface IVoiceMainLlmHost
 {
@@ -305,9 +363,33 @@ public interface IVoiceMainLlmHost
     Task<VoiceDelegationCompleted> ExecuteDelegatedTaskAsync(VoiceDelegationRequest request, CancellationToken ct);
 }
 
+/// <summary>
+/// Статус цели основного контура (thread goal) для голосового канала.
+/// Жизненным циклом цели владеет хост приложения (App.ThreadGoal): голосовая
+/// сторона только читает статус и просит отмену — саму цель она не запускает,
+/// не продолжает и не меняет.
+/// </summary>
+public sealed record VoiceMainGoalStatus(
+    bool Running,
+    string? Goal = null,
+    int Steps = 0,
+    string? LastStatus = null);
+
+public interface IVoiceMainGoalHost
+{
+    Task<VoiceMainGoalStatus> GetMainGoalStatusAsync(CancellationToken ct);
+    /// <summary>true — цель была активна и отмена затребована; false — цели
+    /// нет/уже завершена (отменять «завершённое» — не воскрешение работы).</summary>
+    Task<bool> RequestMainGoalCancelAsync(CancellationToken ct);
+}
+
 public interface IVoiceBrainBridge
 {
     int ActiveJobCount { get; }
+
+    /// <summary>Активные (ещё не завершённые) поручения — снимок для
+    /// ссылок по job_id/task при отмене. Пустой список, когда работы нет.</summary>
+    IReadOnlyList<VoiceDelegatedJobInfo> ActiveJobs { get; }
 
     event Action<int>? ActiveJobCountChanged;
     event Action<VoiceDelegationCompleted>? JobCompleted;
@@ -320,9 +402,16 @@ public interface IVoiceBrainBridge
         Func<VoiceDelegationCompleted, Task>? onCompletedAsync = null,
         // BB-079: структурный контекст гейта — id вызвавшего tool-call и scope.
         string? originCallId = null,
-        BuddyToolScope? toolScope = null);
+        BuddyToolScope? toolScope = null,
+        BuddyToolTurnState? turnState = null);
 
     VoiceMeetingSnapshot PeekMeetingState(int maxRecentTurns = 8);
+
+    /// <summary>Отмена КОНКРЕТНОГО поручения по job_id. true — джоба была
+    /// активна и отмена затребована; false — не найдена/уже завершена
+    /// (повторная отмена завершённого ничего не воскрешает).</summary>
+    bool CancelJob(string jobId);
+
     void CancelAll();
 }
 
@@ -373,6 +462,10 @@ public interface IVoiceAudioPipeline : IDisposable
     float CurrentOutputLevel { get; }
     bool IsOutputPlaying { get; }
     int CurrentResponsePlayedMs { get; }
+    /// <summary>PCM bytes currently queued for playback, not the driver's entire working set.</summary>
+    long? BufferedOutputBytes => null;
+    /// <summary>A stable PCM cursor for captions, separate from the response-relative truncate cursor.</summary>
+    VoicePlaybackClock OutputPlaybackClock => default;
     /// <summary>Микрофонный захват реально жив (устройство стартовало и не отвалилось
     /// посреди сессии). false, если старт микрофона не удался либо захват умер —
     /// речь юзера тогда в сессию НЕ идёт, и дедуп основного mic-канала не вправе

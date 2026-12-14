@@ -49,7 +49,10 @@ public sealed class LocalE5EmbeddingProvider : IMemoryEmbeddingProvider, ILocalE
 {
     private const string LogCat = "Memory";
     private const int MaxSeqLen = 512;          // model card: 512 tokens, с учётом <s>/</s>
-    private const int BatchChunkSize = 32;      // верхняя граница батча — держим паддинг умеренным
+    // Attention buffers scale with batch × padded length². Keep long forwarded texts
+    // from inflating the resident CPU arena for the rest of the meeting.
+    private const int BatchChunkSize = 4;
+    private readonly SemaphoreSlim _inference = new(1, 1);
 
     /// <summary>ID добавленных токенов в пространстве HF tokenizer.json.</summary>
     internal const int HfBosId = 0;    // <s>
@@ -136,9 +139,7 @@ public sealed class LocalE5EmbeddingProvider : IMemoryEmbeddingProvider, ILocalE
         {
             using var lease = await _loader.AcquireAsync(ct).ConfigureAwait(false);
             // ORT синхронный и греет CPU — уводим в пул.
-            var result = await Task.Run(
-                () => lease.Model.Embed(new[] { text }, isQuery)[0], ct).ConfigureAwait(false);
-            return result;
+            return (await RunBatchAsync(lease.Model, [text], isQuery, ct).ConfigureAwait(false))[0];
         }
         catch (OperationCanceledException)
         {
@@ -170,8 +171,7 @@ public sealed class LocalE5EmbeddingProvider : IMemoryEmbeddingProvider, ILocalE
                 var chunkLen = Math.Min(BatchChunkSize, texts.Count - off);
                 var chunk = new string[chunkLen];
                 for (int i = 0; i < chunkLen; i++) chunk[i] = texts[off + i];
-                var vecs = await Task.Run(() => lease.Model.Embed(chunk, isQuery), ct)
-                                     .ConfigureAwait(false);
+                var vecs = await RunBatchAsync(lease.Model, chunk, isQuery, ct).ConfigureAwait(false);
                 Array.Copy(vecs, 0, result, off, chunkLen);
             }
             return result;
@@ -188,6 +188,13 @@ public sealed class LocalE5EmbeddingProvider : IMemoryEmbeddingProvider, ILocalE
         }
     }
 
+    private async Task<float[]?[]> RunBatchAsync(LoadedModel model, string[] chunk, bool isQuery, CancellationToken ct)
+    {
+        await _inference.WaitAsync(ct).ConfigureAwait(false);
+        try { return await Task.Run(() => model.Embed(chunk, isQuery), ct).ConfigureAwait(false); }
+        finally { _inference.Release(); }
+    }
+
     private async Task<LoadedModel> LoadModel(CancellationToken ct)
     {
         _logger?.Info($"E5: loading {_modelPath}", LogCat);
@@ -195,7 +202,9 @@ public sealed class LocalE5EmbeddingProvider : IMemoryEmbeddingProvider, ILocalE
         // уводим в пул, чтобы Acquire не блокировал вызывающий поток.
         return await Task.Run(() =>
         {
-            var opts = new SessionOptions { GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL };
+            using var opts = new SessionOptions { GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+                IntraOpNumThreads = Math.Clamp(Environment.ProcessorCount / 4, 1, 4), InterOpNumThreads = 1 };
+            opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
             var session = new InferenceSession(_modelPath, opts);
             SentencePieceTokenizer tokenizer;
             using (var s = File.OpenRead(_spPath))
@@ -258,11 +267,13 @@ public sealed class LocalE5EmbeddingProvider : IMemoryEmbeddingProvider, ILocalE
     public sealed class LoadedModel : IDisposable
     {
         private readonly InferenceSession _session;
+        private readonly OrtArenaFootprint _footprint;
         private readonly SentencePieceTokenizer _tokenizer;
 
         internal LoadedModel(InferenceSession session, SentencePieceTokenizer tokenizer, int dim)
         {
             _session = session;
+            _footprint = new OrtArenaFootprint(BuddyWorkModule.Memory, session);
             _tokenizer = tokenizer;
             Dimension = dim;
         }
@@ -304,6 +315,7 @@ public sealed class LocalE5EmbeddingProvider : IMemoryEmbeddingProvider, ILocalE
         /// <summary>Эмбеддинг батча: паддинг → один Run → masked mean → L2.</summary>
         public float[]?[] Embed(IReadOnlyList<string> texts, bool isQuery)
         {
+            using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Memory);
             var allIds = new long[texts.Count][];
             int maxLen = 0;
             for (int i = 0; i < texts.Count; i++)
@@ -387,6 +399,10 @@ public sealed class LocalE5EmbeddingProvider : IMemoryEmbeddingProvider, ILocalE
             return dst;
         }
 
-        public void Dispose() => _session.Dispose();
+        public void Dispose()
+        {
+            _footprint.Dispose();
+            _session.Dispose();
+        }
     }
 }

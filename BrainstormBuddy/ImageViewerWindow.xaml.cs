@@ -297,6 +297,34 @@ public partial class ImageViewerWindow : Window
         Viewport.CaptureMouse();
     }
 
+    // ── Оригинал: копировать / сохранить ───────────────────────────────────
+
+    private ChatImageTileVm? CurrentTile => _index >= 0 && _index < _tiles.Count ? _tiles[_index] : null;
+
+    /// <summary>«Копировать» — оригинал PNG+bitmap в буфер (вставляется в Paint/
+    /// Telegram). Оригинал недоступен → копируем кадр, который сейчас на экране.</summary>
+    private async void OnCopyClick(object sender, RoutedEventArgs e)
+    {
+        var tile = CurrentTile;
+        var flow = _flow;
+        if (tile == null || flow == null) return;
+        if (await ChatImageCommands.CopyToClipboardAsync(tile, flow,
+                Picture.Source as BitmapSource ?? tile.Thumb))
+            (System.Windows.Application.Current as App)?.PushOverlayToast(ToastKind.Info,
+                App.TT("L_ImgCopied", "Изображение скопировано"), tile.FileName);
+    }
+
+    /// <summary>«Сохранить как…» — байты оригинала побайтово под исходным именем
+    /// и расширением (никакой перекодировки экранного кадра).</summary>
+    private async void OnSaveAsClick(object sender, RoutedEventArgs e)
+    {
+        var tile = CurrentTile;
+        var flow = _flow;
+        if (tile == null || flow == null) return;
+        try { await ChatImageCommands.SaveOriginalAsAsync(tile, flow, this); }
+        catch (Exception ex) { (System.Windows.Application.Current as App)?.Logger.Error("ImageViewer: save failed", ex, "UI"); }
+    }
+
     private void OnViewportMouseMove(object sender, System.Windows.Input.MouseEventArgs e)
     {
         if (!_panning) return;

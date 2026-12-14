@@ -378,6 +378,9 @@ public partial class PreCallBriefWindow : Window
     };
 
     private string T(string key) => App.Current?.T(key) ?? key;
+    /// <summary>Локализация с RU-fallback: ключ может ещё не существовать в Strings —
+    /// тогда показываем русский дефолт вместо самого ключа.</summary>
+    private string T2(string key, string fallback) => T(key) is { } s && s != key ? s : fallback;
     /// <summary>Форматированная локализация: шаблон из ресурсов + аргументы.</summary>
     private string Lf(string key, params object[] args)
         => string.Format(System.Globalization.CultureInfo.CurrentUICulture, T(key), args);
@@ -418,6 +421,44 @@ public partial class PreCallBriefWindow : Window
 
     private static MemoryItem? OpenItemOf(object sender)
         => ((sender as FrameworkElement)?.Tag ?? (sender as FrameworkElement)?.DataContext) as MemoryItem;
+
+    /// <summary>«Неактуально» у факта: статус Invalidated — запись остаётся в БД,
+    /// помеченной неактуальной; строка сразу уходит из списка. Без подтверждения,
+    /// как «✕» у открытых пунктов.</summary>
+    private void OnFactIrrelevant(object sender, RoutedEventArgs e)
+    {
+        if (_store == null || OpenItemOf(sender) is not { } it) return;
+        try { _store.SetStatus(it.Id, MemoryItemStatus.Invalidated); }
+        catch (Exception ex)
+        {
+            App.Current?.Logger?.Warn($"PreCallBrief fact invalidate failed: {ex.Message}", LogCategory);
+            return;
+        }
+        RemoveFactRow(it.Id);
+    }
+
+    /// <summary>«Удалить» у факта: полное удаление записи из БД без подтверждения —
+    /// по кнопке «Удалить» отдельным действием от «Неактуально».</summary>
+    private void OnFactDelete(object sender, RoutedEventArgs e)
+    {
+        if (_store == null || OpenItemOf(sender) is not { } it) return;
+        try { _store.HardDeleteItem(it.Id); }
+        catch (Exception ex)
+        {
+            App.Current?.Logger?.Warn($"PreCallBrief fact delete failed: {ex.Message}", LogCategory);
+            return;
+        }
+        RemoveFactRow(it.Id);
+    }
+
+    /// <summary>Убрать строку факта из списка; опустевший список → FactsEmpty.</summary>
+    private void RemoveFactRow(long itemId)
+    {
+        if (FactsList.ItemsSource is not System.Collections.IEnumerable src) return;
+        var rows = src.OfType<BriefRow>().Where(r => r.Item.Id != itemId).ToList();
+        FactsList.ItemsSource = rows;
+        FactsEmpty.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
 
     /// <summary>«✓ Закрыть»: вопрос решён — Superseded, исчезает из активных.</summary>
     private void OnOpenResolve(object sender, RoutedEventArgs e)
@@ -464,11 +505,24 @@ public partial class PreCallBriefWindow : Window
             BadgeForeground = w.TryFindResource(badgeBrushKey) as Brush
                               ?? w.TryFindResource("TextBrush") as Brush
                               ?? Brushes.LightGray;
+            // Подписи/подсказки действий факта: T2 отдаёт русский дефолт,
+            // если ключ Strings вдруг отсутствует в текущем словаре.
+            IrrelevantLabel = w.T2("L_PB_FactIrrelevant", "Неактуально");
+            DeleteLabel = w.T2("L_PB_FactDelete", "Удалить");
+            IrrelevantTip = w.T2("L_PB_TT_FactIrrelevant",
+                "Пометить факт неактуальным — запись остаётся в памяти");
+            DeleteTip = w.T2("L_PB_TT_FactDelete",
+                "Удалить факт из памяти без подтверждения");
         }
         public string TypeLabel { get; }
         public string Content { get; }
         public Brush BadgeForeground { get; }
-        /// <summary>Исходный пункт (для действий «Закрыть/В чат/✕» строки открытых).</summary>
+        public string IrrelevantLabel { get; }
+        public string DeleteLabel { get; }
+        public string IrrelevantTip { get; }
+        public string DeleteTip { get; }
+        /// <summary>Исходный пункт (для действий строки: «Закрыть/В чат/✕» у
+        /// открытых, «Неактуально/Удалить» у фактов).</summary>
         public MemoryItem Item { get; }
     }
 

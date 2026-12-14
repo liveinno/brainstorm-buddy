@@ -27,6 +27,11 @@ public enum SpaceToolDecision
     Allow,
     /// <summary>Пространство требует подтверждения (global Allow/Ask → карточка).</summary>
     Confirm,
+    /// <summary>Маршрут (выбор инструментов рутины/планировщика) разрешает
+    /// обычный вызов: глобальный Ask уже авторизован сохранённым выбором —
+    /// карточки нет. В отличие от Allow НЕ снимает щит недоверенного ввода
+    /// (capability-bound, не taint-exception) и не отменяет Deny/Confirm/preset.</summary>
+    Scoped,
     /// <summary>Пространство запрещает вызов.</summary>
     Deny,
 }
@@ -43,6 +48,11 @@ public sealed class SpaceToolPolicySpec
     public List<string> ConfirmTools { get; set; } = new();
     /// <summary>Allowlist команд для os_command: «python», «pytest», «git status» (префикс «команда + аргументы»).</summary>
     public List<string> AllowedCommands { get; set; } = new();
+    /// <summary>Capability-bound маршрута (выбор инструментов рутины): при
+    /// непустом списке инструменты вне его — Deny, перечисленные получают
+    /// решение <see cref="SpaceToolDecision.Scoped"/> (Ask удовлетворён выбором,
+    /// но Deny/Confirm/preset и недоверенный ввод продолжают действовать).</summary>
+    public List<string> ScopedTools { get; set; } = new();
     /// <summary>Диагностика: текст ошибки разбора JSON (сам парсинг не падает — Inherit).</summary>
     public string? ParseError { get; set; }
     /// <summary>Преобразование обратно в ToolAllowlistJson (всегда с «preset»).</summary>
@@ -56,6 +66,7 @@ public sealed class SpaceToolPolicySpec
         if (DeniedTools.Count > 0) obj["denied_tools"] = new JsonArray(DeniedTools.Select(t => JsonValue.Create(t)).ToArray());
         if (AllowedCommands.Count > 0) obj["allowed_commands"] = new JsonArray(AllowedCommands.Select(t => JsonValue.Create(t)).ToArray());
         if (ConfirmTools.Count > 0) obj["confirm_tools"] = new JsonArray(ConfirmTools.Select(t => JsonValue.Create(t)).ToArray());
+        if (ScopedTools.Count > 0) obj["scoped_tools"] = new JsonArray(ScopedTools.Select(t => JsonValue.Create(t)).ToArray());
         return obj.ToJsonString();
     }
 }
@@ -100,6 +111,7 @@ public static class SpaceToolPolicy
             ReadStringList(node, "denied_tools", spec.DeniedTools);
             ReadStringList(node, "confirm_tools", spec.ConfirmTools);
             ReadStringList(node, "allowed_commands", spec.AllowedCommands);
+            ReadStringList(node, "scoped_tools", spec.ScopedTools);
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
@@ -127,7 +139,9 @@ public static class SpaceToolPolicy
         }
     }
 
-    /// <summary>Явные списки перекрывают пресет: denied → allow → confirm → preset.</summary>
+    /// <summary>Явные списки перекрывают пресет: denied → scoped-bound → confirm →
+    /// allow → preset → scoped (маршрутный выбор рутины — capability bound:
+    /// не снимает Deny/Confirm/preset и щит недоверенного ввода).</summary>
     public static SpaceToolDecision Evaluate(
         SpaceToolPolicySpec? spec, BuddyToolDescriptor tool,
         string? command = null, string? commandArgs = null)
@@ -136,6 +150,14 @@ public static class SpaceToolPolicy
 
         if (MatchesAny(spec.DeniedTools, tool))
             return SpaceToolDecision.Deny;
+
+        var scoped = MatchesAny(spec.ScopedTools, tool);
+        // Capability-bound маршрута: выбор инструментов — граница, не исключение.
+        if (!scoped && spec.ScopedTools.Count > 0)
+            return SpaceToolDecision.Deny;
+
+        if (MatchesAny(spec.ConfirmTools, tool))
+            return SpaceToolDecision.Confirm;
 
         if (MatchesAny(spec.AllowedTools, tool))
         {
@@ -146,16 +168,26 @@ public static class SpaceToolPolicy
             return SpaceToolDecision.Allow;
         }
 
-        if (MatchesAny(spec.ConfirmTools, tool))
-            return SpaceToolDecision.Confirm;
-
-        return spec.Preset switch
+        var preset = spec.Preset switch
         {
             SpaceToolPreset.InterviewSafe => EvaluateInterviewSafe(tool),
             SpaceToolPreset.WorkMeeting => EvaluateWorkMeeting(tool),
             SpaceToolPreset.PersonalCopilot => EvaluatePersonalCopilot(tool, spec, command, commandArgs),
             _ => SpaceToolDecision.None,
         };
+        if (preset != SpaceToolDecision.None) return preset;
+
+        if (scoped)
+        {
+            // scoped os_command: сохранённый выбор рутины авторизует вызов,
+            // но per-command allowlist пространства в силе → Confirm.
+            if (IsOsCommand(tool) && spec.AllowedCommands.Count > 0 &&
+                !CommandAllowed(spec, command, commandArgs))
+                return SpaceToolDecision.Confirm;
+            return SpaceToolDecision.Scoped;
+        }
+
+        return SpaceToolDecision.None;
     }
 
     /// <summary>Строгий read-only: без shell/записи/patch/telegram/browser/desktop-контроля.</summary>
@@ -196,7 +228,8 @@ public static class SpaceToolPolicy
     /// <summary>Пишущие пути file.* (patch/write/rename/delete). find/read/view_image — read-only.</summary>
     private static bool IsWritePathTool(BuddyToolDescriptor tool)
         => NameIs(tool, "file.write", "file_write", "file.rename", "file_rename",
-            "file.delete", "file_delete", "file.patch", "file_patch");
+            "file.delete", "file_delete", "file.patch", "file_patch", "meeting.export_minutes", "meeting.export_transcript",
+            "meeting.clear_history", "meeting.new_thread");
 
     private static bool IsTelegramSendTool(BuddyToolDescriptor tool)
         => tool.Name.StartsWith("telegram_send", StringComparison.OrdinalIgnoreCase)
@@ -286,6 +319,7 @@ public static class SpaceToolPolicy
                "file.write", "file_write", "file.patch", "file_patch",
                "file.rename", "file_rename", "file.delete", "file_delete",
                "browser.act", "browser_act")
+           || IsWritePathTool(tool)
            || tool.Group == BuddyToolGroup.DesktopControl
            || IsTelegramSendTool(tool);
 
@@ -313,7 +347,7 @@ public static class SpaceToolPolicy
         if (output == null) return;
         foreach (var key in output.ToArray().Select(p => p.Key))
         {
-            if (StructuralFieldKeys.Contains(key)) continue;
+            if (StructuralFieldKeys.Contains(key) || IsWebResultMetadata(source, key)) continue;
             var cur = output[key];
             var wrapped = WrapNode(cur, source);
             if (!ReferenceEquals(wrapped, cur)) output[key] = wrapped;
@@ -334,6 +368,9 @@ public static class SpaceToolPolicy
         foreach (var key in obj.ToArray().Select(p => p.Key))
         {
             if (StructuralFieldKeys.Contains(key)) continue;
+            if (source == "browser_screenshot" && key == "capture_id" && obj[key] is JsonValue id && id.TryGetValue<string>(out var token) && Guid.TryParseExact(token, "N", out _)) continue;
+            if (source == "browser_snapshot" && key == "href" && obj[key] is JsonValue link && link.TryGetValue<string>(out var href) &&
+                Uri.TryCreate(href, UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http" && uri.UserInfo.Length == 0) continue;
             var cur = obj[key];
             var wrapped = WrapNode(cur, source);
             if (!ReferenceEquals(wrapped, cur)) obj[key] = wrapped;
@@ -358,12 +395,16 @@ public static class SpaceToolPolicy
         "destination", "tainted", "tool", "server",
     };
 
-    /// <summary>Вывод помечен недоверенным (tainted) либо источник — внешний контент.</summary>
+    // Only these top-level fields are assigned by the web executors. Nested results,
+    // statistics and overview text remain untrusted.
+    private static bool IsWebResultMetadata(string source, string key) =>
+        source is ("web_search" or "keyword_stats") && key is ("provider" or "engine" or "status" or "kind" or "as_of");
+
+    /// <summary>External data is untrusted; a host-only refusal does not read an external source.</summary>
     public static bool ResultIsUntrusted(BuddyToolDescriptor tool, BuddyToolResult result)
     {
-        if (IsUntrustedSource(tool)) return true;
-        var flag = result.Output?["tainted"];
-        return flag is JsonValue v && v.TryGetValue<bool>(out var b) && b;
+        if (result.Output?["tainted"] is JsonValue v && v.TryGetValue<bool>(out var b) && b) return true;
+        return !result.IsHostDiagnostic && IsUntrustedSource(tool);
     }
 
     // ---- workspace-резолв путей и защита системных/секретных файлов ----
@@ -378,66 +419,31 @@ public static class SpaceToolPolicy
         out string fullPath, out string denyReason)
     {
         fullPath = "";
-        if (roots.TryResolve(raw, out fullPath, out denyReason))
-        {
-            if (IsProtectedPath(fullPath, out var protectedReason))
-            {
-                denyReason = protectedReason;
-                fullPath = "";
-                return false;
-            }
-            return true;
-        }
-        denyReason = "";
 
         var ws = NormalizeWorkspacePath(workspacePath);
-        if (ws == null || string.IsNullOrWhiteSpace(raw))
+        if (ws == null || string.IsNullOrWhiteSpace(raw)) return roots.TryResolve(raw, out fullPath, out denyReason);
+        var expanded = Environment.ExpandEnvironmentVariables(raw);
+        var full = FileRootsGuard.AbsolutePath(expanded, ws);
+        if (full == null || !FileRootsGuard.IsInside(full, ws) || FileRootsGuard.HasParentSegment(expanded))
         {
-            denyReason = ws == null ? "path is outside configured file roots" : "path is empty";
+            if (Path.IsPathFullyQualified(expanded) && !FileRootsGuard.HasParentSegment(expanded))
+                return roots.TryResolve(raw, out fullPath, out denyReason);
+            denyReason = "path is outside the active workspace";
             return false;
         }
-        string full;
-        try
-        {
-            var expanded = Environment.ExpandEnvironmentVariables(raw.Trim());
-            full = Path.IsPathRooted(expanded)
-                ? Path.GetFullPath(expanded)
-                : Path.GetFullPath(Path.Combine(ws, expanded));
-            full = FileRootsGuard.ResolveExistingLinks(full);
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            denyReason = "path is invalid";
-            return false;
-        }
-        if (!FileRootsGuard.IsInside(full, ws))
-        {
-            denyReason = "path is outside configured file roots and space workspace";
-            return false;
-        }
-        if (IsProtectedPath(full, out var reason))
-        {
-            denyReason = reason;
-            return false;
-        }
+        if (IsUnavailableOrProtected(full, out denyReason, ws)) return false;
         fullPath = full;
         return true;
     }
 
-    /// <summary>Нормализованный WorkspacePath (reparse-резолвнутый) или null.</summary>
+    /// <summary>Абсолютный WorkspacePath без перенаправлений и защищённых компонентов.</summary>
     public static string? NormalizeWorkspacePath(string? workspacePath)
     {
         if (string.IsNullOrWhiteSpace(workspacePath)) return null;
-        try
-        {
-            var ws = Path.GetFullPath(Environment.ExpandEnvironmentVariables(workspacePath.Trim()));
-            ws = FileRootsGuard.ResolveExistingLinks(ws);
-            return ws.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            return null;
-        }
+        var raw = Environment.ExpandEnvironmentVariables(workspacePath);
+        if (FileRootsGuard.HasParentSegment(raw)) return null;
+        var full = FileRootsGuard.AbsolutePath(raw);
+        return !IsUnavailableOrProtected(full, out _, full) && !File.Exists(full) ? full : null;
     }
 
     private static readonly string[] ProtectedDirMarkers =
@@ -448,59 +454,89 @@ public static class SpaceToolPolicy
     /// <summary>
     /// Блок точечных инструментов для системных каталогов и секретных файлов —
     /// действует ПОВЕРХ file roots/WorkspacePath (корень = C:\ не открывает Windows).
-    /// Каталог данных Buddy закрыт целиком, кроме служебной папки file-backups.
+    /// Служебная запись file_patch в file-backups не даёт инструментам доступ к профилю.
     /// </summary>
     public static bool IsProtectedPath(string fullPath, out string reason)
+        => IsUnavailableOrProtected(FileRootsGuard.AbsolutePath(fullPath), out reason);
+
+    internal static bool IsUnavailableOrProtected(string? p, out string reason, string? workspace = null)
     {
         reason = "";
-        var p = fullPath;
+        if (p == null)
+        {
+            reason = "path is not an ordinary absolute path";
+            return true;
+        }
 
         foreach (var systemRoot in SystemRoots())
         {
-            if (FileRootsGuard.IsInside(p, systemRoot))
+            if (InsideProtectedDirectory(p, systemRoot))
             {
                 reason = "path is inside a protected system directory";
                 return true;
             }
         }
 
-        var dataRoot = BuddyDataRoot();
-        var backupRoot = DefaultBackupRoot();
-        if (dataRoot != null && FileRootsGuard.IsInside(p, dataRoot) &&
-            !(backupRoot != null && FileRootsGuard.IsInside(p, backupRoot)))
+        var activeProfile = BuddyDataRoot();
+        // Only the bound space's own directory tree is a workspace grant. FileRoots,
+        // consent cards and arbitrary paths never get this profile exception. The
+        // workspace must live strictly below <profile>\spaces — spaces\<slug> or
+        // spaces\<slug>\threads\<id>; the spaces root itself is never managed, so
+        // sibling spaces and other threads' folders stay protected.
+        var managed = activeProfile != null && workspace != null &&
+            IsStrictlyInside(workspace, Path.Combine(activeProfile, "spaces")) &&
+            FileRootsGuard.IsInside(p, workspace);
+        if (!managed && (activeProfile == null || InsideProtectedDirectory(p, activeProfile) ||
+            InsideProtectedDirectory(p, ProfileDirectory(Environment.SpecialFolder.ApplicationData)) ||
+            InsideProtectedDirectory(p, ProfileDirectory(Environment.SpecialFolder.LocalApplicationData))))
         {
             reason = "path is inside Buddy profile data (contains secrets)";
             return true;
         }
 
-        var name = Path.GetFileName(p);
-        var ext = Path.GetExtension(p);
-        if (SecretFileNames.Contains(name) || SecretExtensions.Contains(ext) ||
-            (name.StartsWith("id_", StringComparison.OrdinalIgnoreCase) &&
-             !name.EndsWith(".pub", StringComparison.OrdinalIgnoreCase)) ||
-            name.Contains("credential", StringComparison.OrdinalIgnoreCase) ||
-            name.Contains("secret", StringComparison.OrdinalIgnoreCase))
+        foreach (var name in p.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
         {
-            reason = "path looks like a secret/credential file";
-            return true;
-        }
-
-        var segments = p.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar,
-            StringSplitOptions.RemoveEmptyEntries);
-        foreach (var seg in segments)
-        {
-            if (ProtectedDirMarkers.Contains(seg, StringComparer.OrdinalIgnoreCase))
+            if (ProtectedDirMarkers.Contains(name, StringComparer.OrdinalIgnoreCase) ||
+                SecretFileNames.Contains(name) || SecretExtensions.Contains(Path.GetExtension(name)) ||
+                name.StartsWith(".env.", StringComparison.OrdinalIgnoreCase) ||
+                (name.StartsWith("id_", StringComparison.OrdinalIgnoreCase) && !name.EndsWith(".pub", StringComparison.OrdinalIgnoreCase)) ||
+                name.Contains("credential", StringComparison.OrdinalIgnoreCase) || name.Contains("secret", StringComparison.OrdinalIgnoreCase))
             {
-                reason = $"path is inside protected directory '{seg}'";
+                reason = "path contains a protected or secret name";
                 return true;
             }
+        }
+        if (FileRootsGuard.ResolvePhysical(p) == null)
+        {
+            reason = "path is redirected, aliased or inaccessible";
+            return true;
         }
         return false;
     }
 
+    private static bool InsideProtectedDirectory(string path, string? directory)
+    {
+        if (string.IsNullOrEmpty(directory)) return false;
+        if (FileRootsGuard.IsInside(path, directory, StringComparison.OrdinalIgnoreCase)) return true;
+        // A redirected profile/system folder is also protected under its real name.
+        var physical = OperatingSystem.IsWindows() ? WindowsFileIdentity.FinalDirectory(directory) : null;
+        return physical != null && FileRootsGuard.IsInside(path, physical, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>path строго НИЖЕ root (равенство не считается): проверка,
+    /// что workspace — подкаталог, а не сам корень spaces.</summary>
+    private static bool IsStrictlyInside(string path, string root)
+    {
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var p = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var r = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return p.Length > r.Length && p.StartsWith(r, cmp)
+            && (p[r.Length] == Path.DirectorySeparatorChar || p[r.Length] == Path.AltDirectorySeparatorChar);
+    }
+
     private static readonly HashSet<string> SecretFileNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".env", ".env.local", ".env.production", ".env.development", ".netrc",
+        ".env", ".netrc", ".npmrc", ".pypirc", ".git-credentials",
         "web.config", "appsettings.secrets.json", "credentials.json",
     };
 
@@ -528,18 +564,21 @@ public static class SpaceToolPolicy
         }
     }
 
-    /// <summary>Корень данных профиля Buddy: BUDDY_DATA_DIR или LocalApplicationData\BrainstormBuddy.</summary>
+    private static string? ProfileDirectory(Environment.SpecialFolder folder)
+    {
+        var parent = Environment.GetFolderPath(folder);
+        return string.IsNullOrEmpty(parent) ? null : Path.Combine(parent, "BrainstormBuddy");
+    }
+
+    /// <summary>Тот же путь, что AppDataDir хоста: BUDDY_DATA_DIR или %APPDATA%\BrainstormBuddy.</summary>
     public static string? BuddyDataRoot()
     {
         var raw = Environment.GetEnvironmentVariable("BUDDY_DATA_DIR");
         if (string.IsNullOrWhiteSpace(raw))
-            raw = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "BrainstormBuddy");
+            return ProfileDirectory(Environment.SpecialFolder.ApplicationData);
         try
         {
-            return Path.GetFullPath(Environment.ExpandEnvironmentVariables(raw.Trim()))
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(raw));
         }
         catch { return null; }
     }

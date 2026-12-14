@@ -27,6 +27,7 @@ namespace BrainstormBuddy.Voice.Tools;
 public sealed class DelegateToMainLlmTool : IVoiceTool, IBuddyTool
 {
     private readonly IVoiceBrainBridge _bridge;
+    private readonly Func<VoiceToolContext, string, CancellationToken, Task<bool>>? _attachClarification;
 
     // BB-079: схема общая для обеих фасадов (реестр клонирует её при
     // сериализации деклараций — совместное владение безопасно).
@@ -60,25 +61,29 @@ public sealed class DelegateToMainLlmTool : IVoiceTool, IBuddyTool
                     "voice_brief_only"),
                 ["description"] = "Куда выводить результат: голос+чат, только чат, только голос.",
             },
+            ["continue_active"] = new JsonObject
+            {
+                ["type"] = "boolean",
+                ["description"] = "For an explicit owner clarification to the current Main LLM task. Buddy forwards the actual microphone words, not task. No new job is started.",
+            },
         },
         ["required"] = new JsonArray("task"),
     };
 
-    public DelegateToMainLlmTool(IVoiceBrainBridge bridge)
+    public DelegateToMainLlmTool(IVoiceBrainBridge bridge,
+        Func<VoiceToolContext, string, CancellationToken, Task<bool>>? attachClarification = null)
     {
         ArgumentNullException.ThrowIfNull(bridge);
         _bridge = bridge;
+        _attachClarification = attachClarification;
     }
 
     /// <summary>Имя function-call (единственный диспатчируемый id прямой
     /// регистрации в VoiceToolRegistry — ToolId голосовой команды).</summary>
     /// <summary>Текст описания (общий для IVoiceTool и Buddy-фасада).</summary>
-    private const string DescriptionText = "Делегирует задачу основной LLM главного окна в фоне. У основной " +
-            "модели ВСЕ инструменты (полный набор desktop_*/browser_*/file_*/os_*/web_*/memory_*) и ПОЛНАЯ " +
-            "история основного чата — передавай ей всё, чего нет в твоих объявленных инструментах, и любые " +
-            "сложные многошаговые сценарии (окна, приложения, файлы, документы, память, MCP, длинный ответ). " +
-            "ПРАВИЛО: не отвечай «не могу/нет доступа», пока не исчерпал свои инструменты и эту делегацию. " +
-            "Возвращает мгновенное подтверждение; итог придёт отдельным уведомлением.";
+    private const string DescriptionText = "Delegate a new task to the Main LLM with the current scope and both permission profiles. " +
+        "For an explicit clarification to its current task, set continue_active=true (e.g. «Уточнение к текущей задаче: …»). " +
+        "On attached, acknowledge once; the active response continues in the main chat. Do not start a second task if the clarification is refused.";
 
     public static string ToolName => "delegate_to_main_llm";
 
@@ -107,7 +112,7 @@ public sealed class DelegateToMainLlmTool : IVoiceTool, IBuddyTool
         JsonElement arguments,
         VoiceToolContext context,
         CancellationToken ct)
-        => Task.FromResult(ExecuteCore(arguments, context));
+        => ExecuteCoreAsync(arguments, context, ct);
 
     // ── IBuddyTool ──────────────────────────────────────────────────────
 
@@ -120,7 +125,7 @@ public sealed class DelegateToMainLlmTool : IVoiceTool, IBuddyTool
         CancellationToken ct)
         => Task.FromResult(BuddyToolAvailability.Ok);
 
-    public Task<BuddyToolResult> ExecuteAsync(
+    public async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments,
         BuddyToolContext context,
         CancellationToken ct)
@@ -133,6 +138,7 @@ public sealed class DelegateToMainLlmTool : IVoiceTool, IBuddyTool
             CallId = context.CallId,
             MeetingKey = context.MeetingKey,
             MemoryMeetingId = context.MemoryMeetingId,
+            IsCurrentChat = context.IsCurrentChat,
             SubmitAsyncFollowUp = context.SubmitFollowUp is { } followUp
                 ? r => followUp(new BuddyToolResult(
                     r.IsError ? BuddyToolResultKind.ExecutorError : BuddyToolResultKind.Success,
@@ -143,24 +149,47 @@ public sealed class DelegateToMainLlmTool : IVoiceTool, IBuddyTool
             SetBackgroundWorkActive = context.SetBackgroundWorkActive,
             Origin = context.Origin,
             Scope = context.Scope,
+            SpaceToolAllowlistJson = context.SpaceToolAllowlistJson,
+            PolicySpaceId = context.PolicySpaceId,
+            TurnState = context.TurnState ?? new BuddyToolTurnState { HasUntrustedInput = context.HasUntrustedInputInTurn },
             ApprovalHandler = context.ApprovalHandler,
+            FileConsentHandler = context.FileConsentHandler,
         };
 
-        var result = ExecuteCore(arguments, voiceContext);
+        var result = await ExecuteCoreAsync(arguments, voiceContext, ct).ConfigureAwait(false);
         var payload = result.ImmediatePayload.DeepClone() as JsonObject ?? new JsonObject();
-        return Task.FromResult(new BuddyToolResult(
+        return new BuddyToolResult(
             result.IsError ? BuddyToolResultKind.ExecutorError : BuddyToolResultKind.Success,
             Output: payload,
             UserMessage: result.IsError ? payload["message"]?.GetValue<string>() : null,
-            // Делегация — всегда deferred: ack сразу, финал через follow-up.
-            DeferredFollowUp: !result.IsError,
-            FollowUpHint: result.FollowUpSpeechHint));
+            DeferredFollowUp: !result.IsError && payload.ContainsKey("job_id"),
+            FollowUpHint: result.FollowUpSpeechHint);
     }
 
     // ── Общий enqueue-контур ────────────────────────────────────────────
 
-    private VoiceToolExecutionResult ExecuteCore(JsonElement arguments, VoiceToolContext context)
+    private async Task<VoiceToolExecutionResult> ExecuteCoreAsync(JsonElement arguments, VoiceToolContext context, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+        var turn = context.TurnState;
+        var isClarification = VoiceMainClarification.IsExplicit(turn?.OwnerUtterance);
+        if (isClarification || arguments.TryGetProperty("continue_active", out var attach) && attach.ValueKind == JsonValueKind.True)
+        {
+            if (_attachClarification == null || !isClarification ||
+                context.Origin is not { Actor: BuddyToolActor.Voice, ParentActor: null } ||
+                turn is not { OwnerFromMicrophone: true, HasUntrustedInput: false, OwnerUtterance: { } utterance })
+                return ClarificationResult("clarification-not-authorized", true);
+            if (!turn.TryClaimVoiceClarification()) return ClarificationResult("clarification-already-handled", true);
+            return await _attachClarification(context, utterance.Trim(), ct).ConfigureAwait(false)
+                ? ClarificationResult("attached", false)
+                : ClarificationResult("no-active-turn", true);
+        }
+
+        static VoiceToolExecutionResult ClarificationResult(string code, bool error) => new(
+            new JsonObject { [error ? "error" : "status"] = code }, error,
+            error ? "Tell the user this clarification did not reach a running task. Do not start another task."
+                : "Confirm briefly that the clarification was added. Do not claim the task has finished.");
+
         var task = arguments.TryGetProperty("task", out var taskEl) &&
                    taskEl.ValueKind == JsonValueKind.String
             ? taskEl.GetString()
@@ -201,7 +230,8 @@ public sealed class DelegateToMainLlmTool : IVoiceTool, IBuddyTool
                 context.MeetingKey,
                 onCompletedAsync: done => OnDelegationDoneAsync(context, done),
                 originCallId: context.CallId,
-                toolScope: context.Scope);
+                toolScope: context.Scope,
+                turnState: context.TurnState);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -240,6 +270,13 @@ public sealed class DelegateToMainLlmTool : IVoiceTool, IBuddyTool
         try { context.SetBackgroundWorkActive?.Invoke(_bridge.ActiveJobCount > 0); }
         catch { /* UI/контроллер мог уже отписаться — не критично */ }
 
+        // Явная отмена (Omni через cancel_delegated_task / CancelAll при стопе
+        // сессии) — НЕ «результат»: пользователь уже получил квитанцию отмены
+        // от самого инструмента отмены, а при остановке сессии уведомлять
+        // поздно. Уведомление «поручение не удалось» после «отменено» — это
+        // двойная речь и воскрешение мёртвой работы.
+        if (done.Error == "cancelled") return Task.CompletedTask;
+
         var payload = new JsonObject
         {
             ["status"] = done.Success ? "done" : "error",
@@ -257,6 +294,17 @@ public sealed class DelegateToMainLlmTool : IVoiceTool, IBuddyTool
                 ? "Коротко скажи пользователю, что поручение выполнено, а полный результат уже отправлен в чат."
                 : "Передай пользователю итог поручения голосом по voice_brief, коротко и без чтения длинных списков.";
 
+        // Мгновенная озвучка без второго вызова LLM (локальный каскад): бриф
+        // уже зачищен VoiceSpeechSanitizer и уложен в лимит — транспорт
+        // синтезирует его напрямую через TTS-насос. Для облачного транспорта
+        // поле игнорируется: его аудио генерирует серверная модель по
+        // voice_brief + hint, как и прежде.
+        var directSpeech = !done.Success
+            ? "Фоновое поручение завершилось с ошибкой."
+            : string.IsNullOrWhiteSpace(done.VoiceBrief)
+                ? "Поручение выполнено — полный результат уже отправлен в чат."
+                : done.VoiceBrief;
+
         try
         {
             // IsDeferredFollowUp=true: это ФИНАЛЬНЫЙ результат вызова, а не
@@ -269,7 +317,8 @@ public sealed class DelegateToMainLlmTool : IVoiceTool, IBuddyTool
                 IsError: !done.Success,
                 NonBlocking: true,
                 FollowUpSpeechHint: hint,
-                IsDeferredFollowUp: true));
+                IsDeferredFollowUp: true,
+                DirectSpeech: directSpeech));
         }
         catch { /* сессия могла закрыться до прихода результата */ }
 

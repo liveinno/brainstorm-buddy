@@ -10,8 +10,10 @@ using BrainstormBuddy.Media;
 using BrainstormBuddy.Memory;
 using BrainstormBuddy.Services;
 using BrainstormBuddy.Telegram;
+using BrainstormBuddy.Tools;
 using BrainstormBuddy.Tools.Host;
 using BrainstormBuddy.Transcription;
+using BrainstormBuddy.Memory.Spaces;
 
 
 namespace BrainstormBuddy;
@@ -89,6 +91,8 @@ public partial class App
                     new TelegramBuddyHost(this),
                     log: (level, msg) => Logger.Info($"[tg:{level}] {msg}", "Telegram"));
                 _telegramBot = svc;
+                svc.SetOwnerGoal = (goal, chat, token) => Dispatcher.InvokeAsync(
+                    async () => (await ReplaceOwnerGoalAsync(goal, chat, token).ConfigureAwait(true)).Message).Task.Unwrap();
                 // BB-083: мост пространств — /space, /threads, переключение режима авто/pin.
                 try { svc.Spaces = _spacesBridge ??= new AppSpacesBridge(this); }
                 catch (Exception ex) { Logger.Warn($"Telegram spaces bridge attach failed: {ex.Message}", "Telegram"); }
@@ -133,6 +137,14 @@ public partial class App
     public ITelegramSendGateway? GetTelegramSendGateway()
         => _telegramBot; // TelegramBotService : ITelegramSendGateway
 
+    /// <summary>
+    /// Мост «спойлеры Telegram -> главный чат» (BB-085): бот просит спрятать блоки
+    /// (транскрипты/превью пачки) сворачиваемыми секциями в пузыре <see cref="QaPair"/>.
+    /// Реализация хранения живёт в UI-части приложения; сюда подставляется делегат.
+    /// </summary>
+    internal Action<QaPair, IReadOnlyList<TelegramSpoilerBlock>>? TelegramSpoilersAttacher = (pair, blocks) =>
+        pair.SetTelegramSpoilers(blocks);
+
     private void OnTelegramBotStatusChanged(TelegramBotStatus status)
     {
         try
@@ -157,7 +169,8 @@ public partial class App
     /// пузыре, UI-ветки движка уже безопасны к отсутствующему оверлею.
     /// </summary>
     internal async Task<TelegramAgentReply> AskMainLlmForExternalChannelAsync(
-        string text, string? imagePath, bool syncToMainChat, CancellationToken ct)
+        string text, string? imagePath, bool syncToMainChat, CancellationToken ct,
+        TelegramAskRequest? meta = null)
     {
         if (Config.Ui.LlmDisabled)
             return new TelegramAgentReply("", null, TT("L_LlmDisabledMark", "LLM выключен"));
@@ -247,20 +260,42 @@ public partial class App
             ImageTiles = tiles ?? new List<ChatImageTileVm>(),
         };
 
+        // Спойлер-блоки Telegram (транскрипты/превью пачки): хост прячет их
+        // сворачиваемыми секциями в пузыре главного чата; промпт LLM не меняется.
+        if (meta?.Spoilers is { Count: > 0 } spoilerBlocks)
+        {
+            try { TelegramSpoilersAttacher?.Invoke(pair, spoilerBlocks); }
+            catch (Exception ex) { Logger.Warn($"Telegram: spoiler attach failed: {ex.Message}", "Telegram"); }
+        }
+
+        // Полные исходные тексты элементов синхронизируемой Telegram-пачки →
+        // хранилище контекста встречи ДО ask: уже в этом запросе модель может
+        // дочитать элемент [k] через chat_read_messages(telegram_item=k). В
+        // архив/промпт идёт усечённая сборка; пачки без синхронизации в главный
+        // чат не регистрируем — иначе указатель вёл бы к отсутствующему сообщению.
+        if (syncToMainChat && meta?.BatchSources is { Count: > 0 } batchSources && MeetingJournal is { } journal)
+            _meetingContext?.RegisterTelegramBatch(meta.BatchId ?? "", batchSources,
+                journal.BatchSourceDirectory(journal.EnsureCurrentMeeting()));
+
         // Контекст источника хода: AsyncLocal течёт по await-цепочке движка —
         // директивы памяти этого ответа получат блок метаданных файла в SourceQuote.
         MemoryWriter.CurrentSourceContext.Value = srcCtx;
         try
         {
-        var (answer, error) = await RunManualAskAsync(
-            pair, label, isScreen: false, isManual: true,
-            messageId: mid, imageTiles: tiles,
-            syncToMainChat: syncToMainChat, externalCt: ct).ConfigureAwait(false);
+            // Текст авторизованного отправителя сам по себе не требует карточки.
+            // Медиа и его метаданные — внешний ввод; пространство выбирает общий роутер.
+            var mediaTurn = meta?.UntrustedContent == true || media != null || !string.IsNullOrWhiteSpace(imagePath)
+                ? new BuddyToolTurnState { HasUntrustedInput = true }
+                : new BuddyToolTurnState { OwnerUtterance = text, OwnerFromPrivateTelegram = meta?.IsPrivateAdminText == true };
+            var (answer, error) = await RunManualAskAsync(
+                pair, label, isScreen: false, isManual: true,
+                messageId: mid, imageTiles: tiles, syncToMainChat: syncToMainChat,
+                externalCt: ct, externalTurnState: mediaTurn).ConfigureAwait(false);
 
-        if (!string.IsNullOrEmpty(answer))
-            return new TelegramAgentReply(answer);
-        return new TelegramAgentReply("", null,
-            error ?? UiText.Tr("Отменено или пустой ответ", "Cancelled or empty reply"));
+            if (!string.IsNullOrEmpty(answer))
+                return new TelegramAgentReply(answer);
+            return new TelegramAgentReply("", null,
+                error ?? UiText.Tr("Отменено или пустой ответ", "Cancelled or empty reply"));
         }
         finally
         {
@@ -358,10 +393,11 @@ public partial class App
 
     /// <summary>
     /// Входящее медиа: переносит скачанный ботом файл из %TEMP%\buddy_telegram в
-    /// постоянное хранилище AppDataDir\telegram-media\yyyy-MM\ (путь живёт после
-    /// чистки temp и показывается в «Хранилище») и возвращает метаданные.
-    /// Сторонний путь (скриншот /screen и т.п.) → null: файл не трогаем, источник
-    /// не помечаем.
+    /// папку ТРЕДА (images/ для картинок, files/ для остального — при привязанном
+    /// журнале) иначе в постоянное хранилище AppDataDir\telegram-media\yyyy-MM\
+    /// (путь живёт после чистки temp и показывается в «Хранилище»). Возвращает
+    /// метаданные. Сторонний путь (скриншот /screen и т.п.) → null: файл не
+    /// трогаем, источник не помечаем.
     /// </summary>
     private TelegramIncomingMedia? TryAdoptTelegramIncomingMedia(
         string? localPath, string? sender, string? forwardedFrom,
@@ -379,14 +415,27 @@ public partial class App
         var finalPath = full;
         try
         {
+            // BB-2.75: входящее медиа закрепляем в папке ТРЕДА — картинки в
+            // images/, остальное в files/ (репарс-безопасное создание скелета).
+            // Путь живёт в ветке и доступен модели на следующих ходах.
+            // Без привязанного журнала — старое хранилище telegram-media\yyyy-MM\.
+            var projectId = BoundProjectId;
+            var threadWs = PrepareThreadWorkspace(projectId, SpaceProjectById(projectId),
+                BoundJournalId ?? SafeEnsureMeeting());
+            var ext = Path.GetExtension(full);
+            var threadDir = threadWs != null
+                ? Path.Combine(threadWs, IsImageExtension(ext) ? "images" : "files")
+                : null;
             var monthDir = Path.Combine(AppDataDir, "telegram-media",
                 DateTime.Now.ToString("yyyy-MM"));
-            Directory.CreateDirectory(monthDir);
+            var targetDir = threadDir != null && SpaceWorkspaceResolver.EnsureDirectoryNoReparse(threadDir)
+                ? threadDir : monthDir;
+            Directory.CreateDirectory(targetDir);
             var rawName = Path.GetFileName(full);
             var safe = SanitizeIncomingFileName(rawName);
-            var candidate = Path.Combine(monthDir, safe);
-            if (File.Exists(candidate))
-                candidate = Path.Combine(monthDir,
+            var candidate = Path.Combine(targetDir, safe);
+            if (File.Exists(candidate) || IsReparsePath(candidate))
+                candidate = Path.Combine(targetDir,
                     $"{Path.GetFileNameWithoutExtension(safe)}-{Guid.NewGuid().ToString("N")[..6]}{Path.GetExtension(safe)}");
             File.Move(full, candidate);
             finalPath = candidate;
@@ -421,6 +470,21 @@ public partial class App
         if (clean.Length > 80) clean = clean[..80];
         return $"{DateTime.Now:yyyyMMdd-HHmmss} — {clean}";
     }
+    /// <summary>Репарс-поинт на целевом пути — ссылку не обходим.</summary>
+    private static bool IsReparsePath(string path)
+    {
+        try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+        catch { return false; }
+    }
+
+    /// <summary>Расширения, которые складываем в images/ папки треда.</summary>
+    private static bool IsImageExtension(string? ext)
+        => ext is not null && (ext.Equals(".png", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".bmp", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".webp", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".gif", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Потребляет входящее медиа текущего ask'а: сперва staged-слот (аудио —
@@ -536,8 +600,8 @@ internal sealed class TelegramBuddyHost : ITelegramBuddyHost, IFileMediaTranscri
     private readonly App _app;
     public TelegramBuddyHost(App app) => _app = app;
 
-    public Task<TelegramAgentReply> AskMainLlmAsync(string userText, bool syncToMainChat, CancellationToken ct)
-        => _app.AskMainLlmForExternalChannelAsync(userText, null, syncToMainChat, ct);
+    public Task<TelegramAgentReply> AskMainLlmAsync(TelegramAskRequest request, CancellationToken ct)
+        => _app.AskMainLlmForExternalChannelAsync(request.Text, null, request.SyncToMainChat, ct, request);
 
     public Task<TelegramAgentReply> AskMainLlmWithImageAsync(string imagePath, string? prompt,
         bool syncToMainChat, CancellationToken ct)

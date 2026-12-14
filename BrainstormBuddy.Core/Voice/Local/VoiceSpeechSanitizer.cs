@@ -96,7 +96,9 @@ public sealed class VoiceSpeechSanitizer : IVoiceSpeechSanitizer
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <inheritdoc />
-    public string SanitizeForTts(string rawText)
+    public string SanitizeForTts(string rawText) => Sanitize(rawText, false);
+
+    internal static string Sanitize(string rawText, bool preserveStress)
     {
         if (string.IsNullOrWhiteSpace(rawText))
             return string.Empty;
@@ -140,9 +142,8 @@ public sealed class VoiceSpeechSanitizer : IVoiceSpeechSanitizer
             line = s_url.Replace(line, string.Empty);
             line = s_inlineCode.Replace(line, "$1");
             line = s_htmlTag.Replace(line, " ");
-            line = s_emphasis.Replace(line, m => m.Groups[1].Success ? m.Groups[1].Value
-                                                       : m.Groups[2].Success ? m.Groups[2].Value
-                                                       : m.Groups[3].Value);
+            line = s_emphasis.Replace(line, m => preserveStress && Tts.SileroV56Text.HasProsodyMarkup(m.Value) ? m.Value
+                : m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Success ? m.Groups[2].Value : m.Groups[3].Value);
             line = s_emoji.Replace(line, " ");
 
             var cleaned = s_multiSpace.Replace(line, " ").Trim();

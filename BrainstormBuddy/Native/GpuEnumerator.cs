@@ -5,9 +5,7 @@ using System.Management;
 namespace BrainstormBuddy.Native;
 
 /// <summary>
-/// Список видеокарт (WMI). Индекс соответствует порядку адаптеров, который обычно совпадает
-/// с DXGI-индексом DirectML (0 — встройка, 1+ — дискретные). Для точности юзер выбирает GPU
-/// по имени в настройках и проверяет кнопкой «Замерить скорость».
+/// Сохранённые пользовательские индексы относятся к WMI. DirectML требует отдельного DXGI-индекса.
 /// </summary>
 public static class GpuEnumerator
 {
@@ -31,6 +29,15 @@ public static class GpuEnumerator
         }
         catch { }
         return res;
+    }
+
+    internal static int? DirectMlIndex(int selection)
+    {
+        var name = List().FirstOrDefault(g => g.Index == selection)?.Name;
+        if (name == null) return null;
+        var matches = BrainstormBuddy.Voice.Tts.TtsGpuDeviceResolver.HardwareAdapters()
+            .Where(g => string.Equals(g.Name.Trim(), name.Trim(), StringComparison.OrdinalIgnoreCase)).ToArray();
+        return matches.Length == 1 ? matches[0].Index : null;
     }
 
     /// <summary>Индекс дискретной видеокарты (не Intel/встройка), с наибольшим VRAM; иначе -1.</summary>

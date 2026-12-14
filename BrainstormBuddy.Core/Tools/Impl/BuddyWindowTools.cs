@@ -212,42 +212,86 @@ public sealed class BuddyWindowCloseTool : BuddyActionToolBase
 public sealed class CapturePauseTool : BuddyActionToolBase
 {
     public CapturePauseTool(IBuddyHostActions host) : base(host,
-        "capture.pause", "capture_pause", "Pause audio/screen capture of the current meeting.",
+        "capture.pause", "capture_pause",
+        "Pause audio/screen capture of the current meeting. " +
+        "Call ONLY on an explicit pause request — the owner utterance must name the " +
+        "pause («пауза», «останови запись», 'pause the meeting', 'stop recording'). " +
+        "An ambiguous 'turn off / выключи(ть)' WITHOUT a pause word is refused: for " +
+        "the Omni voice session use voice_stop, for the mic use mic_mute; otherwise " +
+        "ask the user to clarify instead of guessing.",
         Schema(new JsonObject())) { }
 
     public override Task<BuddyToolResult> ExecuteAsync(JsonElement a, BuddyToolContext c, CancellationToken ct)
-        => RunAsync(x => Host.SetCapturePausedAsync(true, x), ct);
+    {
+        var utterance = c.TurnState?.OwnerUtterance;
+        if (UtteranceIntentGuard.Denies(utterance, UtteranceIntentGuard.HasMeetingPauseIntent))
+            return Task.FromResult(Fail("ambiguous-request",
+                "Refused: the request does not explicitly ask to pause the meeting capture. " +
+                "Ask the user to say e.g. «поставь встречу на паузу» / 'pause the meeting'. " +
+                "Omni voice session off → voice_stop; microphone off → mic_mute."));
+        return RunAsync(x => Host.SetCapturePausedAsync(true, x), ct);
+    }
 }
 
 public sealed class CaptureResumeTool : BuddyActionToolBase
 {
     public CaptureResumeTool(IBuddyHostActions host) : base(host,
-        "capture.resume", "capture_resume", "Resume audio/screen capture of the current meeting.",
+        "capture.resume", "capture_resume",
+        "Resume audio/screen capture of the current meeting. " +
+        "Call ONLY on an explicit resume request («продолжи», «возобнови запись», " +
+        "'resume', 'unpause') — ambiguous speech is refused.",
         Schema(new JsonObject())) { }
 
     public override Task<BuddyToolResult> ExecuteAsync(JsonElement a, BuddyToolContext c, CancellationToken ct)
-        => RunAsync(x => Host.SetCapturePausedAsync(false, x), ct);
+    {
+        var utterance = c.TurnState?.OwnerUtterance;
+        if (UtteranceIntentGuard.Denies(utterance, UtteranceIntentGuard.HasMeetingResumeIntent))
+            return Task.FromResult(Fail("ambiguous-request",
+                "Refused: the request does not explicitly ask to resume the meeting capture. " +
+                "Ask the user to say e.g. «продолжи запись» / 'resume recording'."));
+        return RunAsync(x => Host.SetCapturePausedAsync(false, x), ct);
+    }
 }
 
 public sealed class MicMuteTool : BuddyActionToolBase
 {
     public MicMuteTool(IBuddyHostActions host) : base(host,
-        "mic.mute", "mic_mute", "Mute Buddy microphone input.",
+        "mic.mute", "mic_mute",
+        "Mute Buddy microphone input. Call ONLY when the owner utterance mentions the " +
+        "microphone («микрофон», «мик», 'mic', 'microphone') — an ambiguous 'turn off' " +
+        "without that word is refused: clarify the target instead.",
         Schema(new JsonObject())) { }
 
     public override Task<BuddyToolResult> ExecuteAsync(JsonElement a, BuddyToolContext c, CancellationToken ct)
-        => RunAsync(x => Host.SetMicMutedAsync(true, x), ct);
+    {
+        var utterance = c.TurnState?.OwnerUtterance;
+        if (UtteranceIntentGuard.Denies(utterance, UtteranceIntentGuard.HasMicIntent))
+            return Task.FromResult(Fail("ambiguous-request",
+                "Refused: the request does not mention the microphone. Ask the user to " +
+                "say e.g. «выключи микрофон» / 'mute the mic'."));
+        return RunAsync(x => Host.SetMicMutedAsync(true, x), ct);
+    }
 }
 
 public sealed class MicUnmuteTool : BuddyActionToolBase
 {
     public MicUnmuteTool(IBuddyHostActions host) : base(host,
-        "mic.unmute", "mic_unmute", "Unmute Buddy microphone input.",
+        "mic.unmute", "mic_unmute",
+        "Unmute Buddy microphone input. Call ONLY when the owner utterance mentions the " +
+        "microphone — ambiguous speech is refused.",
         Schema(new JsonObject())) { }
 
     public override Task<BuddyToolResult> ExecuteAsync(JsonElement a, BuddyToolContext c, CancellationToken ct)
-        => RunAsync(x => Host.SetMicMutedAsync(false, x), ct);
+    {
+        var utterance = c.TurnState?.OwnerUtterance;
+        if (UtteranceIntentGuard.Denies(utterance, UtteranceIntentGuard.HasMicIntent))
+            return Task.FromResult(Fail("ambiguous-request",
+                "Refused: the request does not mention the microphone. Ask the user to " +
+                "say e.g. «включи микрофон» / 'unmute the mic'."));
+        return RunAsync(x => Host.SetMicMutedAsync(false, x), ct);
+    }
 }
+
 
 public sealed class VoiceStopTool : BuddyActionToolBase
 {
@@ -255,7 +299,10 @@ public sealed class VoiceStopTool : BuddyActionToolBase
         "voice.stop", "voice_stop",
         "Stop ONLY the active BrainstormBuddy voice mode (Omni) conversation session. " +
         "Call ONLY when the user explicitly asks to disable/stop/turn off voice mode itself " +
-        "(e.g. 'выключи голосовой режим', 'stop listening'). NEVER call as a reaction to " +
+        "(e.g. 'выключи голосовой режим', 'выключи омни', 'stop listening'). The owner " +
+        "utterance must name Omni/voice/assistant or a stop word — an ambiguous " +
+        "'выключи(ть) / turn off' WITHOUT such a target is refused (clarify instead: " +
+        "meeting pause → capture_pause, mic → mic_mute). NEVER call as a reaction to " +
         "conversation content ('say something', 'be quiet for a second'), tool chatter, or " +
         "to close/hide the window — window control is buddy.window_close / buddy.hide. " +
         "The Omni window stays open in Idle state after this tool.",
@@ -265,7 +312,13 @@ public sealed class VoiceStopTool : BuddyActionToolBase
     /// прячет окно как побочный эффект full-stop'а, поэтому после останова
     /// поднимаем окно обратно в Idle (спецификация «остановил голос» ≠ «закрыл голову»).</summary>
     public override Task<BuddyToolResult> ExecuteAsync(JsonElement a, BuddyToolContext c, CancellationToken ct)
-        => RunAsync(async x =>
+    {
+        var utterance = c.TurnState?.OwnerUtterance;
+        if (UtteranceIntentGuard.Denies(utterance, UtteranceIntentGuard.HasVoiceStopIntent))
+            return Task.FromResult(Fail("ambiguous-request",
+                "Refused: the request does not name the voice mode / Omni / assistant. " +
+                "Ask the user to say e.g. «выключи омни» / 'stop voice mode'."));
+        return RunAsync(async x =>
         {
             var stopped = await Host.StopVoiceListeningAsync(x).ConfigureAwait(false);
             try
@@ -275,7 +328,9 @@ public sealed class VoiceStopTool : BuddyActionToolBase
             catch (NotSupportedException) { /* хост без управления окном — окно остаётся как есть */ }
             return $"{stopped}; omni window kept visible";
         }, ct);
+    }
 }
+
 
 public sealed class VoiceListenTool : BuddyActionToolBase
 {

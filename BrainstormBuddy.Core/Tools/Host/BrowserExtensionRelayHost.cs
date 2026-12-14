@@ -41,6 +41,7 @@ public sealed class BrowserExtensionRelayHost : IBrowserRelayClient, IBrowserRel
     private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonObject>> _pending = new();
     private readonly object _wsLock = new();
     private WebSocket? _ws;
+    private bool _chromeProfile;
     private long _msgId;
     private int _disposed;
 
@@ -129,12 +130,14 @@ public sealed class BrowserExtensionRelayHost : IBrowserRelayClient, IBrowserRel
         $"\"Load unpacked\" and select that folder. You may open the folder for the " +
         $"owner via desktop_open_folder(path=\"{ExtensionDir}\").");
 
-    public async Task<JsonObject?> SendAsync(string command, JsonObject args, CancellationToken ct)
+    public Task<JsonObject?> SendAsync(string command, JsonObject args, CancellationToken ct) => SendAsync(command, args, ct, chromeOnly: false);
+
+    internal async Task<JsonObject?> SendAsync(string command, JsonObject args, CancellationToken ct, bool chromeOnly)
     {
-        var resp = await InvokeAsync(command, args, ct).ConfigureAwait(false);
+        var resp = await InvokeAsync(command, args, ct, chromeOnly).ConfigureAwait(false);
         // Скриншот приезжает dataURL'ом — выгружаем в файл, как CDP-бэкенд
         // ({dataDir}/shots/browser-*.png), чтобы contract инструментов совпадал.
-        if (resp["screenshotData"] is JsonValue dv && dv.TryGetValue<string>(out var dataUrl)
+        if (command == "screenshot" && resp["screenshotData"] is JsonValue dv && dv.TryGetValue<string>(out var dataUrl)
             && !string.IsNullOrEmpty(dataUrl))
         {
             const string marker = "base64,";
@@ -143,13 +146,8 @@ public sealed class BrowserExtensionRelayHost : IBrowserRelayClient, IBrowserRel
             {
                 try
                 {
-                    var dir = Path.Combine(_dataDir(), "shots");
-                    Directory.CreateDirectory(dir);
-                    var path = Path.Combine(dir, $"browser-{DateTime.Now:yyyyMMdd-HHmmss-fff}.png");
-                    await File.WriteAllBytesAsync(path,
-                        Convert.FromBase64String(dataUrl[(idx + marker.Length)..]), ct).ConfigureAwait(false);
-                    resp.Remove("screenshotData");
-                    resp["screenshot"] = path;
+                    var png = Convert.FromBase64String(dataUrl[(idx + marker.Length)..]);
+                    return await BrowserCaptureReceipt.SaveAsync(png, _dataDir(), ct).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -167,14 +165,18 @@ public sealed class BrowserExtensionRelayHost : IBrowserRelayClient, IBrowserRel
     }
 
     /// <summary>Отправить команду подключённому расширению и дождаться ответа.</summary>
-    private async Task<JsonObject> InvokeAsync(string command, JsonObject args, CancellationToken ct)
+    private async Task<JsonObject> InvokeAsync(string command, JsonObject args, CancellationToken ct, bool chromeOnly = false)
     {
         WebSocket? ws;
-        lock (_wsLock) ws = _ws is { State: WebSocketState.Open } ? _ws : null;
+        lock (_wsLock)
+        {
+            if (chromeOnly && !_chromeProfile) return new JsonObject { ["ok"] = false, ["error"] = "The requested Chrome profile is not connected to Buddy Browser Relay." };
+            ws = _ws is { State: WebSocketState.Open } ? _ws : null;
+        }
         if (ws == null)
             return new JsonObject { ["ok"] = false, ["error"] = "browser extension not connected" };
 
-        var id = ++_msgId;
+        var id = Interlocked.Increment(ref _msgId);
         var tcs = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[id] = tcs;
         var payload = new JsonObject
@@ -305,7 +307,12 @@ public sealed class BrowserExtensionRelayHost : IBrowserRelayClient, IBrowserRel
             return;
         }
         WebSocket? previous;
-        lock (_wsLock) { previous = _ws; _ws = ws; }
+        lock (_wsLock)
+        {
+            var ua = ctx.Request.UserAgent ?? "";
+            _chromeProfile = ua.Contains("Chrome/", StringComparison.OrdinalIgnoreCase) && !ua.Contains("Edg/", StringComparison.OrdinalIgnoreCase) && !ua.Contains("OPR/", StringComparison.OrdinalIgnoreCase);
+            previous = _ws; _ws = ws;
+        }
         if (previous != null) { try { previous.Abort(); } catch { } try { previous.Dispose(); } catch { } }
         try { Console.WriteLine($"[ext-relay] ws accepted from {ctx.Request.RemoteEndPoint} origin={origin ?? "-"}"); } catch { }
         LastUnavailableReason = null;

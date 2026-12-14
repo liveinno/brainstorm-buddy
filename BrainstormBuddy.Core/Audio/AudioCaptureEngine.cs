@@ -550,6 +550,7 @@ public class AudioCaptureEngine : IDisposable
         if (_disposed || !ReferenceEquals(sender, _loopbackCapture)) return;
         try
         {
+            using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Loopback);
             var fmt = ((WasapiLoopbackCapture)sender!).WaveFormat;
             var samples = ConvertBytesToFloats(e.Buffer, e.BytesRecorded, fmt.BitsPerSample, fmt.Channels);
             var mono = Resampler.DownmixToMono(samples, fmt.Channels);
@@ -614,6 +615,7 @@ public class AudioCaptureEngine : IDisposable
         if (_disposed || !ReferenceEquals(sender, _micCapture)) return;
         try
         {
+            using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Microphone);
             var format = ((WaveInEvent)sender!).WaveFormat;
             var samples = ConvertBytesToFloats(e.Buffer, e.BytesRecorded, format.BitsPerSample, format.Channels);
             var resampled = Resampler.ResampleLinear(samples, format.SampleRate, format.Channels, _config.SampleRate);

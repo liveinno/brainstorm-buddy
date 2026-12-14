@@ -25,6 +25,22 @@ public sealed class MeetingJournalLine
     /// <summary>Источник реплики: «omni» — голосовая сессия Omni, «main» —
     /// основной LLM-агент. Отсутствует в старых файлах → null (метка «ИИ»).</summary>
     [JsonPropertyName("src")] public string? Source { get; set; }
+    [JsonPropertyName("sources"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? SourceDetails { get; set; }
+    /// <summary>Сворачиваемые секции Telegram-файлов пузыря вопроса
+    /// (транскрипты/превью пачки, BrainstormBuddy.Telegram). Отсутствует в старых
+    /// файлах → null; при возврате в тред восстанавливаются на QaPair.</summary>
+    [JsonPropertyName("sp"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<BrainstormBuddy.Telegram.TelegramSpoilerBlock>? Spoilers { get; set; }
+    /// <summary>Раскладка группового поста изображений (chat_post_image items):
+    /// vertical|horizontal|grid. Одиночные посты и старые файлы → null
+    /// (дефолтная горизонтальная лента).</summary>
+    [JsonPropertyName("iml"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ImageLayout { get; set; }
+    /// <summary>Подписи изображений пачки, по индексу ImageIds — показываются
+    /// под миниатюрами в пузыре. Отсутствует в старых файлах → null.</summary>
+    [JsonPropertyName("imc"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string[]? ImageCaptions { get; set; }
 }
 
 /// <summary>Метаданные встречи (sidecar &lt;id&gt;.meta.json) + производные для списка в UI.</summary>
@@ -42,6 +58,10 @@ public sealed class MeetingInfo
     /// (MemoryJobHandlers.PushJournalTitle → SetTitle). Пусто = голая дата.
     /// Отсутствует в старых sidecar → пустая строка.</summary>
     public string Title { get; set; } = "";
+    /// <summary>Титул выбран пользователем вручную (thread_rename →
+    /// <see cref="SetTitle"/> manual:true) — авто-титул summarize-джобы его
+    /// больше не переписывает. Отсутствует в старых sidecar → false.</summary>
+    public bool TitleManual { get; set; }
     public string? SummaryCheckpointJson { get; set; }
     /// <summary>Сериализованный MeetingContextState (BrainstormBuddy.Context):
     /// накопительная сводка + прогресс фоновой сводки встречи. Переживает
@@ -131,6 +151,7 @@ public sealed class MeetingTranscriptStore
     private readonly string _dir;
 
     private string? _currentId;
+    private long _threadGeneration;
     private string? _currentPath;
     private MeetingInfo? _currentInfo;
     private DateTime _currentStart;
@@ -143,12 +164,27 @@ public sealed class MeetingTranscriptStore
     }
 
     public string Directory => _dir;
+
+    public string BatchSourceDirectory(string meetingId)
+    {
+        if (string.IsNullOrWhiteSpace(meetingId) || meetingId is "." or ".."
+            || meetingId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || Path.GetFileName(meetingId) != meetingId)
+            throw new ArgumentException("Invalid meeting ID", nameof(meetingId));
+        return Path.Combine(_dir, "batch-sources", meetingId);
+    }
+
     /// <summary>Id текущей встречи (null — журнал ещё не создан лениво в Append /
     /// EnsureCurrentMeeting). Вложения чата привязываются к этому id — это НЕ
     /// mem_meetings.id из memory.db.</summary>
     public string? CurrentId
     {
         get { lock (_lock) return _currentId; }
+    }
+
+    /// <summary>Changes on a logical thread switch, not when the current thread gets its first journal file.</summary>
+    public long ThreadGeneration
+    {
+        get { lock (_lock) return _threadGeneration; }
     }
 
     /// <summary>
@@ -177,6 +213,7 @@ public sealed class MeetingTranscriptStore
     {
         lock (_lock)
         {
+            _threadGeneration++;
             _currentId = null;
             _currentPath = null;
             _currentInfo = null;
@@ -188,14 +225,39 @@ public sealed class MeetingTranscriptStore
     /// пустой text без imageIds по-прежнему пропускается. messageId — стабильный id
     /// сообщения для image_links и восстановления прерванной отправки.</summary>
     public void Append(string role, string text, string? speaker = null,
-        string? messageId = null, string[]? imageIds = null, string? source = null)
+        string? messageId = null, string[]? imageIds = null, string? source = null,
+        IReadOnlyList<string>? sourceDetails = null,
+        IReadOnlyList<BrainstormBuddy.Telegram.TelegramSpoilerBlock>? spoilers = null,
+        string? imageLayout = null, string[]? imageCaptions = null)
     {
-        if (string.IsNullOrWhiteSpace(text) && (imageIds == null || imageIds.Length == 0)) return;
+        lock (_lock)
+        {
+            if (string.IsNullOrWhiteSpace(text) && imageIds is not { Length: > 0 }) return;
+            try { TryAppendTo(EnsureFileLocked(), role, text, speaker, messageId, imageIds, source, sourceDetails, spoilers, imageLayout, imageCaptions); }
+            catch (IOException) { /* Live capture must survive an unavailable journal. */ }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    /// <summary>Append to the originating journal without changing the visible thread. Never recreate a deleted thread.</summary>
+    public bool TryAppendTo(string journalId, string role, string text, string? speaker = null,
+        string? messageId = null, string[]? imageIds = null, string? source = null,
+        IReadOnlyList<string>? sourceDetails = null,
+        IReadOnlyList<BrainstormBuddy.Telegram.TelegramSpoilerBlock>? spoilers = null,
+        string? imageLayout = null, string[]? imageCaptions = null)
+    {
+        if (string.IsNullOrWhiteSpace(text) && imageIds is not { Length: > 0 }) return false;
+        if (string.IsNullOrEmpty(journalId) || journalId is "." or ".." ||
+            journalId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || Path.GetFileName(journalId) != journalId) return false;
         try
         {
             lock (_lock)
             {
-                EnsureFileLocked();
+                var path = Path.Combine(_dir, journalId + ".jsonl");
+                if (!File.Exists(path)) return false;
+                var live = _currentId == journalId;
+                var info = live ? _currentInfo : LoadInfo(journalId) ?? ScanJournal(path);
+                if (info == null) return false;
 
                 var now = DateTime.Now;
                 var trimmed = text?.Trim() ?? "";
@@ -207,17 +269,23 @@ public sealed class MeetingTranscriptStore
                     Source = source,
                     Speaker = speaker,
                     MessageId = messageId,
-                    ImageIds = imageIds is { Length: > 0 } ? imageIds : null
+                    SourceDetails = sourceDetails is { Count: > 0 } ? sourceDetails : null,
+                    ImageIds = imageIds is { Length: > 0 } ? imageIds : null,
+                    Spoilers = spoilers is { Count: > 0 } ? spoilers.ToList() : null,
+                    ImageLayout = string.IsNullOrWhiteSpace(imageLayout) ? null : imageLayout.Trim(),
+                    ImageCaptions = imageCaptions is { Length: > 0 } ? imageCaptions : null
                 }, LineOpts);
 
                 // WriteThrough: байты уходят на диск сразу — kill -9 процесса не теряет реплику.
-                using (var fs = new FileStream(_currentPath!, FileMode.Append, FileAccess.Write,
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Write,
                            FileShare.Read, 4096, FileOptions.WriteThrough))
-                using (var w = new StreamWriter(fs, new UTF8Encoding(true)))
+                {
+                    fs.Seek(0, SeekOrigin.End);
+                    using var w = new StreamWriter(fs, new UTF8Encoding(true));
                     w.WriteLine(line);
+                }
 
-                _lastLineAt = now;
-                var info = _currentInfo!;
+                if (live) _lastLineAt = now;
                 info.LastLineAt = now;
                 info.LineCount++;
                 if (info.FirstLine.Length == 0 && trimmed.Length > 0)
@@ -233,9 +301,11 @@ public sealed class MeetingTranscriptStore
                     if (t.Length > 0) info.Title = t;
                 }
                 WriteMetaLocked(info);
+                return true;
             }
         }
-        catch { /* журнал best-effort: ни одна реплика не должна ронять пайплайн STT/LLM */ }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
     }
 
     /// <summary>
@@ -313,6 +383,7 @@ public sealed class MeetingTranscriptStore
                     _currentStart = DateTime.Now;
                     _lastLineAt = _currentStart;
                     _currentId = id;
+                    _threadGeneration++;
                     _currentPath = full;
                     _currentInfo = new MeetingInfo
                     {
@@ -336,6 +407,7 @@ public sealed class MeetingTranscriptStore
                 info.JournalPath = full;
 
                 _currentId = id;
+                _threadGeneration++;
                 _currentPath = full;
                 _currentInfo = info;
                 _currentStart = info.StartedAt;
@@ -359,10 +431,16 @@ public sealed class MeetingTranscriptStore
                 info.FirstLine = live.FirstLine;
                 info.ContextStateJson = live.ContextStateJson;
                 // Титул: старые данные вызывающего не должны затереть уже
-                if (string.IsNullOrWhiteSpace(info.Title)
+                // живой. Ручной титул (TitleManual) — вообще безусловно:
+                // живой объект — единственный носитель свежего ручного имени.
+                if (live.TitleManual
+                    || string.IsNullOrWhiteSpace(info.Title)
                     || MemoryMeetingTitleHelper.IsPlaceholderTitle(info.Title)
                     || MemoryMeetingTitleHelper.IsGenericThreadTitle(info.Title))
                     info.Title = live.Title;
+                // Флаг ручного титула «липкий»: старый объект вызывающего не
+                // должен его снять (иначе авто-титул снова начал бы писать).
+                if (live.TitleManual) info.TitleManual = true;
             }
             WriteMeta(info);
             if (live != null)
@@ -376,16 +454,20 @@ public sealed class MeetingTranscriptStore
 
     /// <summary>Проставить осмысленный титул встрече в sidecar. Тихий no-op для
     /// пустого/placeholder-титула и неизвестной встречи. Живой встрече пишет в
-    /// _currentInfo (SaveInfo его не перетрёт — Title копируется из live).</summary>
-    public void SetTitle(string meetingId, string? title)
+    /// _currentInfo (SaveInfo его не перетрёт — Title копируется из live).
+    /// <paramref name="manual"/>=true — ручное переименование (thread_rename):
+    /// эвристика «мусорного титула» пропускается (смысл названия решает владелец),
+    /// титул помечается <see cref="MeetingInfo.TitleManual"/> — последующие
+    /// АВТО-вызовы (manual:false) его не переписывают.</summary>
+    public void SetTitle(string meetingId, string? title, bool manual = false)
     {
         if (string.IsNullOrWhiteSpace(meetingId)) return;
         var t = title?.Trim() ?? "";
         if (t.Length == 0) return;
         // Мусорный автотитул («Тред 2026-...», «Новый тред») не пишем в sidecar —
         // иначе он навсегда перекроет умный титул (2.61.0, §4.4).
-        if (MemoryMeetingTitleHelper.IsPlaceholderTitle(t)
-            || MemoryMeetingTitleHelper.IsGenericThreadTitle(t)) return;
+        if (!manual && (MemoryMeetingTitleHelper.IsPlaceholderTitle(t)
+            || MemoryMeetingTitleHelper.IsGenericThreadTitle(t))) return;
         try
         {
             lock (_lock)
@@ -398,12 +480,21 @@ public sealed class MeetingTranscriptStore
                     info = LoadInfo(meetingId);
                     if (info == null) return;
                 }
+                // Ручной титул автотитулом не затираем; повторное ручное
+                // переименование (manual:true) пишет как обычно.
+                if (!manual && info.TitleManual) return;
                 info.Title = t;
+                if (manual) info.TitleManual = true;
                 WriteMetaLocked(info);
             }
         }
         catch { /* sidecar best-effort */ }
+        try { TitleWritten?.Invoke(meetingId); } catch { /* слушатель не должен ломать запись */ }
     }
+    /// <summary>Срабатывает после записи осмысленного титула в sidecar
+    /// (<see cref="SetTitle"/>) — слушатели обновляют списки тредов.
+    /// Аргумент — id встречи (stem журнала).</summary>
+    public event Action<string>? TitleWritten;
 
     /// <summary>Sidecar одной встречи; при отсутствии/битом meta — скан журнала.</summary>
     public MeetingInfo? LoadInfo(string meetingId)
@@ -426,6 +517,65 @@ public sealed class MeetingTranscriptStore
             return File.Exists(journal) ? ScanJournal(journal) : null;
         }
         catch { return null; }
+    }
+    /// <summary>Лёгкий титул для компактных списков (меню «Треды»): читает
+    /// ТОЛЬКО .meta.json рядом с журналом; при отсутствии/повреждении sidecar —
+    /// ленивое чтение журнала до первой осмысленной user/question строки
+    /// (<see cref="TitleSeedFromJournal"/>, обычно несколько первых строк —
+    /// файл целиком НЕ парсится). Вызывать только по видимой выборке тредов,
+    /// не массово по всем журналам.</summary>
+    public MeetingInfo? PeekInfoForTitle(MemoryMeeting m)
+    {
+        ArgumentNullException.ThrowIfNull(m);
+        var journal = m.JournalPath ?? "";
+        if (journal.Length == 0) return null;
+        var stem = Path.GetFileNameWithoutExtension(journal);
+        if (stem.Length == 0) return null;
+        var meta = Path.Combine(Path.GetDirectoryName(journal) ?? _dir, stem + ".meta.json");
+        try
+        {
+            if (File.Exists(meta))
+            {
+                var info = JsonSerializer.Deserialize<MeetingInfo>(File.ReadAllText(meta));
+                if (info != null)
+                {
+                    info.Id = stem;
+                    if (string.IsNullOrEmpty(info.JournalPath)) info.JournalPath = journal;
+                    return info;
+                }
+            }
+        }
+        catch { /* битый sidecar — переходим к fallback */ }
+        // Нет/битый sidecar: первая содержательная user/question строка —
+        // ReadLines ленив, останавливаемся на первом хите (не скан всего файла).
+        var seed = TitleSeedFromJournal(journal);
+        return seed.Length == 0 ? null : new MeetingInfo
+        {
+            Id = stem, JournalPath = journal, Title = seed,
+            StartedAt = m.StartedAtUtc.ToLocalTime(), LastLineAt = m.StartedAtUtc.ToLocalTime(),
+        };
+    }
+
+    /// <summary>
+    /// Титул треда для компактных списков (меню «Треды» оверлея) — ТОТ ЖЕ
+    /// приоритет, что у строки истории встреч (<see cref="MeetingInfo.DisplayTitle"/>):
+    /// осмысленный титул journal-sidecar (LLM-автотитул либо фолбэк первой
+    /// содержательной реплики) → осмысленный титул mem_meetings (ручной —
+    /// placeholder/generic «Встреча…»/«Тред…» отсекаются) → дата старта.
+    /// </summary>
+    public static string ResolveThreadDisplayTitle(MemoryMeeting m, MeetingInfo? info)
+    {
+        ArgumentNullException.ThrowIfNull(m);
+        if (info != null && !string.IsNullOrWhiteSpace(info.Title))
+            return info.Title;
+        var db = (m.Title ?? "").Trim();
+        if (db.Length > 0
+            && !MemoryMeetingTitleHelper.IsPlaceholderTitle(db)
+            && !MemoryMeetingTitleHelper.IsGenericThreadTitle(db))
+            return db;
+        if (info != null) return info.DisplayTitle;
+        return m.StartedAtUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm",
+            System.Globalization.CultureInfo.CurrentUICulture);
     }
 
     /// <summary>
@@ -539,10 +689,13 @@ public sealed class MeetingTranscriptStore
         {
             lock (_lock)
             {
+                var sourceDirectory = BatchSourceDirectory(id);
+                if (System.IO.Directory.Exists(sourceDirectory)) System.IO.Directory.Delete(sourceDirectory, recursive: true);
                 File.Delete(Path.Combine(_dir, id + ".jsonl"));
                 File.Delete(Path.Combine(_dir, id + ".meta.json"));
                 if (_currentId == id)
                 {
+                    _threadGeneration++;
                     _currentId = null;
                     _currentPath = null;
                     _currentInfo = null;

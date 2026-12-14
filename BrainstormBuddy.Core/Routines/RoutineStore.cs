@@ -1,5 +1,6 @@
 using System.Globalization;
 using Microsoft.Data.Sqlite;
+using BrainstormBuddy.WebSearch;
 using BrainstormBuddy.Services;
 
 namespace BrainstormBuddy.Routines;
@@ -84,11 +85,16 @@ public sealed class RoutineStore : IDisposable
         "id, name, kind, enabled, schedule_kind, time_local, days_of_week, interval_minutes," +
         " catch_up_missed_today, space_id, prompt_text, allowed_tools_json, delivery_channel," +
         " max_steps, timeout_sec, last_run_utc, last_status, last_summary, last_error," +
-        " created_utc, updated_utc, date_local";
+        " created_utc, updated_utc, date_local," +
+        " CASE WHEN paid_search_approved_space_id IS space_id THEN allow_paid_search ELSE 0 END," +
+        " paid_search_query_limit, paid_search_ruble_limit, reuse_paid_search_cache, paid_search_approval_json," +
+        " dedup_enabled";
 
     private const string RunColumns =
         "id, routine_id, local_date, idempotency_key, trigger_kind, status, started_utc," +
-        " finished_utc, output_text, error_text, thread_id, memory_item_id";
+        " finished_utc, output_text, error_text, thread_id, memory_item_id," +
+        " paid_search_attempts, paid_search_estimated_rubles, paid_search_unknown_rubles," +
+        " paid_search_cache_hits, tools_json, prompt_tokens, completion_tokens, delivered_json";
 
     private readonly SqliteConnection _db;
     private readonly LoggingService? _log;
@@ -122,8 +128,7 @@ public sealed class RoutineStore : IDisposable
             pragma.ExecuteNonQuery();
         }
 
-        // Best-effort: таблицы могут появиться параллельно из мигратора v4 —
-        // CREATE IF NOT EXISTS в обоих местах делает гонку безвредной.
+        // Стор может открыться раньше общего мигратора.
         try { EnsureSchema(_db); }
         catch (Exception ex) { _log?.Warn("routine schema ensure: " + ex.Message, Category); }
     }
@@ -140,28 +145,76 @@ public sealed class RoutineStore : IDisposable
 
     public string DbPath { get; }
 
-    /// <summary>Идемпотентное создание таблиц (контракт DDL выше) + дорогрузка
-    /// колонок, добавленных после v4 (date_local — разовое расписание, 2.61):
-    /// SQLite не умеет ADD COLUMN IF NOT EXISTS — проверяем PRAGMA table_info.</summary>
+    /// <summary>Создаёт таблицы и добавляет новые колонки, даже если общий мигратор ещё не запущен.</summary>
     public static void EnsureSchema(SqliteConnection db)
     {
+        using var tx = db.BeginTransaction();
         using var cmd = db.CreateCommand();
-        cmd.CommandText = SchemaSql;
+        cmd.Transaction = tx;
+        cmd.CommandText = SchemaSql + SeenItemsSql;
         cmd.ExecuteNonQuery();
-        // Дедуп-таблица — отдельной константой (добавлена после контракта v4).
-        cmd.CommandText = SeenItemsSql;
-        cmd.ExecuteNonQuery();
+        EnsureColumns(db, tx, "ScheduledRoutines", [("date_local", "TEXT NOT NULL DEFAULT ''")]);
+        EnsurePaidSearchSchema(db, tx);
+        EnsurePaidSearchApprovalSchema(db, tx);
+        EnsureRunJournalSchema(db, tx);
+        EnsureDedupSchema(db, tx);
+        tx.Commit();
+    }
 
-        var hasDateLocal = false;
-        cmd.CommandText = "PRAGMA table_info(ScheduledRoutines);";
-        using (var r = cmd.ExecuteReader())
-            while (r.Read())
-                if (string.Equals(r.GetString(1), "date_local", StringComparison.OrdinalIgnoreCase))
-                    hasDateLocal = true;
-        if (!hasDateLocal)
+    internal static void EnsurePaidSearchSchema(SqliteConnection db, SqliteTransaction tx)
+    {
+        EnsureColumns(db, tx, "ScheduledRoutines",
+        [
+            ("allow_paid_search", "INTEGER NOT NULL DEFAULT 0"),
+            ("paid_search_query_limit", "INTEGER NOT NULL DEFAULT 0"),
+            // SQLite REAL would lose precision. Store decimals as invariant text.
+            ("paid_search_ruble_limit", "TEXT NOT NULL DEFAULT '0'"),
+            ("reuse_paid_search_cache", "INTEGER NOT NULL DEFAULT 1"),
+            // A foreign-key SET NULL must never turn a space grant into a general-chat grant.
+            ("paid_search_approved_space_id", "INTEGER NULL"),
+        ]);
+        EnsureColumns(db, tx, "RoutineRuns",
+        [
+            ("paid_search_attempts", "INTEGER NULL"),
+            ("paid_search_estimated_rubles", "TEXT NULL"),
+            ("paid_search_unknown_rubles", "TEXT NULL"),
+            ("paid_search_cache_hits", "INTEGER NULL"),
+        ]);
+    }
+
+    internal static void EnsurePaidSearchApprovalSchema(SqliteConnection db, SqliteTransaction tx) =>
+        EnsureColumns(db, tx, "ScheduledRoutines", [("paid_search_approval_json", "TEXT NULL")]);
+    /// <summary>Журнальные колонки прогона (2.76): вызванные инструменты
+    /// (имена+статусы, без аргументов), фактические токены и факт доставки.
+    /// NULL у прогонов старых версий — «нет данных», а не «0/пусто».</summary>
+    internal static void EnsureRunJournalSchema(SqliteConnection db, SqliteTransaction tx) =>
+        EnsureColumns(db, tx, "RoutineRuns",
+        [
+            ("tools_json", "TEXT NULL"),
+            ("prompt_tokens", "INTEGER NULL"),
+            ("completion_tokens", "INTEGER NULL"),
+            ("delivered_json", "TEXT NULL"),
+        ]);
+
+    /// <summary>Добавляет колонку dedup_enabled — opt-in детерминированной
+    /// дедупликации элементов мониторинг-рутин (экран 08, блок 1.7).</summary>
+    internal static void EnsureDedupSchema(SqliteConnection db, SqliteTransaction tx) =>
+        EnsureColumns(db, tx, "ScheduledRoutines", [("dedup_enabled", "INTEGER NOT NULL DEFAULT 0")]);
+
+    private static void EnsureColumns(SqliteConnection db, SqliteTransaction tx, string table,
+        ReadOnlySpan<(string Name, string Ddl)> columns)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = $"PRAGMA table_info({table});";
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var reader = cmd.ExecuteReader())
+            while (reader.Read())
+                existing.Add(reader.GetString(1));
+        foreach (var (name, ddl) in columns)
         {
-            cmd.CommandText =
-                "ALTER TABLE ScheduledRoutines ADD COLUMN date_local TEXT NOT NULL DEFAULT '';";
+            if (existing.Contains(name)) continue;
+            cmd.CommandText = $"ALTER TABLE {table} ADD COLUMN {name} {ddl};";
             cmd.ExecuteNonQuery();
         }
     }
@@ -193,22 +246,85 @@ public sealed class RoutineStore : IDisposable
     {
         lock (_gate)
         {
-            using var cmd = _db.CreateCommand();
-            cmd.CommandText = $"SELECT {RoutineColumns} FROM ScheduledRoutines WHERE id=$id;";
-            cmd.Parameters.AddWithValue("$id", id);
-            using var r = cmd.ExecuteReader();
-            return Task.FromResult(r.Read() ? ReadRoutine(r) : null);
+            ct.ThrowIfCancellationRequested();
+            return Task.FromResult(ReadRoutineById(id));
         }
-
     }
-    /// <summary>Insert (Id=0) или update существующего; возвращает Id.</summary>
-    public Task<long> UpsertRoutineAsync(ScheduledRoutine routine, CancellationToken ct = default)
+
+    private ScheduledRoutine? ReadRoutineById(long id, SqliteTransaction? tx = null)
+    {
+        using var cmd = _db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = $"SELECT {RoutineColumns} FROM ScheduledRoutines WHERE id=$id;";
+        cmd.Parameters.AddWithValue("$id", id);
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? ReadRoutine(r) : null;
+    }
+
+    /// <summary>An ordinary write cannot grant or enlarge spending privileges.</summary>
+    public Task<long> UpsertRoutineAsync(ScheduledRoutine routine, CancellationToken ct = default) =>
+        UpsertRoutineCoreAsync(routine, null, ct);
+
+    public Task<long> UpsertRoutineRevokingPaidSearchAsync(ScheduledRoutine routine, CancellationToken ct = default) =>
+        UpsertRoutineCoreAsync(routine, null, ct, revoke: true);
+
+    /// <summary>Save one exact grant proven by a direct owner turn, without sending a search.</summary>
+    public Task<long> SaveRoutineFromOwnerRequestAsync(ScheduledRoutine routine, ScheduledRoutine? expected,
+        RoutinePaidSearchGrant grant, CancellationToken ct = default) =>
+        grant.Save(() => UpsertRoutineCoreAsync(routine, null, ct, grant: grant, expected: expected));
+
+    /// <summary>Save the human editor's explicit decision and its existing prompt-based intent.</summary>
+    public Task<long> SaveRoutineFromEditorAsync(ScheduledRoutine routine, RoutinePaidSearchSettings paidSearch,
+        CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(paidSearch.MaxQueriesPerRun);
+        if (!XmlStockBudgetLimits.IsSupportedRubles(paidSearch.MaxRublesPerRun))
+            throw new ArgumentOutOfRangeException(nameof(paidSearch), "The ruble limit must fit in integer microrubles.");
+        return UpsertRoutineCoreAsync(routine, paidSearch, ct);
+    }
+
+    private Task<long> UpsertRoutineCoreAsync(ScheduledRoutine routine, RoutinePaidSearchSettings? editorChoice,
+        CancellationToken ct, bool revoke = false, RoutinePaidSearchGrant? grant = null, ScheduledRoutine? expected = null)
     {
         ArgumentNullException.ThrowIfNull(routine);
         lock (_gate)
         {
+            ct.ThrowIfCancellationRequested();
+            // Serialize read + write even against another RoutineStore/connection.
+            using var tx = _db.BeginTransaction(deferred: false);
+            var paidSearch = RoutinePaidSearchSettings.Default;
+            RoutinePaidSearchApproval? approval = null;
+            var current = routine.Id > 0 && editorChoice == null && (grant != null || routine.Kind == RoutineKind.Custom)
+                ? ReadRoutineById(routine.Id, tx) : null;
+            if (grant != null)
+            {
+                if (routine.Id > 0 && (current == null || expected == null || expected.Id != routine.Id ||
+                    !current.HasSameExecutionSettings(expected) || current.PaidSearch != expected.PaidSearch ||
+                    current.PaidSearchApproval != expected.PaidSearchApproval))
+                    throw RoutinePaidSearchGrant.StaleScope();
+                if (routine.Id == 0 && RoutineNameExists(routine.Name, tx))
+                    throw RoutinePaidSearchGrant.StaleScope();
+                grant.Recheck(routine);
+                ct.ThrowIfCancellationRequested();
+                paidSearch = RoutinePaidSearchGrant.Limits;
+                approval = grant.Approval;
+            }
+            else if (routine.Kind == RoutineKind.Custom)
+            {
+                if (editorChoice is { } choice)
+                    paidSearch = choice;
+                else if (current != null)
+                {
+                    // Editing the task, tools, scope or cadence cannot reuse old consent.
+                    var retain = !revoke && current.HasSameExecutionSettings(routine);
+                    paidSearch = retain ? current.PaidSearch : current.PaidSearch with { Allowed = false };
+                    if (retain && paidSearch.Allowed) approval = current.PaidSearchApproval;
+                }
+            }
+
             var now = Iso(DateTime.UtcNow);
             using var cmd = _db.CreateCommand();
+            cmd.Transaction = tx;
             if (routine.Id > 0)
             {
                 cmd.CommandText = """
@@ -217,9 +333,11 @@ public sealed class RoutineStore : IDisposable
                         interval_minutes=$interval, date_local=$date,
                         catch_up_missed_today=$catchup,
                         space_id=$space, prompt_text=$prompt, allowed_tools_json=$tools,
-                        delivery_channel=$channel, max_steps=$steps, timeout_sec=$timeout,
-                        last_run_utc=$lastRun, last_status=$lastStatus,
-                        last_summary=$lastSummary, last_error=$lastError, updated_utc=$now
+                        delivery_channel=$channel, max_steps=$steps, timeout_sec=$timeout, dedup_enabled=$dedup,
+                        allow_paid_search=$paid, paid_search_query_limit=$queryCap,
+                        paid_search_ruble_limit=$rubleCap, reuse_paid_search_cache=$reuseCache,
+                        paid_search_approved_space_id=$space, paid_search_approval_json=$approval,
+                        updated_utc=$now
                     WHERE id=$id;
                     """;
                 cmd.Parameters.AddWithValue("$id", routine.Id);
@@ -229,21 +347,78 @@ public sealed class RoutineStore : IDisposable
                 cmd.CommandText = """
                     INSERT INTO ScheduledRoutines(name, kind, enabled, schedule_kind, time_local,
                         days_of_week, interval_minutes, date_local, catch_up_missed_today, space_id,
-                        prompt_text, allowed_tools_json, delivery_channel, max_steps, timeout_sec,
-                        last_run_utc, last_status, last_summary, last_error, created_utc, updated_utc)
+                        prompt_text, allowed_tools_json, delivery_channel, max_steps, timeout_sec, dedup_enabled,
+                        last_run_utc, last_status, last_summary, last_error, created_utc, updated_utc,
+                        allow_paid_search, paid_search_query_limit, paid_search_ruble_limit, reuse_paid_search_cache,
+                        paid_search_approved_space_id, paid_search_approval_json)
                     VALUES($name, $kind, $enabled, $sched, $time, $days, $interval, $date, $catchup,
-                        $space, $prompt, $tools, $channel, $steps, $timeout,
-                        $lastRun, $lastStatus, $lastSummary, $lastError, $now, $now);
+                        $space, $prompt, $tools, $channel, $steps, $timeout, $dedup,
+                        $lastRun, $lastStatus, $lastSummary, $lastError, $now, $now,
+                        $paid, $queryCap, $rubleCap, $reuseCache, $space, $approval);
                     SELECT last_insert_rowid();
                     """;
             }
             FillRoutineParams(cmd, routine, now);
+            cmd.Parameters.AddWithValue("$paid", paidSearch.Allowed ? 1 : 0);
+            cmd.Parameters.AddWithValue("$queryCap", paidSearch.MaxQueriesPerRun);
+            cmd.Parameters.AddWithValue("$rubleCap", paidSearch.MaxRublesPerRun.ToString(CultureInfo.InvariantCulture));
+            cmd.Parameters.AddWithValue("$reuseCache", paidSearch.ReuseCache ? 1 : 0);
+            cmd.Parameters.AddWithValue("$approval", (object?)approval?.ToStorage() ?? DBNull.Value);
             var result = cmd.ExecuteScalar();
+            tx.Commit();
             if (routine.Id <= 0 && result is long rowId)
                 routine.Id = rowId;
+            routine.PaidSearch = paidSearch;
+            routine.PaidSearchApproval = approval;
             routine.UpdatedUtc = DateTime.UtcNow;
             return Task.FromResult(routine.Id);
         }
+    }
+
+    private bool RoutineNameExists(string name, SqliteTransaction tx)
+    {
+        using var cmd = _db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT name FROM ScheduledRoutines;";
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            if (string.Equals(reader.GetString(0), name, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    /// <summary>Update the human list toggle without writing a stale copy of the task or its consent.</summary>
+    public Task SetRoutineEnabledFromEditorAsync(long id, bool enabled)
+    {
+        lock (_gate)
+        {
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = "UPDATE ScheduledRoutines SET enabled=$enabled, updated_utc=$now WHERE id=$id;";
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.Parameters.AddWithValue("$enabled", enabled ? 1 : 0);
+            cmd.Parameters.AddWithValue("$now", Iso(DateTime.UtcNow));
+            cmd.ExecuteNonQuery();
+            return Task.CompletedTask;
+        }
+    }
+
+    /// <summary>Recheck the saved decision. A queued or running task cannot gain new privileges.</summary>
+    public async Task<RoutinePaidSearchSettings> ReadPaidSearchSettingsForRunAsync(ScheduledRoutine launch,
+        RoutineRunContext runContext, CancellationToken ct = default)
+    {
+        if (runContext.AgentInitiated || runContext.RoutineId != launch.Id)
+            return default;
+        var current = await GetRoutineAsync(launch.Id, ct).ConfigureAwait(false);
+        if (current is not { Kind: RoutineKind.Custom } || !current.HasSameExecutionSettings(launch))
+            return default;
+        if (current.PaidSearchApproval != launch.PaidSearchApproval)
+            return default;
+
+        var initial = launch.PaidSearch;
+        var saved = current.PaidSearch;
+        return new(initial.Allowed && saved.Allowed,
+            Math.Min(initial.MaxQueriesPerRun, saved.MaxQueriesPerRun),
+            Math.Min(initial.MaxRublesPerRun, saved.MaxRublesPerRun),
+            initial.ReuseCache && saved.ReuseCache);
     }
 
     private static void FillRoutineParams(SqliteCommand cmd, ScheduledRoutine r, string nowUtc)
@@ -263,6 +438,7 @@ public sealed class RoutineStore : IDisposable
         cmd.Parameters.AddWithValue("$channel", RoutineDbNames.ToDb(r.DeliveryChannel));
         cmd.Parameters.AddWithValue("$steps", r.MaxSteps);
         cmd.Parameters.AddWithValue("$timeout", r.TimeoutSec);
+        cmd.Parameters.AddWithValue("$dedup", r.DedupEnabled ? 1 : 0);
         cmd.Parameters.AddWithValue("$lastRun", (object?)IsoOrNull(r.LastRunUtc) ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$lastStatus", r.LastStatus);
         cmd.Parameters.AddWithValue("$lastSummary", r.LastSummary);
@@ -323,8 +499,9 @@ public sealed class RoutineStore : IDisposable
     public Task<RoutineRun?> TryBeginRunAsync(long routineId, string localDate,
         RoutineTriggerKind triggerKind, CancellationToken ct = default)
     {
+        var started = DateTime.UtcNow;
         var key = triggerKind == RoutineTriggerKind.Manual
-            ? $"{routineId}:manual:{DateTime.UtcNow.Ticks}"
+            ? $"{routineId}:manual:{started.Ticks}"
             : $"{routineId}:{localDate}";
 
         lock (_gate)
@@ -342,7 +519,7 @@ public sealed class RoutineStore : IDisposable
                 cmd.Parameters.AddWithValue("$date", localDate);
                 cmd.Parameters.AddWithValue("$key", key);
                 cmd.Parameters.AddWithValue("$trigger", RoutineDbNames.ToDb(triggerKind));
-                cmd.Parameters.AddWithValue("$started", Iso(DateTime.UtcNow));
+                cmd.Parameters.AddWithValue("$started", Iso(started));
                 var id = (long)(cmd.ExecuteScalar() ?? 0L);
                 return Task.FromResult<RoutineRun?>(new RoutineRun
                 {
@@ -352,7 +529,7 @@ public sealed class RoutineStore : IDisposable
                     IdempotencyKey = key,
                     TriggerKind = triggerKind,
                     Status = RoutineRunResult.Running,
-                    StartedUtc = DateTime.UtcNow,
+                    StartedUtc = started,
                 });
             }
             catch (SqliteException ex) when (ex.SqliteErrorCode == 19 /* SQLITE_CONSTRAINT */)
@@ -362,9 +539,13 @@ public sealed class RoutineStore : IDisposable
         }
     }
 
-    /// <summary>Зафиксировать завершение запуска + проставить last_* у рутины.</summary>
+    /// <summary>Зафиксировать завершение запуска + проставить last_* у рутины.
+    /// Телеметрия (инструменты/токены/доставка) — из <paramref name="telemetry"/>;
+    /// null-поля пишут NULL: «нет данных» отличается от «0».</summary>
     public Task CompleteRunAsync(long runId, RoutineRunResult status, string outputText,
         string? errorText, long? threadId, long? memoryItemId,
+        RoutinePaidSearchUsage? paidSearchUsage = null,
+        RoutineRunTelemetry? telemetry = null,
         CancellationToken ct = default)
     {
         lock (_gate)
@@ -374,7 +555,11 @@ public sealed class RoutineStore : IDisposable
             {
                 cmd.CommandText = """
                     UPDATE RoutineRuns SET status=$st, finished_utc=$fin, output_text=$out,
-                        error_text=$err, thread_id=$thread, memory_item_id=$mem
+                        error_text=$err, thread_id=$thread, memory_item_id=$mem,
+                        paid_search_attempts=$attempts, paid_search_estimated_rubles=$estimated,
+                        paid_search_unknown_rubles=$unknown, paid_search_cache_hits=$cacheHits,
+                        tools_json=$tools, prompt_tokens=$ptok, completion_tokens=$ctok,
+                        delivered_json=$delivered
                     WHERE id=$id;
                     """;
                 cmd.Parameters.AddWithValue("$st", RoutineDbNames.ToDb(status));
@@ -383,6 +568,14 @@ public sealed class RoutineStore : IDisposable
                 cmd.Parameters.AddWithValue("$err", (object?)errorText ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$thread", (object?)threadId ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$mem", (object?)memoryItemId ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$attempts", (object?)paidSearchUsage?.Attempts ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$estimated", (object?)paidSearchUsage?.EstimatedRubles.ToString(CultureInfo.InvariantCulture) ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$unknown", (object?)paidSearchUsage?.UnknownRubles.ToString(CultureInfo.InvariantCulture) ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$cacheHits", (object?)paidSearchUsage?.CacheHits ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$tools", (object?)SerializeToolUses(telemetry?.ToolsUsed) ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$ptok", (object?)telemetry?.PromptTokens ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$ctok", (object?)telemetry?.CompletionTokens ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$delivered", (object?)SerializeDeliveries(telemetry?.Deliveries) ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$id", runId);
                 cmd.ExecuteNonQuery();
             }
@@ -404,6 +597,70 @@ public sealed class RoutineStore : IDisposable
             }
             return Task.CompletedTask;
         }
+    }
+
+    // Журнальный кодек: только имя+статус — аргументы инструментов (URL,
+    // тексты, токены) в журнал не попадают. Компактный JSON-массив объектов.
+    internal static string? SerializeToolUses(IReadOnlyList<RoutineToolUse>? tools)
+    {
+        if (tools is not { Count: > 0 }) return null;
+        var arr = new System.Text.Json.Nodes.JsonArray();
+        foreach (var t in tools.Take(RoutineRunContext.MaxRecordedToolUses))
+            arr.Add(new System.Text.Json.Nodes.JsonObject
+            {
+                ["name"] = t.Name.Length <= 120 ? t.Name : t.Name[..120],
+                ["status"] = t.Status.Length <= 40 ? t.Status : t.Status[..40],
+            });
+        return arr.ToJsonString();
+    }
+
+    internal static List<RoutineToolUse>? ParseToolUses(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            if (System.Text.Json.Nodes.JsonNode.Parse(json) is not System.Text.Json.Nodes.JsonArray arr)
+                return null;
+            var list = new List<RoutineToolUse>(arr.Count);
+            foreach (var n in arr)
+                if (n is System.Text.Json.Nodes.JsonObject o)
+                    list.Add(new RoutineToolUse(
+                        o["name"]?.GetValue<string>() ?? "",
+                        o["status"]?.GetValue<string>() ?? ""));
+            return list.Count > 0 ? list : null;
+        }
+        catch { return null; }
+    }
+
+    internal static string? SerializeDeliveries(IReadOnlyList<RoutineDeliveryMark>? deliveries)
+    {
+        if (deliveries is not { Count: > 0 }) return null;
+        var arr = new System.Text.Json.Nodes.JsonArray();
+        foreach (var d in deliveries.Take(8))
+            arr.Add(new System.Text.Json.Nodes.JsonObject
+            {
+                ["channel"] = d.Channel,
+                ["status"] = d.Status,
+            });
+        return arr.ToJsonString();
+    }
+
+    internal static List<RoutineDeliveryMark>? ParseDeliveries(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            if (System.Text.Json.Nodes.JsonNode.Parse(json) is not System.Text.Json.Nodes.JsonArray arr)
+                return null;
+            var list = new List<RoutineDeliveryMark>(arr.Count);
+            foreach (var n in arr)
+                if (n is System.Text.Json.Nodes.JsonObject o)
+                    list.Add(new RoutineDeliveryMark(
+                        o["channel"]?.GetValue<string>() ?? "",
+                        o["status"]?.GetValue<string>() ?? ""));
+            return list.Count > 0 ? list : null;
+        }
+        catch { return null; }
     }
 
     private static string ShortSummary(string? output)
@@ -454,31 +711,41 @@ public sealed class RoutineStore : IDisposable
 
     // ---------------- row readers ----------------
 
-    private static ScheduledRoutine ReadRoutine(SqliteDataReader r) => new()
+    private static ScheduledRoutine ReadRoutine(SqliteDataReader r)
     {
-        Id = r.GetInt64(0),
-        Name = r.GetString(1),
-        Kind = RoutineDbNames.KindFromDb(r.GetString(2)),
-        Enabled = r.GetInt32(3) != 0,
-        ScheduleKind = RoutineDbNames.ScheduleFromDb(r.GetString(4)),
-        TimeLocal = r.GetString(5),
-        DaysOfWeek = r.GetString(6),
-        IntervalMinutes = r.GetInt32(7),
-        CatchUpMissedToday = r.GetInt32(8) != 0,
-        SpaceId = r.IsDBNull(9) ? null : r.GetInt64(9),
-        PromptText = r.GetString(10),
-        AllowedToolsJson = r.IsDBNull(11) ? null : r.GetString(11),
-        DeliveryChannel = RoutineDbNames.ChannelFromDb(r.GetString(12)),
-        MaxSteps = r.GetInt32(13),
-        TimeoutSec = r.GetInt32(14),
-        LastRunUtc = r.IsDBNull(15) ? null : ParseIso(r.GetString(15)),
-        LastStatus = r.GetString(16),
-        LastSummary = r.GetString(17),
-        LastError = r.IsDBNull(18) ? null : r.GetString(18),
-        CreatedUtc = ParseIso(r.GetString(19)),
-        UpdatedUtc = ParseIso(r.GetString(20)),
-        DateLocal = r.GetString(21),
-    };
+        var hasApproval = !r.IsDBNull(26);
+        var approval = hasApproval ? RoutinePaidSearchApproval.Read(r.GetString(26)) : null;
+        // Never interpret invalid agent intent as an editor-approved prompt.
+        var allowed = r.GetInt64(22) == 1 && (!hasApproval || approval != null);
+        return new()
+        {
+            Id = r.GetInt64(0),
+            Name = r.GetString(1),
+            Kind = RoutineDbNames.KindFromDb(r.GetString(2)),
+            Enabled = r.GetInt32(3) != 0,
+            ScheduleKind = RoutineDbNames.ScheduleFromDb(r.GetString(4)),
+            TimeLocal = r.GetString(5),
+            DaysOfWeek = r.GetString(6),
+            IntervalMinutes = r.GetInt32(7),
+            CatchUpMissedToday = r.GetInt32(8) != 0,
+            SpaceId = r.IsDBNull(9) ? null : r.GetInt64(9),
+            PromptText = r.GetString(10),
+            AllowedToolsJson = r.IsDBNull(11) ? null : r.GetString(11),
+            DeliveryChannel = RoutineDbNames.ChannelFromDb(r.GetString(12)),
+            MaxSteps = r.GetInt32(13),
+            TimeoutSec = r.GetInt32(14),
+            LastRunUtc = r.IsDBNull(15) ? null : ParseIso(r.GetString(15)),
+            LastStatus = r.GetString(16),
+            LastSummary = r.GetString(17),
+            LastError = r.IsDBNull(18) ? null : r.GetString(18),
+            CreatedUtc = ParseIso(r.GetString(19)),
+            UpdatedUtc = ParseIso(r.GetString(20)),
+            DateLocal = r.GetString(21),
+            PaidSearch = new(allowed, r.GetInt32(23), r.GetDecimal(24), r.GetInt64(25) == 1),
+            PaidSearchApproval = allowed ? approval : null,
+            DedupEnabled = r.GetInt32(27) != 0,
+        };
+    }
 
     private static RoutineRun ReadRun(SqliteDataReader r) => new()
     {
@@ -494,6 +761,12 @@ public sealed class RoutineStore : IDisposable
         ErrorText = r.IsDBNull(9) ? null : r.GetString(9),
         ThreadId = r.IsDBNull(10) ? null : r.GetInt64(10),
         MemoryItemId = r.IsDBNull(11) ? null : r.GetInt64(11),
+        PaidSearchUsage = r.IsDBNull(12) ? null :
+            new RoutinePaidSearchUsage(r.GetInt32(12), r.GetDecimal(13), r.GetDecimal(14), r.GetInt32(15)),
+        ToolsUsed = r.IsDBNull(16) ? null : ParseToolUses(r.GetString(16)),
+        PromptTokens = r.IsDBNull(17) ? null : r.GetInt32(17),
+        CompletionTokens = r.IsDBNull(18) ? null : r.GetInt32(18),
+        Deliveries = r.IsDBNull(19) ? null : ParseDeliveries(r.GetString(19)),
     };
 
     private static string Iso(DateTime dt)
@@ -654,3 +927,12 @@ public sealed class RoutineStore : IDisposable
         }
     }
 }
+
+/// <summary>Телеметрия одного прогона для журнала: вызванные инструменты
+/// (имя+статус, без аргументов), фактический usage токенов и исход доставки.
+/// Все поля nullable — «нет данных» отличается от «0/пусто».</summary>
+public sealed record RoutineRunTelemetry(
+    IReadOnlyList<RoutineToolUse>? ToolsUsed,
+    int? PromptTokens,
+    int? CompletionTokens,
+    IReadOnlyList<RoutineDeliveryMark>? Deliveries);

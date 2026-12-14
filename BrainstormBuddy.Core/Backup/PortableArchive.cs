@@ -378,13 +378,32 @@ public static class PortableArchive
     /// destination. Любой сбой до swap не трогает destination.
     /// Записи каталога models распаковываются вместе с профилем.
     /// </summary>
-    public static async Task<ArchiveRestoreResult> RestoreAsync(
+    public static Task<ArchiveRestoreResult> RestoreAsync(
         string archivePath,
         string password,
         string destinationProfile,
         ArchiveRestoreOptions? options = null,
         IProgress<ArchiveProgress>? progress = null,
         CancellationToken ct = default)
+        => RestoreAsyncCore(
+            archivePath, password, destinationProfile, options, progress, ct,
+            selfImagePaths: null, currentDirectoryOverride: null);
+
+    /// <summary>
+    /// Реализация <see cref="RestoreAsync"/> с точками подмены для тестов:
+    /// <paramref name="selfImagePaths"/> заменяет список образов процесса
+    /// (Environment.ProcessPath + AppContext.BaseDirectory),
+    /// <paramref name="currentDirectoryOverride"/> — Environment.CurrentDirectory.
+    /// </summary>
+    internal static async Task<ArchiveRestoreResult> RestoreAsyncCore(
+        string archivePath,
+        string password,
+        string destinationProfile,
+        ArchiveRestoreOptions? options,
+        IProgress<ArchiveProgress>? progress,
+        CancellationToken ct,
+        IReadOnlyList<string?>? selfImagePaths,
+        string? currentDirectoryOverride)
     {
         options ??= new ArchiveRestoreOptions();
         var dest = Path.GetFullPath(destinationProfile);
@@ -394,6 +413,33 @@ public static class PortableArchive
                 false, ArchiveFailureKind.InvalidFormat,
                 "Некорректный каталог назначения: " + destinationProfile,
                 dest, null, null);
+
+        // Замена каталога на Windows невозможна, пока внутри него открыт хотя
+        // бы один файл (даже с FILE_SHARE_DELETE) или он является рабочим
+        // каталогом процесса: Directory.Move падает с «Access to the path …
+        // is denied» / «being used by another process». Самозахват проверяем
+        // до дешифровки — он детерминирован и повторами не лечится.
+        var archiveFull = Path.GetFullPath(archivePath);
+        if (PortableArchiveScanner.IsAtOrUnderDirectory(archiveFull, dest))
+            return new ArchiveRestoreResult(
+                false, ArchiveFailureKind.InvalidFormat,
+                "Архив находится внутри заменяемого каталога профиля. " +
+                "Укажите файл архива вне этого каталога.",
+                dest, null, null);
+        // Свой образ внутри destination (стелс-копия stealth\<alias>.exe):
+        // освободить открытый образ процесс не может — замену профиля делает
+        // экземпляр, запущенный из каталога установки.
+        foreach (var img in selfImagePaths ?? SelfImagePaths())
+        {
+            if (img == null) continue;
+            if (PortableArchiveScanner.IsAtOrUnderDirectory(img, dest))
+                return new ArchiveRestoreResult(
+                    false, ArchiveFailureKind.Locked,
+                    "Приложение запущено из каталога профиля: " + img +
+                    ". Заменить профиль может только экземпляр, запущенный из каталога установки. " +
+                    "Запустите BrainstormBuddy из меню «Пуск» и повторите восстановление.",
+                    dest, null, null);
+        }
         var staging = Path.Combine(parent, $".{Path.GetFileName(dest)}.restore-{Guid.NewGuid():N}");
         string? backup = null;
         ArchiveManifest? manifest = null;
@@ -492,23 +538,42 @@ public static class PortableArchive
             }
 
             // Swap: обе стороны на одном томе (staging — соседний каталог).
+            // Свой cwd внутри destination — единственный самозахват, который
+            // процесс снимает без перезапуска: освобождаем до Move, иначе
+            // переименование падает с «used by another process».
+            var curDir = currentDirectoryOverride ?? Environment.CurrentDirectory;
+            if (PortableArchiveScanner.IsAtOrUnderDirectory(curDir, dest))
+            {
+                try { Environment.CurrentDirectory = parent; }
+                catch { /* не вышло — Move сам вернёт ошибку доступа */ }
+            }
+
+            // Антивирус, индексатор или ещё не отпущенные хэндлы ушедшего
+            // процесса могут держать файлы секунды — Move повторяем с
+            // коротким бэкоффом (постоянный лок отсечён проверками выше).
             Directory.CreateDirectory(parent);
             if (Directory.Exists(dest))
             {
-                backup = dest + ".backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                var backupName = dest + ".backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
                 var suffix = 0;
-                while (Directory.Exists(backup)) backup += "-" + (++suffix);
-                Directory.Move(dest, backup);
+                while (Directory.Exists(backupName)) backupName += "-" + (++suffix);
+                await MoveWithRetryAsync(dest, backupName, ct).ConfigureAwait(false);
+                backup = backupName;
             }
             try
             {
-                Directory.Move(staging, dest);
+                await MoveWithRetryAsync(staging, dest, ct).ConfigureAwait(false);
             }
             catch
             {
                 // Откат: вернуть старый профиль на место.
                 if (backup != null && Directory.Exists(backup) && !Directory.Exists(dest))
-                    try { Directory.Move(backup, dest); backup = null; } catch { }
+                    try
+                    {
+                        await MoveWithRetryAsync(backup, dest, ct).ConfigureAwait(false);
+                        backup = null;
+                    }
+                    catch { }
                 throw;
             }
 
@@ -543,6 +608,40 @@ public static class PortableArchive
             // Частичное состояние не оставляет следов: staging всегда убираем.
             try { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); }
             catch { }
+        }
+    }
+
+    /// <summary>Образы текущего процесса, чьё расположение блокирует переименование каталога.</summary>
+    private static IEnumerable<string?> SelfImagePaths()
+    {
+        yield return Environment.ProcessPath;
+        yield return AppContext.BaseDirectory;
+    }
+
+    private const int SwapRetryAttempts = 10;
+    private const int SwapRetryDelayMs = 300;
+
+    /// <summary>
+    /// Directory.Move с повторами на кратковременных блокировках (антивирус,
+    /// индексатор, задержка освобождения хэндлов ушедшего процесса). Долгая
+    /// блокировка выдержит все попытки и вернёт исходную ошибку.
+    /// </summary>
+    private static async Task MoveWithRetryAsync(
+        string source, string target, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                Directory.Move(source, target);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt >= SwapRetryAttempts) throw;
+                await Task.Delay(SwapRetryDelayMs, ct).ConfigureAwait(false);
+            }
         }
     }
 

@@ -9,6 +9,8 @@ namespace BrainstormBuddy.Config;
 public class SettingsViewModel : INotifyPropertyChanged
 {
     private AppConfig _config;
+    private readonly ObservableCollection<NamedPrompt> _systemPromptPresets = new();
+    private readonly ObservableCollection<ScenarioConfig> _scenarios = new();
     private readonly List<string> _presets = new()
     {
         "Groq (openai/gpt-oss-120b, t-one)",
@@ -249,6 +251,33 @@ public class SettingsViewModel : INotifyPropertyChanged
         // затирал бы сохранённые BaseUrl/ChatModel при каждом старте (SettingsVm создаётся в App.OnStartup).
         _selectedPreset = DetectPreset();
 
+        SystemPromptPresets = new ReadOnlyObservableCollection<NamedPrompt>(_systemPromptPresets);
+        Scenarios = new ReadOnlyObservableCollection<ScenarioConfig>(_scenarios);
+        _config.MultiAgent.ActiveScenarioChanged += NotifyActiveScenarioChanged;
+        LoadPromptsAndScenarios();
+
+        // BB-079: редактируемые коллекции голосовых команд и разрешений.
+        _buddyVoiceCommands.CollectionChanged += OnBuddyVoiceCommandsChanged;
+        _buddyGroupOverrides.CollectionChanged += OnBuddyOverridesChanged;
+        _buddyToolOverrides.CollectionChanged += OnBuddyOverridesChanged;
+        ReloadBuddyVoiceCommands();
+        ReloadBuddyOverrides();
+        // Разовое сидирование сохранённых состояний провайдеров из существующего
+        // конфига (без клоббера): активный провайдер получает запись из плоских
+        // полей, чтобы его ключ/модель/effort восстановились после переключений.
+        ChatProviderSwitcher.EnsureSeeded(_config.Api);
+    }
+
+    private void LoadPromptsAndScenarios()
+    {
+        _selectedSystemPromptPreset = null;
+        _newEmptyPreset = null;
+        foreach (var p in _systemPromptPresets) p.PropertyChanged -= OnPromptChanged;
+        _systemPromptPresets.Clear();
+        _scenarios.Clear();
+        _linkedPresetValues.Clear();
+        foreach (var scenario in _config.MultiAgent.Scenarios) _scenarios.Add(scenario);
+
         // Единая точка сидирования/освежения встроенных пресетов (общая логика с
         // миграцией схемы 16 в ConfigLoader: отсутствующие вставляются в
         // каноническую позицию, старый встроенный текст обновляется, правки
@@ -258,7 +287,8 @@ public class SettingsViewModel : INotifyPropertyChanged
         // канонические дефолты и утекала между конфигами/тестами.
         _config.Advanced.SystemPromptPresets ??= new List<NamedPrompt>();
         EnsureBuiltinPromptPresets(_config.Advanced.SystemPromptPresets);
-        SystemPromptPresets = new ObservableCollection<NamedPrompt>(_config.Advanced.SystemPromptPresets);
+        foreach (var prompt in _config.Advanced.SystemPromptPresets)
+            TrackPreset(prompt);
         // Явный выбор пресета: подхватываем ПОЛЕМ, а не свойством — сеттер
         // SelectedSystemPromptPreset/CurrentSystemPrompt пишет в _config.Advanced
         // и до этого фикса ЗАТИРАЛ сохранённый текст промпта и имя пресета при
@@ -302,19 +332,13 @@ public class SettingsViewModel : INotifyPropertyChanged
             _currentSystemPrompt = savedPrompt;
         }
         _selectedSystemPromptPreset = selected;
-        // BB-079: редактируемая коллекция голосовых команд (add/remove/edit в VM,
-        // синк в _config.BuddyTools.VoiceCommands — см. BuddyVoiceCommands ниже).
-        _buddyVoiceCommands.CollectionChanged += OnBuddyVoiceCommandsChanged;
-        _buddyGroupOverrides.CollectionChanged += OnBuddyOverridesChanged;
-        _buddyToolOverrides.CollectionChanged += OnBuddyOverridesChanged;
-        ReloadBuddyVoiceCommands();
-        ReloadBuddyOverrides();
+        _presetNameDraft = selected?.Name ?? string.Empty;
     }
 
     public IApiClient? ApiClient { get; }
     public ObservableCollection<string> Presets { get; }
     public ObservableCollection<AudioDeviceInfo> AudioDevices { get; }
-    public ObservableCollection<NamedPrompt> SystemPromptPresets { get; }
+    public ReadOnlyObservableCollection<NamedPrompt> SystemPromptPresets { get; }
 
     public AppConfig Config => _config;
 
@@ -375,6 +399,7 @@ public class SettingsViewModel : INotifyPropertyChanged
         ModelPresets = new List<string>(src.ModelPresets),
         PrivacyNote = src.PrivacyNote,
         ReasoningEffort = src.ReasoningEffort,
+        EffortLevels = src.EffortLevels == null ? null : new List<string>(src.EffortLevels),
         IsBuiltIn = false
     };
 
@@ -387,12 +412,32 @@ public class SettingsViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(LlmProviders));
     }
 
-    /// <summary>Удалить custom-профиль; если он был выбран — сбросить выбор.</summary>
+    /// <summary>Удалить custom-профиль; если он был выбран — сбросить выбор.
+    /// Сохранённое состояние (ключ/модель) провайдера удаляется вместе с ним.</summary>
     public void DeleteCustomProvider(string id)
     {
         _config.Api.CustomProviders.RemoveAll(p => p.Id == id);
+        _config.Api.ProviderStates?.RemoveAll(s =>
+            string.Equals(s.ProviderId, id, StringComparison.OrdinalIgnoreCase));
         if (ProviderId == id) ProviderId = string.Empty;
         OnPropertyChanged(nameof(LlmProviders));
+    }
+
+    /// <summary>Запомнить текущие плоские поля под указанным провайдером
+    /// (вызывается ПЕРЕД сменой выбора — ProviderId уже мог быть переписан
+    /// биндингом, поэтому id приходит снаружи из UI-состояния).</summary>
+    public void StashActiveProviderState(string providerId)
+        => ChatProviderSwitcher.Stash(_config.Api, providerId);
+
+    /// <summary>Восстановить сохранённые ключ/модель/effort выбранного провайдера
+    /// (после пресет-фолбэка UI). Ключ возвращается только при том же эндпоинте.</summary>
+    public void RestoreProviderState(LlmProviderProfile profile)
+    {
+        ChatProviderSwitcher.Restore(_config.Api, profile);
+        OnPropertyChanged(nameof(ApiKey));
+        OnPropertyChanged(nameof(ChatModel));
+        OnPropertyChanged(nameof(BaseUrl));
+        NotifyReasoningEffortChanged();
     }
 
     /// <summary>Перечитать список провайдеров (после правок custom-профилей).</summary>
@@ -621,6 +666,8 @@ public class SettingsViewModel : INotifyPropertyChanged
         string.Equals(_config.Audio.EndpointMode, "manual", StringComparison.OrdinalIgnoreCase)
         || string.IsNullOrEmpty(_config.Audio.EndpointMode);
 
+    public void NotifyExternalSettingChanged(string propertyName) => OnPropertyChanged(propertyName);
+
     private void ApplyAudioPreset(string presetId)
     {
         switch (presetId)
@@ -652,6 +699,10 @@ public class SettingsViewModel : INotifyPropertyChanged
         set { _config.Ui.WindowOpacity = value; OnPropertyChanged(); }
     }
 
+    public bool AlwaysOnTop => _config.Ui.AlwaysOnTop;
+
+    public void NotifyAlwaysOnTopChanged() => OnPropertyChanged(nameof(AlwaysOnTop));
+
     /// <summary>Общая прозрачность окна голосового режима (0.25..1.0).</summary>
     public double VoiceWindowOpacity
     {
@@ -672,7 +723,7 @@ public class SettingsViewModel : INotifyPropertyChanged
         set { _config.Ui.WindowPosition = value; OnPropertyChanged(); }
     }
 
-    /// <summary>Пользовательская геометрия окна: запоминать положение/размер (вкл. по умолчанию).</summary>
+    /// <summary>Восстанавливать положение и размер окна после перезапуска.</summary>
     public bool RememberWindowGeometry
     {
         get => _config.Ui.RememberWindowGeometry;
@@ -716,11 +767,12 @@ public class SettingsViewModel : INotifyPropertyChanged
         set { _config.Ui.HideTrayIcon = value; OnPropertyChanged(); }
     }
 
-    // Лимит символов ответа LLM в оверлее. 0 = без обрезки (2.18.0).
-    public int MaxAnswerChars
+    // Порог построчного спойлера длинного ответа в оверлее (строк).
+    // 0 = не сворачивать, по умолчанию 100 (2.73.0).
+    public int AnswerCollapseLines
     {
-        get => _config.Ui.MaxAnswerChars;
-        set { _config.Ui.MaxAnswerChars = Math.Clamp(value, 0, 20000); OnPropertyChanged(); }
+        get => _config.Ui.AnswerCollapseLines;
+        set { _config.Ui.AnswerCollapseLines = Math.Clamp(value, 0, 2000); OnPropertyChanged(); }
     }
 
     // Отступы текста внутри пузырей вопроса/ответа в оверлее (px, 2.18.0).
@@ -730,11 +782,79 @@ public class SettingsViewModel : INotifyPropertyChanged
         set { _config.Ui.BubblePadding = Math.Clamp(value, 0, 40); OnPropertyChanged(); }
     }
 
+    public double MessageGap
+    {
+        get => _config.Ui.MessageGap;
+        set
+        {
+            var gap = Math.Clamp(value, 0, 40);
+            if (_config.Ui.MessageGap == gap) return;
+            _config.Ui.MessageGap = gap;
+            OnPropertyChanged();
+        }
+    }
+
     // Кастомный промпт AI-саммари встречи; пусто = встроенный дефолт (2.18.0).
     public string SummaryPrompt
     {
         get => _config.Advanced.SummaryPrompt;
         set { _config.Advanced.SummaryPrompt = value ?? string.Empty; OnPropertyChanged(); }
+    }
+
+    /// <summary>2.77.0 (IMG 13): текст поля промпта саммари = сохранённый override
+    /// либо ВСТРОЕННЫЙ <see cref="Transcription.MeetingSummarizer.DefaultSummaryPrompt"/>
+    /// (пользователь видит и дорабатывает реальный текст, а не пустое поле).
+    /// Setter сохраняет "", когда текст совпадает со встроенным или пуст —
+    /// «нетронутый дефолт» остаётся дефолтом и обновляется с версией.</summary>
+    public string SummaryPromptText
+    {
+        get => string.IsNullOrWhiteSpace(_config.Advanced.SummaryPrompt)
+            ? Transcription.MeetingSummarizer.DefaultSummaryPrompt
+            : _config.Advanced.SummaryPrompt;
+        set
+        {
+            var text = value ?? string.Empty;
+            _config.Advanced.SummaryPrompt =
+                string.IsNullOrWhiteSpace(text)
+                || string.Equals(text.Trim(), Transcription.MeetingSummarizer.DefaultSummaryPrompt.Trim(), StringComparison.Ordinal)
+                    ? string.Empty
+                    : text;
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>2.77.0 (IMG 5): основной системный промпт — блок, который сборка
+    /// добавляет к каждому запросу независимо от пресета/режима. Поле показывает
+    /// override либо встроенный <see cref="BuiltinPrompts.CoreSystemPromptDefault"/>.
+    /// Setter сохраняет null при пустом тексте или совпадении со встроенным —
+    /// сброс «к встроенному» отличается от осознанной правки.</summary>
+    public string CoreSystemPromptText
+    {
+        get => string.IsNullOrWhiteSpace(_config.Advanced.CoreSystemPromptOverride)
+            ? BuiltinPrompts.CoreSystemPromptDefault
+            : _config.Advanced.CoreSystemPromptOverride;
+        set
+        {
+            var text = value ?? string.Empty;
+            _config.Advanced.CoreSystemPromptOverride =
+                string.IsNullOrWhiteSpace(text)
+                || string.Equals(text.Trim(), BuiltinPrompts.CoreSystemPromptDefault.Trim(), StringComparison.Ordinal)
+                    ? null
+                    : text;
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>2.77.0: необязательное дополнение к системному блоку
+    /// «Доступные инструменты» (встаёт следом за автогенерируемым списком).</summary>
+    public string? ToolsPromptAddendum
+    {
+        get => _config.Advanced.ToolsPromptAddendum;
+        set
+        {
+            _config.Advanced.ToolsPromptAddendum = string.IsNullOrWhiteSpace(value) ? null : value;
+            OnPropertyChanged();
+        }
     }
 
     /// <summary>
@@ -1006,6 +1126,14 @@ public class SettingsViewModel : INotifyPropertyChanged
         set { _config.Ui.ShowSessionStats = value; OnPropertyChanged(); }
     }
 
+    /// <summary>Живая скорость генерации (ток/с) в пузыре ответа — на стриме,
+    /// шагах tool-loop и на готовом ответе (2.77.0, дефолт вкл).</summary>
+    public bool ShowLiveTokenRate
+    {
+        get => _config.Ui.ShowLiveTokenRate;
+        set { _config.Ui.ShowLiveTokenRate = value; OnPropertyChanged(); }
+    }
+
     /// <summary>Строка таймингов стадий (STT/LLM/TTS, сек) в главном окне — 2.54.0.</summary>
     public bool ShowVoiceStageTimings
     {
@@ -1013,13 +1141,19 @@ public class SettingsViewModel : INotifyPropertyChanged
         set { _config.Ui.ShowVoiceStageTimings = value; OnPropertyChanged(); }
     }
 
-    /// <summary>Источники прошлых встреч под ответом (2.33.0): одна компактная
-    /// горизонтальная строка; снятая галка скрывает блок целиком. Старые конфиги
-    /// без поля получают true — источники остаются видимыми.</summary>
+    /// <summary>Показывать источники прошлых встреч под ответом.</summary>
     public bool ShowMeetingSources
     {
         get => _config.Ui.ShowMeetingSources;
         set { _config.Ui.ShowMeetingSources = value; OnPropertyChanged(); }
+    }
+
+    /// <summary>Подмешивать реплики юзера (микрофон/поле ввода) в работающий
+    /// ответ/цель — иначе каждая реплика ждёт отдельного ответа (2.74.0).</summary>
+    public bool SteeringEnabled
+    {
+        get => _config.Ui.SteeringEnabled;
+        set { _config.Ui.SteeringEnabled = value; OnPropertyChanged(); }
     }
 
     // Инженерный режим: показывать на главном оверлее тонкие настройки (слайдеры паузы/чанка,
@@ -1355,6 +1489,24 @@ public class SettingsViewModel : INotifyPropertyChanged
     /// <summary>Подпись текущего таймаута: «1 500 ms».</summary>
     public string MeetingSearchTimeoutMsText => $"{MeetingSearchTimeoutMs:N0} ms";
 
+    /// <summary>Область поиска по журналам встреч (2.77.0): "active" — текущая
+    /// сфера/проект и общие (дефолт), "all" — все сферы и проекты кроме
+    /// изолированных, "global" — только Общий чат. Пустое/неизвестное → "active".</summary>
+    public string MeetingSearchScope
+    {
+        get => _config.Memory.MeetingSearchScope ?? "active";
+        set
+        {
+            _config.Memory.MeetingSearchScope = value?.Trim().ToLowerInvariant() switch
+            {
+                "all" => "all",
+                "global" => "global",
+                _ => "active",
+            };
+            OnPropertyChanged();
+        }
+    }
+
     public int MemoryRecallMaxTokens
     {
         get => _config.Memory.RecallMaxTokens;
@@ -1490,19 +1642,67 @@ public class SettingsViewModel : INotifyPropertyChanged
         get => _selectedSystemPromptPreset;
         set
         {
-            if (_selectedSystemPromptPreset != null)
-            {
-                _selectedSystemPromptPreset.Content = CurrentSystemPrompt;
-            }
-            _selectedSystemPromptPreset = value;
-            if (value != null)
-            {
-                CurrentSystemPrompt = value.Content;
-                _config.Advanced.ActiveSystemPromptName = value.Name;
-            }
-            OnPropertyChanged();
+            if (!ReferenceEquals(_selectedSystemPromptPreset, value))
+                SelectSystemPromptPreset(value, selectLinkedScenario: true);
         }
     }
+
+    /// <summary>Explicit selection by the overlay or the self-config route, not profile restoration.</summary>
+    public void ActivateSystemPromptPreset(NamedPrompt preset) => SelectSystemPromptPreset(preset, selectLinkedScenario: true);
+
+    private void SelectSystemPromptPreset(NamedPrompt? preset, bool selectLinkedScenario)
+    {
+        _newEmptyPreset = null;
+        _selectedSystemPromptPreset = preset;
+        if (preset != null)
+        {
+            _currentSystemPrompt = _config.Advanced.SystemPrompt = preset.Content;
+            _config.Advanced.ActiveSystemPromptName = preset.Name;
+            if (selectLinkedScenario && FindLinkedScenario(preset) is { } scenario) ActiveScenarioId = scenario.Id;
+            OnPropertyChanged(nameof(CurrentSystemPrompt));
+        }
+        PresetNameDraft = preset?.Name ?? string.Empty;
+        OnPropertyChanged(nameof(SelectedSystemPromptPreset));
+    }
+
+    private ScenarioConfig? FindLinkedScenario(NamedPrompt preset)
+    {
+        // Don't infer links from similar localized labels. Unlinked presets leave the role scenario alone.
+        var id = preset.AgentScenarioId ?? (preset.Name switch
+        {
+            AssistantPresetName => "ai_assistant",
+            "Собеседование: шпаргалка" => ScenarioConfig.InterviewId,
+            "Мозговой штурм" => "brainstorm",
+            "Обучение (лекция)" => "training",
+            _ => null
+        });
+        return id == null ? null : _config.MultiAgent.Scenarios.FirstOrDefault(s => s.Id == id);
+    }
+
+    private string _presetNameDraft = string.Empty;
+    private NamedPrompt? _newEmptyPreset;
+
+    public string PresetNameDraft
+    {
+        get => _presetNameDraft;
+        set { _presetNameDraft = value; OnPropertyChanged(); }
+    }
+
+    public bool ApplyPresetNameDraft()
+    {
+        if (_selectedSystemPromptPreset is not { } preset) return true;
+        var name = PresetNameDraft.Trim();
+        if (name == preset.Name) return true;
+        if (name.Length == 0 || SystemPromptPresets.Any(p => p != preset && p.Name == name)) return false;
+        preset.Name = name;
+        PresetNameDraft = name;
+        return true;
+    }
+    public void CommitNewPresetName()
+    {
+        if (_newEmptyPreset != null) ApplyPresetNameDraft();
+    }
+
 
     private string _currentSystemPrompt = string.Empty;
     public string CurrentSystemPrompt
@@ -1522,7 +1722,15 @@ public class SettingsViewModel : INotifyPropertyChanged
 
     public void SaveAsNewPreset(string name)
     {
-        if (string.IsNullOrWhiteSpace(name)) return;
+        name = name.Trim();
+        if (name.Length == 0) return;
+        if (_newEmptyPreset is { } draft && !SystemPromptPresets.Any(p => p != draft && p.Name == name))
+        {
+            PresetNameDraft = name;
+            ApplyPresetNameDraft();
+            _newEmptyPreset = null;
+            return;
+        }
         var existing = SystemPromptPresets.FirstOrDefault(p => p.Name == name);
         if (existing != null)
         {
@@ -1530,20 +1738,98 @@ public class SettingsViewModel : INotifyPropertyChanged
         }
         else
         {
-            var np = new NamedPrompt { Name = name, Content = CurrentSystemPrompt };
-            SystemPromptPresets.Add(np);
-            _config.Advanced.SystemPromptPresets.Add(np);
+            AddPreset(name, CurrentSystemPrompt);
         }
-        OnPropertyChanged(nameof(SystemPromptPresets));
+        PresetNameDraft = SelectedSystemPromptPreset?.Name ?? string.Empty;
+    }
+
+    public void CreateEmptyPreset(string baseName)
+    {
+        var name = baseName;
+        for (var i = 2; SystemPromptPresets.Any(p => p.Name == name); i++)
+            name = $"{baseName} ({i})";
+        var prompt = AddPreset(name, string.Empty);
+        SelectedSystemPromptPreset = prompt;
+        _newEmptyPreset = prompt;
+    }
+
+    private NamedPrompt AddPreset(string name, string content)
+    {
+        var prompt = new NamedPrompt { Name = name, Content = content };
+        _config.Advanced.SystemPromptPresets.Add(prompt);
+        TrackPreset(prompt);
+        return prompt;
+    }
+
+    private void TrackPreset(NamedPrompt prompt)
+    {
+        _systemPromptPresets.Add(prompt);
+        prompt.PropertyChanged += OnPromptChanged;
+        SyncPromptScenario(prompt);
+    }
+
+    private void OnPromptChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (sender is not NamedPrompt prompt) return;
+        if (e.PropertyName == nameof(NamedPrompt.Name) && ReferenceEquals(prompt, _selectedSystemPromptPreset))
+            _config.Advanced.ActiveSystemPromptName = prompt.Name;
+        SyncPromptScenario(prompt);
+    }
+
+    private const string PromptScenarioPrefix = "prompt:";
+    private readonly Dictionary<NamedPrompt, (string Name, string Content)> _linkedPresetValues = new();
+
+    private void SyncPromptScenario(NamedPrompt prompt)
+    {
+        if (string.IsNullOrWhiteSpace(prompt.Name)) return;
+        var id = prompt.AgentScenarioId;
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            if (DefaultPromptPresets.Any(p => p.Name == prompt.Name)) return;
+            id = prompt.AgentScenarioId = $"{PromptScenarioPrefix}{Guid.NewGuid():N}";
+        }
+        else if (!id.StartsWith(PromptScenarioPrefix, StringComparison.Ordinal)) return;
+
+        bool wasTracked = _linkedPresetValues.TryGetValue(prompt, out var previous);
+        _linkedPresetValues[prompt] = (prompt.Name, prompt.Content);
+
+        var scenario = _config.MultiAgent.Scenarios.FirstOrDefault(s => s.Id == id);
+        if (scenario == null)
+        {
+            scenario = new ScenarioConfig { Id = id, Name = prompt.Name,
+                Agents = [new AgentConfig { Id = id, Name = prompt.Name, SystemPrompt = prompt.Content, Enabled = false }] };
+            // Runtime reads the config on an audio worker; publish a new list, not an in-place mutation.
+            _config.MultiAgent.Scenarios = [.. _config.MultiAgent.Scenarios, scenario];
+            _scenarios.Add(scenario);
+            return;
+        }
+
+        scenario.Name = prompt.Name;
+        // Mirror only untouched generated defaults, never overwrite a separately edited specialist.
+        if (wasTracked && scenario.Agents.FirstOrDefault(a => a.Id == id) is { } agent)
+        {
+            if (agent.Name == previous.Name) agent.Name = prompt.Name;
+            if (agent.SystemPrompt == previous.Content) agent.SystemPrompt = prompt.Content;
+        }
     }
 
     public void DeleteSelectedPreset()
     {
-        if (_selectedSystemPromptPreset == null) return;
-        var name = _selectedSystemPromptPreset.Name;
-        SystemPromptPresets.Remove(_selectedSystemPromptPreset);
-        _config.Advanced.SystemPromptPresets.RemoveAll(p => p.Name == name);
-        SelectedSystemPromptPreset = SystemPromptPresets.FirstOrDefault();
+        if (_selectedSystemPromptPreset is not { } preset) return;
+        preset.PropertyChanged -= OnPromptChanged;
+        _linkedPresetValues.Remove(preset);
+        _config.Advanced.SystemPromptPresets.Remove(preset);
+        SelectSystemPromptPreset(_systemPromptPresets.FirstOrDefault(p => p != preset), selectLinkedScenario: false);
+        _systemPromptPresets.Remove(preset);
+        if (preset.AgentScenarioId is { } id && id.StartsWith(PromptScenarioPrefix, StringComparison.Ordinal)
+            && _scenarios.FirstOrDefault(s => s.Id == id) is { } scenario)
+        {
+            _config.MultiAgent.Scenarios = _config.MultiAgent.Scenarios.Where(s => s.Id != id).ToList();
+            if (ActiveScenarioId == id)
+                ActiveScenarioId = _config.MultiAgent.Scenarios.FirstOrDefault()?.Id ?? string.Empty;
+            _scenarios.Remove(scenario);
+        }
+        if (_selectedSystemPromptPreset == null) _config.Advanced.ActiveSystemPromptName = string.Empty;
     }
 
     private string _selectedPreset = "Custom";
@@ -1669,7 +1955,13 @@ public class SettingsViewModel : INotifyPropertyChanged
 
     public void UpdateConfig(AppConfig config)
     {
-        _config = config;
+        if (!ReferenceEquals(_config, config))
+        {
+            _config.MultiAgent.ActiveScenarioChanged -= NotifyActiveScenarioChanged;
+            _config = config;
+            _config.MultiAgent.ActiveScenarioChanged += NotifyActiveScenarioChanged;
+            LoadPromptsAndScenarios();
+        }
         ReloadBuddyVoiceCommands();
         ReloadBuddyOverrides();
         OnPropertyChanged(string.Empty);
@@ -1734,14 +2026,47 @@ public class SettingsViewModel : INotifyPropertyChanged
     public string ActiveScenarioId
     {
         get => _config.MultiAgent.ActiveScenarioId;
-        set { _config.MultiAgent.ActiveScenarioId = value; OnPropertyChanged(); OnPropertyChanged(nameof(ActiveScenario)); OnPropertyChanged(nameof(ActiveScenarioAgents)); }
+        set
+        {
+            if (value == null) return;
+            _config.MultiAgent.ActiveScenarioId = value;
+        }
+    }
+
+    private void NotifyActiveScenarioChanged()
+    {
+        OnPropertyChanged(nameof(ActiveScenarioId));
+        OnPropertyChanged(nameof(ActiveScenario));
+        OnPropertyChanged(nameof(ActiveScenarioAgents));
+        OnPropertyChanged(nameof(IsInterviewScenario));
+    }
+
+    public bool IsInterviewScenario => ActiveScenario?.Id == ScenarioConfig.InterviewId;
+
+    public bool InterviewFastMode
+    {
+        get => _config.MultiAgent.InterviewFastMode;
+        set { _config.MultiAgent.InterviewFastMode = value; OnPropertyChanged(); }
     }
 
     public ScenarioConfig? ActiveScenario => _config.MultiAgent.Scenarios.FirstOrDefault(s => s.Id == ActiveScenarioId);
 
-    public ObservableCollection<ScenarioConfig> Scenarios => new(_config.MultiAgent.Scenarios);
+    public ReadOnlyObservableCollection<ScenarioConfig> Scenarios { get; }
 
-    public List<AgentConfig> ActiveScenarioAgents => ActiveScenario?.Agents ?? new();
+    public IReadOnlyList<AgentConfig> ActiveScenarioAgents => ActiveScenario is { } scenario
+        ? scenario.Agents.ToArray() : Array.Empty<AgentConfig>();
+
+    public void AddScenarioSpecialist()
+    {
+        if (ActiveScenario == null) return;
+        ActiveScenario.Agents.Add(new AgentConfig { Id = Guid.NewGuid().ToString("N"), Name = UiText.Tr("Новый специалист", "New specialist"), MaxWords = 50, Enabled = false });
+        OnPropertyChanged(nameof(ActiveScenarioAgents));
+    }
+
+    public void RemoveScenarioSpecialist(AgentConfig role)
+    {
+        if (ActiveScenario?.Agents.Remove(role) == true) OnPropertyChanged(nameof(ActiveScenarioAgents));
+    }
 
     // User Profile
     public string UserProfileSummary
@@ -1757,6 +2082,13 @@ public class SettingsViewModel : INotifyPropertyChanged
     public ObservableCollection<string> UserProfileCases => new(_config.MultiAgent.UserProfile.Cases);
     public ObservableCollection<string> UserProfileTechSkills => new(_config.MultiAgent.UserProfile.TechnicalSkills);
     public ObservableCollection<string> UserProfileSoftSkills => new(_config.MultiAgent.UserProfile.SoftSkills);
+    // Резюме во всех сценариях главного чата (снято — только «Собеседование»).
+    public bool UserProfileAllScenarios
+    {
+        get => _config.MultiAgent.UserProfileAllScenarios;
+        set { _config.MultiAgent.UserProfileAllScenarios = value; OnPropertyChanged(); }
+    }
+
 
     // ===== Сессионный LLM-лог (Настройки → Диагностика) =====
     // Храним готовые СТРОКИ, а не объекты: пишут два источника с разными форматами
@@ -1907,6 +2239,11 @@ public class SettingsViewModel : INotifyPropertyChanged
     private bool _buddyOverridesSyncing;
     public ObservableCollection<BuddyPolicyOverrideRow> BuddyGroupOverrides => _buddyGroupOverrides;
     public ObservableCollection<BuddyPolicyOverrideRow> BuddyToolOverrides => _buddyToolOverrides;
+
+    /// <summary>Перечитать строки override'ов из конфига после внешних грантов
+    /// (карточка «всегда разрешать», SaveToolPolicyGrant): открытый редактор
+    /// разрешений сразу показывает новую строку — грант отзывается там же.</summary>
+    public void RefreshBuddyOverrides() => ReloadBuddyOverrides();
 
     private void ReloadBuddyOverrides()
     {

@@ -13,11 +13,13 @@ namespace BrainstormBuddy.Telegram;
 /// на plain text при отказе Telegram. Реализует <see cref="ITelegramSendGateway"/> —
 /// фасад для Buddy-инструментов telegram_send_*.
 /// </summary>
-public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
+public sealed partial class TelegramBotService : IDisposable, ITelegramSendGateway
 {
     private static readonly TimeSpan MinBackoff = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan MaxBackoff = TimeSpan.FromSeconds(30);
     private const int MaxTextPreviewBytes = 16 * 1024;
+    /// <summary>Период повтора typing-action: Telegram гасит индикатор через ~5с.</summary>
+    private static readonly TimeSpan TypingRefreshInterval = TimeSpan.FromSeconds(4.5);
 
     private static readonly HashSet<string> ImageExts = new(StringComparer.OrdinalIgnoreCase)
         { ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif" };
@@ -33,6 +35,7 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
     private readonly ITelegramBuddyHost _host;
     private readonly TelegramBotApiClient _api;
     private readonly Action<string, string>? _log;
+    private readonly TelegramIntakeOptions _intakeOpt;
     private readonly object _sync = new();
     private CancellationTokenSource? _cts;
     private Task? _worker;
@@ -44,20 +47,40 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
     private bool _disposed;
     private long _lastAdminChatId; // Interlocked: 0 = ещё не видели сообщений
 
+    // ---------- intake (BB-085): ограниченная очередь пересланного/альбомов ----------
+    // Глобальная эпоха треда: /new, возврат в тред, внешняя смена (UI) — ++;
+    // элементы очереди и пачки старой эпохи отбрасываются (нет утечки в новый тред).
+    private long _threadEpoch;
+    private long _nextBatchSeq;              // детерминированные id пачек (b1,b2,…)
+    private long _nextItemSeq;               // детерминированные seq элементов
+    private long _decidedSeq;                // монотонный FIFO-ранг решений по пачкам
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, ChatLane> _lanes = new();
+    private readonly TelegramTranscriptCache _transcriptCache;
+    private readonly SemaphoreSlim _downloadGate;
+    private readonly SemaphoreSlim _sttGate;
+    private readonly SemaphoreSlim _llmGate;
+
     /// <summary>
     /// Мост к Пространствам/тредам Buddy (BB-083): команды /space /threads, новый тред
     /// в активном пространстве, чипы пространства в /status. Подключает хост (App.Telegram.cs);
     /// null — бот работает в прежнем режиме «один главный чат».
     /// </summary>
     public ITelegramSpacesBridge? Spaces { get; set; }
+    public Func<string, long, CancellationToken, Task<string>>? SetOwnerGoal { get; set; }
 
     public TelegramBotService(
         TelegramConfig config, ITelegramBuddyHost host,
-        HttpClient? httpClient = null, Action<string, string>? log = null)
+        HttpClient? httpClient = null, Action<string, string>? log = null,
+        TelegramIntakeOptions? intake = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _host = host ?? throw new ArgumentNullException(nameof(host));
         _log = log;
+        _intakeOpt = intake ?? new TelegramIntakeOptions();
+        _transcriptCache = new TelegramTranscriptCache(_intakeOpt.TranscriptCacheSize);
+        _downloadGate = new SemaphoreSlim(Math.Max(1, _intakeOpt.DownloadConcurrency));
+        _sttGate = new SemaphoreSlim(Math.Max(1, _intakeOpt.SttConcurrency));
+        _llmGate = new SemaphoreSlim(Math.Max(1, _intakeOpt.LlmConcurrency));
         _api = new TelegramBotApiClient(config.BotToken, httpClient,
             (level, msg) => log?.Invoke(level, $"[Telegram] {msg}"));
     }
@@ -101,6 +124,7 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
             worker = _worker;
             _cts?.Cancel();
         }
+        StopAllLanes();
         if (worker is null) return;
         try { await worker.ConfigureAwait(false); }
         catch (OperationCanceledException) { /* штатная остановка */ }
@@ -116,12 +140,39 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
         if (_disposed) return;
         _disposed = true;
         try { _cts?.Cancel(); } catch { /* ignore */ }
+        StopAllLanes();
         try { _worker?.Wait(TimeSpan.FromSeconds(10)); } catch { /* ignore */ }
         _cts?.Dispose();
         _api.Dispose();
     }
 
     // ---------- polling ----------
+
+    /// <summary>
+    /// Одноразовый дискард устаревших pending-апдейтов при (ре)старте: Telegram
+    /// держит неподтверждённые updates до 24ч — слепой реплей после рестарта
+    /// привёл бы к повторной обработке старого потока («второй рассвет» пачки).
+    /// Всё, что лежало в очереди на момент старта, помечается прочитанным
+    /// (checkpoint = последний update_id+1); сообщения, пришедшие ПОСЛЕ дренажа,
+    /// обрабатываются нормально. Возвращает число отброшенных updates.
+    /// </summary>
+    internal async Task<(long Dropped, long? NextOffset)> DiscardPendingUpdatesAsync(CancellationToken ct)
+    {
+        long dropped = 0;
+        long? offset = null;
+        // Страницы getUpdates(timeout=0) — до 100 штук; крутим до короткой страницы
+        // или потолка в 10 страниц (1000) — больше смысла нет, остаток доберётся
+        // обычным циклом с последним offset.
+        for (var page = 0; page < 10; page++)
+        {
+            var stale = await _api.GetUpdatesAsync(offset, 0, ct).ConfigureAwait(false);
+            if (stale.Count == 0) break;
+            dropped += stale.Count;
+            offset = stale[^1].UpdateId + 1;
+            if (stale.Count < 100) break;
+        }
+        return (dropped, offset);
+    }
 
     private async Task PollLoopAsync(CancellationToken ct)
     {
@@ -131,7 +182,6 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
             var me = await _api.GetMeAsync(ct).ConfigureAwait(false);
             _botUsername = me.Username;
             _lastError = null;
-            SetState("Running");
             Log("Info", $"Бот @{me.Username} запущен (long-polling)");
         }
         catch (OperationCanceledException) { return; }
@@ -144,6 +194,39 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
         }
 
         long? offset = null;
+        // Дискард старых pending-апдейтов: рестарт не реплеит то, что накопилось,
+        // пока Buddy был выключен/не дошёл. Новые сообщения после этой точки идут
+        // штатным циклом — обычные входящие не теряются.
+        try
+        {
+            var (dropped, drainedOffset) = await DiscardPendingUpdatesAsync(ct).ConfigureAwait(false);
+            offset = drainedOffset; // checkpoint: стартовать после последнего устаревшего
+            if (dropped > 0)
+            {
+                Log("Info", $"Рестарт: отброшено {dropped} необработанных уведомлений Telegram");
+                var target = LastAdminChatId;
+                if (target is { } t)
+                {
+                    try
+                    {
+                        await SendFormattedAsync(t,
+                            $"♻️ Buddy перезапущен: {dropped} старых уведомлений отброшены (обработка не возобновляется).",
+                            0, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        Log("Warn", $"Не удалось сообщить о дискарде: {ex.Message}");
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) { return; }
+        catch (Exception ex)
+        {
+            Log("Warn", $"Дискард pending updates не удался: {ex.Message} — продолжаем без checkpoint");
+        }
+
+        SetState("Running");
         var backoff = MinBackoff;
         while (!ct.IsCancellationRequested)
         {
@@ -204,9 +287,20 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
             }
             Interlocked.Exchange(ref _lastAdminChatId, chatId);
             if (cb is not null)
+            {
                 await HandleCallbackAsync(cb, chatId, ct).ConfigureAwait(false);
+            }
+            else if (IsGroupableContent(msg!))
+            {
+                // Пересланное/альбом → ограниченная intake-полоса чата (BB-085).
+                // Содержимое — недоверенные данные: текст «/команда» внутри
+                // пересланного сообщения командой НЕ исполняется.
+                await EnqueueGroupable(msg!, chatId, update.UpdateId, ct).ConfigureAwait(false);
+            }
             else
+            {
                 await DispatchAsync(msg!, chatId, ct).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
@@ -263,7 +357,8 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
         }
         if (!string.IsNullOrWhiteSpace(text))
         {
-            await HandleTextAsync(text, chatId, msg.MessageId, ct).ConfigureAwait(false);
+            await HandleTextAsync(text, chatId, msg.MessageId,
+                msg.Chat?.Type == "private" && msg.From?.Id == chatId, ct).ConfigureAwait(false);
         }
     }
 
@@ -282,7 +377,8 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
         {
             case "/start":
             case "/help":
-                await SendFormattedAsync(chatId, HelpText(), msg.MessageId, ct).ConfigureAwait(false);
+                // Service help has intentional line breaks. The rich digest renderer folds prose.
+                await _api.SendMessageAsync(chatId, HelpText(), msg.MessageId, ct, parseMode: "HTML").ConfigureAwait(false);
                 break;
 
             case "/status":
@@ -291,10 +387,13 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
                 {
                     var spaceStatus = await statusBridge.GetActiveSpaceStatusAsync(ct).ConfigureAwait(false);
                     var sb = new StringBuilder("📊 Статус Buddy:\n").Append(summary)
-                        .Append("\n\n🗂 Пространство: **").Append(spaceStatus.Name).Append("**")
+                        .Append("\n\n🗂 Пространство: **").Append(Esc(spaceStatus.Name)).Append("**")
                         .Append(" · Маршрутизация: ").Append(RoutingModeLabel(spaceStatus.RoutingMode));
                     if (!string.IsNullOrWhiteSpace(spaceStatus.ThreadTitle))
-                        sb.Append("\n🧵 Тред: ").Append(spaceStatus.ThreadTitle);
+                        sb.Append("\n🧵 Тред: ").Append(Esc(spaceStatus.ThreadTitle));
+                    var statusFolder = spaceStatus.ThreadWorkspacePath ?? spaceStatus.WorkspacePath;
+                    if (!string.IsNullOrWhiteSpace(statusFolder))
+                        sb.Append("\n📁 `").Append(PathCode(statusFolder)).Append("`");
                     await SendFormattedAsync(chatId, sb.ToString(), msg.MessageId, ct).ConfigureAwait(false);
                 }
                 else
@@ -310,6 +409,13 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
                     .ConfigureAwait(false);
                 break;
 
+            case "/goal":
+                var goalReply = msg.Chat?.Type != "private" || chatId <= 0 || msg.From?.Id != chatId ? "Задайте цель в личном чате с ботом." :
+                    string.IsNullOrWhiteSpace(args) ? "/goal <задача> — начать; /goal stop — остановить." :
+                    SetOwnerGoal == null ? "Режим цели недоступен." : await SetOwnerGoal(
+                        args.Equals("stop", StringComparison.OrdinalIgnoreCase) ? "" : args, chatId, ct).ConfigureAwait(false);
+                await SendFormattedAsync(chatId, goalReply, msg.MessageId, ct).ConfigureAwait(false);
+                break;
             case "/space":
             case "/spaces":
                 await HandleSpaceCommandAsync(chatId, msg.MessageId, ct).ConfigureAwait(false);
@@ -321,6 +427,9 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
 
             case "/new":
             case "/reset":
+                // Смена треда/эпохи: всё ожидающее и обрабатываемое входящее —
+                // отбросить (без утечки в новый контекст), о прерывании сообщить.
+                NotifyThreadEpochChanged();
                 if (Spaces is { } newBridge)
                 {
                     // BB-083: /new создаёт чистый тред в активном пространстве.
@@ -328,7 +437,7 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
                     var thread = await newBridge.CreateNewThreadAsync(st.ProjectId, ct).ConfigureAwait(false);
                     var spaceName = string.IsNullOrWhiteSpace(thread.SpaceName) ? st.Name : thread.SpaceName;
                     await SendFormattedAsync(chatId,
-                        $"🧵 Новый тред «{thread.Title}» создан в пространстве **{spaceName}**.",
+                        $"🧵 Новый тред «{Esc(thread.Title)}» создан в пространстве **{Esc(spaceName)}**.",
                         msg.MessageId, ct).ConfigureAwait(false);
                 }
                 else
@@ -337,6 +446,23 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
                     await SendFormattedAsync(chatId, "🧹 Диалог Buddy сброшен — начат новый чат.",
                         msg.MessageId, ct).ConfigureAwait(false);
                 }
+                break;
+
+            // Явный разбор последней неразобранной пачки чата (аналог inline-кнопок).
+            case "/sum":
+            case "/summary":
+                await DecideLatestBatchAsync(chatId, TelegramBatchDecision.Summary,
+                    msg.MessageId, ct).ConfigureAwait(false);
+                break;
+
+            case "/each":
+                await DecideLatestBatchAsync(chatId, TelegramBatchDecision.Each,
+                    msg.MessageId, ct).ConfigureAwait(false);
+                break;
+
+            case "/drop":
+                await DecideLatestBatchAsync(chatId, TelegramBatchDecision.Drop,
+                    msg.MessageId, ct).ConfigureAwait(false);
                 break;
 
             case "/screen":
@@ -350,8 +476,7 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
                 if (!string.IsNullOrEmpty(args))
                 {
                     await _api.SendChatActionAsync(chatId, "typing", ct).ConfigureAwait(false);
-                    var reply = await _host.AskMainLlmWithImageAsync(
-                        png, args, _config.SyncWithMainChat, ct).ConfigureAwait(false);
+                    var reply = await AskImageGatedAsync(png, args, ct).ConfigureAwait(false);
                     await SendReplyAsync(chatId, reply, msg.MessageId, ct).ConfigureAwait(false);
                 }
                 break;
@@ -365,23 +490,29 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
     }
 
     private static string HelpText() => """
-        🤖 BrainstormBuddy — удалённое управление ассистентом.
+        <b>BrainstormBuddy · Справка</b>
 
-        Команды:
-        /status — краткий статус Buddy (режимы, модель, окно, активное пространство)
-        /space — выбор Пространства и режим маршрутизации (Авто/Закреплено)
-        /threads — недавние треды активного пространства (вернуться в тред)
-        /new — новый тред в активном пространстве (без Пространств — сброс диалога)
-        /screen [вопрос] — скриншот экрана (+ ответ LLM по скриншоту)
-        /windows — список видимых окон Windows
-        /help — эта справка
+        <b>Чат и задачи</b>
+        /new — начать новый тред
+        /threads — вернуться к треду
+        /space — выбрать пространство или режим маршрутизации
+        /goal задача — начать выполнение цели
+        /goal stop — остановить цель
 
-        Сообщения:
-        • Текст — вопрос основному LLM-агенту Buddy (общий контекст чата)
-        • Фото / картинка-документ — анализ изображения (caption = вопрос)
-        • Голосовое / аудио / кружок — транскрибация встроенным STT, затем ответ агента
-        • Пересланное голосовое — транскрипт + разбор сути и помощь с ответом
-        • Файл (.txt/.md/.pdf/.docx/…) — содержимое передаётся агенту (для небольших текстовых — с превью)
+        <b>Компьютер</b>
+        /screen — получить снимок экрана; добавьте вопрос для анализа
+        /windows — посмотреть список окон
+        /status — узнать режим, модель и активное пространство
+
+        <b>Сообщения и файлы</b>
+        Напишите вопрос или приложите файл. К фотографии можно добавить вопрос в подписи. Голосовые, аудиофайлы и видеокружки Buddy расшифрует. Текст пересланного голосового будет под спойлером.
+
+        <b>Пачка пересланных сообщений</b>
+        /sum — получить общую сводку
+        /each — разобрать по одному
+        /drop — отбросить пачку
+
+        /help — показать эту справку
         """;
 
     // ---------- spaces & inline callbacks (BB-083) ----------
@@ -390,6 +521,31 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
     private async Task HandleCallbackAsync(TelegramCallbackQuery cb, long chatId, CancellationToken ct)
     {
         var data = cb.Data ?? "";
+
+        // Решение по пачке пересланных (BB-085): кнопки «Общая сводка»/«По одному»/
+        // «Отбросить»; обработка уходит на воркер полосы чата (decision → poke).
+        const string batchSumPrefix = "batch:sum:";
+        const string batchEachPrefix = "batch:each:";
+        const string batchDropPrefix = "batch:drop:";
+        if (data.StartsWith(batchSumPrefix, StringComparison.Ordinal))
+        {
+            var okSum = DecideBatch(chatId, data[batchSumPrefix.Length..], TelegramBatchDecision.Summary);
+            await AnswerSafeAsync(cb, okSum ? "⏳ Общая сводка по пачке…" : "⚠️ Пачка уже закрыта", ct).ConfigureAwait(false);
+            return;
+        }
+        if (data.StartsWith(batchEachPrefix, StringComparison.Ordinal))
+        {
+            var okEach = DecideBatch(chatId, data[batchEachPrefix.Length..], TelegramBatchDecision.Each);
+            await AnswerSafeAsync(cb, okEach ? "⏳ Разбираю каждое по очереди…" : "⚠️ Пачка уже закрыта", ct).ConfigureAwait(false);
+            return;
+        }
+        if (data.StartsWith(batchDropPrefix, StringComparison.Ordinal))
+        {
+            var okDrop = DecideBatch(chatId, data[batchDropPrefix.Length..], TelegramBatchDecision.Drop);
+            await AnswerSafeAsync(cb, okDrop ? "🗑 Пачка отброшена" : "⚠️ Пачка уже закрыта", ct).ConfigureAwait(false);
+            return;
+        }
+
         var bridge = Spaces;
         if (bridge is null)
         {
@@ -401,7 +557,6 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
         const string modeToggle = "space:mode:toggle";
         const string threadPrefix = "thread:open:";
         var cbMsg = cb.Message;
-
         if (data.StartsWith(selPrefix, StringComparison.Ordinal))
         {
             var pidRaw = data[selPrefix.Length..];
@@ -427,6 +582,9 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
         else if (data.StartsWith(threadPrefix, StringComparison.Ordinal)
                  && long.TryParse(data[threadPrefix.Length..], out var meetingId))
         {
+            // Возврат в тред = смена эпохи: ожидающее/обрабатываемое входящее
+            // старого треда отбрасывается до переключения контекста.
+            NotifyThreadEpochChanged();
             var thread = await bridge.SwitchToThreadAsync(meetingId, ct).ConfigureAwait(false);
             if (thread is null)
             {
@@ -435,7 +593,7 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
             }
             await AnswerSafeAsync(cb, $"🧵 {Truncate(thread.Title, 50)}", ct).ConfigureAwait(false);
             await EditTextAsync(chatId, cbMsg?.MessageId ?? 0,
-                $"🧵 Вернулись в тред **«{thread.Title}»**\nПространство: {thread.SpaceName} · {FormatStartedLocal(thread.StartedUtc)}",
+                $"🧵 Вернулись в тред **«{Esc(thread.Title)}»**\nПространство: {Esc(thread.SpaceName)} · {FormatStartedLocal(thread.StartedUtc)}",
                 keyboard: null, ct).ConfigureAwait(false);
         }
         else
@@ -467,7 +625,7 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
     {
         var status = await bridge.GetActiveSpaceStatusAsync(ct).ConfigureAwait(false);
         var spaces = await bridge.ListSpacesAsync(ct).ConfigureAwait(false);
-        var text = BuildSpaceMenuText(status);
+        var text = BuildSpaceMenuText(status, spaces);
         var keyboard = BuildSpaceKeyboard(spaces, status);
         if (editMessageId > 0)
         {
@@ -480,22 +638,36 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
         }
     }
 
-    /// <summary>Текст меню /space: активное пространство, режим маршрутизации, тред, цель.</summary>
-    private static string BuildSpaceMenuText(TelegramActiveSpaceStatus status)
+    /// <summary>Текст меню /space: активное пространство, режим маршрутизации, тред,
+    /// цель и список ВСЕХ пространств (включая «Общий чат») с полными путями папок.</summary>
+    private static string BuildSpaceMenuText(
+        TelegramActiveSpaceStatus status, IReadOnlyList<TelegramSpaceChoice> spaces)
     {
         var sb = new StringBuilder("🗂 **Пространства**\n")
-            .Append("Активно: **").Append(status.Name).Append("**")
+            .Append("Активно: **").Append(Esc(status.Name)).Append("**")
             .Append(" · Режим: ").Append(RoutingModeLabel(status.RoutingMode));
         if (!string.IsNullOrWhiteSpace(status.ThreadTitle))
-            sb.Append("\n🧵 Тред: ").Append(status.ThreadTitle);
+            sb.Append("\n🧵 Тред: ").Append(Esc(status.ThreadTitle));
         if (!string.IsNullOrWhiteSpace(status.PinnedGoal))
-            sb.Append("\n🎯 Цель: ").Append(status.PinnedGoal);
+            sb.Append("\n🎯 Цель: ").Append(Esc(status.PinnedGoal));
+        var hasGeneral = false;
+        foreach (var s in spaces)
+        {
+            hasGeneral |= s.ProjectId is null;
+            sb.Append("\n").Append(s.IsActive ? "✅" : "•").Append(' ').Append(Esc(s.Name));
+            if (s.ThreadCount > 0) sb.Append(" · ").Append(s.ThreadCount);
+            if (!string.IsNullOrWhiteSpace(s.WorkspacePath))
+                sb.Append("\n   📁 `").Append(PathCode(s.WorkspacePath)).Append("`");
+        }
+        if (!hasGeneral)
+            sb.Append("\n").Append(status.ProjectId is null ? "✅" : "•")
+                .Append(' ').Append(UiText.Tr("Общий чат", "General chat"));
         sb.Append("\n\nВыберите пространство или переключите режим:");
         return sb.ToString();
     }
 
     /// <summary>
-    /// Клавиатура /space: проекты и непустые сферы (пустые life_area скрыты — анти-шум),
+    /// Клавиатура /space: все пространства, включая ещё пустые сферы,
     /// «Общий чат» и переключатель режима Авто ↔ Закреплено.
     /// </summary>
     private static List<List<TelegramInlineButton>> BuildSpaceKeyboard(
@@ -505,21 +677,17 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
         var seen = new HashSet<long>();
         foreach (var s in spaces)
         {
-            if (s.ProjectId is { } pid && !seen.Add(pid)) continue;
-            // Анти-шум: пустые неактивные сферы жизни не засоряют быстрый список.
+            if (s.ProjectId is not { } pid || !seen.Add(pid)) continue;
             var isLifeArea = string.Equals(s.Kind, "life_area", StringComparison.OrdinalIgnoreCase);
-            if (isLifeArea && s.ThreadCount <= 0 && !s.IsActive) continue;
 
             var label = (s.IsActive ? "✅ " : "") + (s.IsIsolated ? "🔒 " : "")
-                + (isLifeArea ? "🏠 " : s.ProjectId is null ? "" : "📁 ")
-                + s.Name;
+                + (isLifeArea ? "🏠 " : "📁 ") + s.Name;
             if (s.ThreadCount > 0) label += $" ({s.ThreadCount})";
-            var data = s.ProjectId is { } p ? $"space:sel:{p}" : "space:sel:general";
-            kb.Add(new List<TelegramInlineButton> { new(Truncate(label, 60), data) });
+            kb.Add(new List<TelegramInlineButton> { new(Truncate(label, 60), $"space:sel:{pid}") });
         }
         var generalActive = status.ProjectId is null;
         kb.Add(new List<TelegramInlineButton>
-            { new((generalActive ? "✅ " : "") + "💬 Общий чат", "space:sel:general") });
+            { new((generalActive ? "✅ " : "") + "💬 " + UiText.Tr("Общий чат", "General chat"), "space:sel:general") });
         kb.Add(new List<TelegramInlineButton>
             { new($"🔀 Режим: {RoutingModeLabel(status.RoutingMode)} — переключить", "space:mode:toggle") });
         return kb;
@@ -542,22 +710,24 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
         if (threads.Count == 0)
         {
             await SendFormattedAsync(chatId,
-                $"🧵 В пространстве **{status.Name}** пока нет тредов.", replyTo, ct)
+                $"🧵 В пространстве **{Esc(status.Name)}** пока нет тредов.", replyTo, ct)
                 .ConfigureAwait(false);
             return;
         }
         var kb = new List<List<TelegramInlineButton>>();
         var sb = new StringBuilder("🧵 **Недавние треды**\nПространство: ")
-            .Append(status.Name).Append("\n");
+            .Append(Esc(status.Name)).Append("\n");
         foreach (var t in threads)
         {
             var title = Truncate(t.Title, 40);
             var started = FormatStartedLocal(t.StartedUtc);
             var inSpace = string.IsNullOrWhiteSpace(t.SpaceName) || t.SpaceName == status.Name
-                ? "" : $" · {t.SpaceName}";
-            sb.Append("\n• ").Append(title).Append(' ').Append(started).Append(inSpace);
+                ? "" : $" · {Esc(t.SpaceName)}";
+            sb.Append("\n• ").Append(Esc(title)).Append(' ').Append(started).Append(inSpace);
             var preview = FormatThreadPreview(t.Preview);
             if (preview.Length > 0) sb.Append("\n   ").Append(preview);
+            if (!string.IsNullOrWhiteSpace(t.WorkspacePath))
+                sb.Append("\n   📁 `").Append(PathCode(t.WorkspacePath)).Append("`");
             kb.Add(new List<TelegramInlineButton>
                 { new(Truncate($"🧵 {title} {started}{inSpace}", 60), $"thread:open:{t.MeetingId}") });
         }
@@ -580,6 +750,11 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
         var oneLine = preview.Replace('\n', ' ').Replace('\r', ' ').Trim();
         return "— " + Truncate(oneLine, 90);
     }
+
+    private static string Esc(string? s) => TelegramMarkdownFormatter.EscapeInlineText(s);
+
+    /// <summary>Путь внутри code-span: обратные кавычки не допускаются.</summary>
+    private static string PathCode(string? path) => (path ?? "").Replace('`', '\'');
 
     private static string Truncate(string? s, int max)
     {
@@ -660,10 +835,12 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
 
     // ---------- messages ----------
 
-    private async Task HandleTextAsync(string text, long chatId, long replyTo, CancellationToken ct)
+    private async Task HandleTextAsync(string text, long chatId, long replyTo, bool isPrivateAdminText, CancellationToken ct)
     {
         await _api.SendChatActionAsync(chatId, "typing", ct).ConfigureAwait(false);
-        var reply = await _host.AskMainLlmAsync(text, _config.SyncWithMainChat, ct).ConfigureAwait(false);
+        var reply = await AskGatedAsync(new TelegramAskRequest(text, _config.SyncWithMainChat)
+            { IsPrivateAdminText = isPrivateAdminText }, ct)
+            .ConfigureAwait(false);
         await SendReplyAsync(chatId, reply, replyTo, ct).ConfigureAwait(false);
     }
 
@@ -671,10 +848,13 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
     {
         var best = msg.Photo![^1]; // самый большой размер — последний в массиве
         await _api.SendChatActionAsync(chatId, "typing", ct).ConfigureAwait(false);
-        var local = await _api.DownloadFileAsync(best.FileId, TempDir(), "photo.jpg", ct)
+        var local = await DownloadGatedAsync(best.FileId, TempDir(), "photo.jpg", ct)
             .ConfigureAwait(false);
-        var reply = await _host.AskMainLlmWithImageAsync(
-            local, msg.Caption, _config.SyncWithMainChat, ct).ConfigureAwait(false);
+        var sender = TryGetForwardSender(msg);
+        var prompt = sender is not null
+            ? $"[Telegram — пересланное фото от {sender}]{(string.IsNullOrWhiteSpace(msg.Caption) ? "" : " " + msg.Caption.Trim())}"
+            : msg.Caption;
+        var reply = await AskImageGatedAsync(local, prompt, ct).ConfigureAwait(false);
         await SendReplyAsync(chatId, reply, msg.MessageId, ct).ConfigureAwait(false);
     }
 
@@ -682,22 +862,52 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
         TelegramMessage msg, long chatId, TelegramFile doc, CancellationToken ct)
     {
         await _api.SendChatActionAsync(chatId, "typing", ct).ConfigureAwait(false);
-        var local = await _api.DownloadFileAsync(doc.FileId, TempDir(), doc.FileName, ct)
+        var local = await DownloadGatedAsync(doc.FileId, TempDir(), doc.FileName, ct)
             .ConfigureAwait(false);
-        var reply = await _host.AskMainLlmWithImageAsync(
-            local, msg.Caption, _config.SyncWithMainChat, ct).ConfigureAwait(false);
+        var sender = TryGetForwardSender(msg);
+        var name = string.IsNullOrWhiteSpace(doc.FileName) ? "image" : doc.FileName;
+        var prompt = sender is not null
+            ? $"[Telegram — пересланная картинка от {sender}: {name}]{(string.IsNullOrWhiteSpace(msg.Caption) ? "" : " " + msg.Caption.Trim())}"
+            : msg.Caption;
+        var reply = await AskImageGatedAsync(local, prompt, ct).ConfigureAwait(false);
         await SendReplyAsync(chatId, reply, msg.MessageId, ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Голосовое/аудио/видео: ack «файл в работе» (reply на сообщение — длинные
+    /// файлы качаются и распознаются десятки секунд, без подтверждения бот выглядит
+    /// зависшим) → скачать (download-gate) → распознать (stt-gate + кэш по
+    /// file_unique_id; фоновый typing-тикер на время скачки+STT) → транскрипт под
+    /// спойлером → разбор у основного агента (llm-gate). Пересланное — untrusted-
+    /// данные с именем автора. sendAck=false — элемент решённой пачки (each:
+    /// начало разбора уже объявлено общим уведомлением пачки) или ack уже
+    /// отправлен при постановке в очередь (EnqueueGroupable, пока полоса занята
+    /// длинной работой) — дублирующий per-item ack был бы спамом.
+    /// </summary>
     private async Task HandleAudioAsync(
-        TelegramMessage msg, long chatId, TelegramFile file, CancellationToken ct)
+        TelegramMessage msg, long chatId, TelegramFile file, CancellationToken ct,
+        bool sendAck = true)
     {
+        if (sendAck)
+            await SendAudioAckSafeAsync(msg, chatId, file, ct).ConfigureAwait(false);
         await _api.SendChatActionAsync(chatId, "typing", ct).ConfigureAwait(false);
-        var local = await _api.DownloadFileAsync(
-            file.FileId, TempDir(), PreferredAudioName(file), ct).ConfigureAwait(false);
 
-        var tr = await _host.TranscribeAudioFileAsync(local, _config.VoiceSttEngine, ct)
-            .ConfigureAwait(false);
+        var (tickCts, tickLoop) = StartTypingTicker(chatId, ct);
+        string local;
+        BrainstormBuddy.Tools.Host.BuddyMediaTranscribeResult tr;
+        try
+        {
+            local = await DownloadGatedAsync(
+                file.FileId, TempDir(), PreferredAudioName(file), ct).ConfigureAwait(false);
+            tr = await TranscribeCachedAsync(file, local, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            tickCts.Cancel();
+            try { await tickLoop.ConfigureAwait(false); } catch { /* тикер не роняет обработку */ }
+            tickCts.Dispose();
+        }
+
         if (!tr.Ok)
         {
             await SendFormattedAsync(chatId,
@@ -714,10 +924,15 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
         }
 
         var sender = TryGetForwardSender(msg);
-        var transcriptLine = sender is not null
-            ? $"🎙 Транскрипт (переслано от {sender}):\n{transcript}"
-            : $"🎙 Вы сказали:\n{transcript}";
-        await SendFormattedAsync(chatId, transcriptLine, msg.MessageId, ct).ConfigureAwait(false);
+        var title = sender is not null ? $"Транскрипт — переслано от {sender}" : "Транскрипт";
+        // Транскрипт — всегда под спойлером (даже короткий): компактная лента,
+        // свёрнутый expandable-quote/<details> блок по режиму форматирования.
+        var header = sender is not null
+            ? $"🎙 Транскрипт (переслано от {sender}):"
+            : "🎙 Вы сказали:";
+        await SendFormattedAsync(chatId,
+            header + "\n" + BuildSpoilerBlock(title, transcript),
+            msg.MessageId, ct).ConfigureAwait(false);
 
         string prompt;
         if (sender is not null)
@@ -736,20 +951,98 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
         }
 
         await _api.SendChatActionAsync(chatId, "typing", ct).ConfigureAwait(false);
-        var reply = await _host.AskMainLlmAsync(prompt, _config.SyncWithMainChat, ct).ConfigureAwait(false);
+        var reply = await AskGatedAsync(new TelegramAskRequest(
+            prompt, _config.SyncWithMainChat,
+            UntrustedContent: sender is not null,
+            Spoilers: new[] { new TelegramSpoilerBlock(title, transcript) }), ct)
+            .ConfigureAwait(false);
         await SendReplyAsync(chatId, reply, msg.MessageId, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Ack «файл в работе» — reply на сообщение с аудио, best-effort (сбой сети не
+    /// отменяет обработку). Plain text без parse_mode: имя файла — произвольные
+    /// данные, их нельзя гнать через markdown-рендер.
+    /// </summary>
+    private async Task SendAudioAckSafeAsync(
+        TelegramMessage msg, long chatId, TelegramFile file, CancellationToken ct, bool queued = false)
+    {
+        try
+        {
+            await _api.SendMessageAsync(chatId, BuildAudioAckText(msg, file, queued),
+                replyToMessageId: msg.MessageId, ct: ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log("Warn", $"ack аудио не доставлен: {ex.Message}");
+        }
+    }
+
+    /// <summary>Текст ack'а: вид вложения + имя файла и/или длительность (м:сс).</summary>
+    internal static string BuildAudioAckText(TelegramMessage msg, TelegramFile file, bool queued = false)
+    {
+        var isVoice = msg.Voice is not null || msg.VideoNote is not null;
+        var dur = file.Duration is > 0 ? FormatMmSs(file.Duration.Value) : null;
+        var name = file.FileName is { } fn && !string.IsNullOrWhiteSpace(fn)
+            ? TrimTo(fn.Replace('\n', ' ').Replace('\r', ' ').Trim(), 80)
+            : null;
+        var details = (name, dur) switch
+        {
+            (not null, not null) => $"{name}, {dur}",
+            (not null, null) => name,
+            (null, not null) => dur,
+            _ => null,
+        };
+        var kind = isVoice ? "голосовое" : msg.Video is not null ? "видео" : "аудио";
+        var verb = queued ? "добавил в очередь" : isVoice ? "расшифровываю" : "скачиваю и расшифровываю";
+        return details is not null
+            ? $"🎙 Принял {kind} ({details}) — {verb}…"
+            : $"🎙 Принял {kind} — {verb}…";
+    }
+
+    /// <summary>Длительность «м:сс» (минуты могут быть ≥ 60 — длинные файлы).</summary>
+    private static string FormatMmSs(int seconds)
+    {
+        var ts = TimeSpan.FromSeconds(seconds);
+        return $"{(int)ts.TotalMinutes}:{ts.Seconds:00}";
+    }
+
+    /// <summary>
+    /// Фоновый typing-тикер: Telegram гасит индикатор действия через ~5с, а скачка
+    /// + STT длинного аудио идут десятки секунд — повторяем action каждые ~4.5с.
+    /// Остановка: Cts.Cancel() + await Loop (в finally вызывающего кода).
+    /// </summary>
+    private (CancellationTokenSource Cts, Task Loop) StartTypingTicker(
+        long chatId, CancellationToken ct)
+    {
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var loop = Task.Run(async () =>
+        {
+            while (true)
+            {
+                try { await Task.Delay(TypingRefreshInterval, cts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+                try { await _api.SendChatActionAsync(chatId, "typing", cts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+                catch (Exception ex) { Log("Warn", $"typing-тикер: {ex.Message}"); }
+            }
+        });
+        return (cts, loop);
     }
 
     private async Task HandleOtherDocumentAsync(
         TelegramMessage msg, long chatId, TelegramFile doc, CancellationToken ct)
     {
         await _api.SendChatActionAsync(chatId, "typing", ct).ConfigureAwait(false);
-        var local = await _api.DownloadFileAsync(doc.FileId, TempDir(), doc.FileName, ct)
+        var local = await DownloadGatedAsync(doc.FileId, TempDir(), doc.FileName, ct)
             .ConfigureAwait(false);
         var name = string.IsNullOrWhiteSpace(doc.FileName) ? Path.GetFileName(local) : doc.FileName;
+        var sender = TryGetForwardSender(msg);
 
-        var prompt = $"[Telegram — файл от пользователя: {name}]\n"
-            + (string.IsNullOrWhiteSpace(msg.Caption) ? "" : $"Комментарий: {msg.Caption.Trim()}\n")
+        var prompt = sender is not null
+            ? $"[Telegram — пересланный файл от {sender}: {name}]\n"
+            : $"[Telegram — файл от пользователя: {name}]\n";
+        prompt += (string.IsNullOrWhiteSpace(msg.Caption) ? "" : $"Комментарий: {msg.Caption.Trim()}\n")
             + $"Локальный путь: {local}\n";
 
         var preview = TryReadTextPreview(local, MaxTextPreviewBytes);
@@ -757,8 +1050,106 @@ public sealed class TelegramBotService : IDisposable, ITelegramSendGateway
             ? $"Содержимое (фрагмент):\n{preview}"
             : "Прочитай/проанализируй файл при необходимости.";
 
-        var reply = await _host.AskMainLlmAsync(prompt, _config.SyncWithMainChat, ct).ConfigureAwait(false);
+        var reply = await AskGatedAsync(new TelegramAskRequest(
+            prompt, _config.SyncWithMainChat, UntrustedContent: sender is not null), ct)
+            .ConfigureAwait(false);
         await SendReplyAsync(chatId, reply, msg.MessageId, ct).ConfigureAwait(false);
+    }
+
+    // ---------- gates (ограниченная параллельность BB-085) ----------
+
+    /// <summary>Скачивание файла через ограничитель (не все скачки сразу).</summary>
+    private async Task<string> DownloadGatedAsync(
+        string fileId, string destDir, string? name, CancellationToken ct)
+    {
+        await _downloadGate.WaitAsync(ct).ConfigureAwait(false);
+        try { return await _api.DownloadFileAsync(fileId, destDir, name, ct).ConfigureAwait(false); }
+        finally { _downloadGate.Release(); }
+    }
+
+    /// <summary>Текстовый ask к основному агенту через серийный llm-gate.</summary>
+    private async Task<TelegramAgentReply> AskGatedAsync(TelegramAskRequest request, CancellationToken ct)
+    {
+        await _llmGate.WaitAsync(ct).ConfigureAwait(false);
+        try { return await _host.AskMainLlmAsync(request, ct).ConfigureAwait(false); }
+        finally { _llmGate.Release(); }
+    }
+
+    /// <summary>Ask по картинке через серийный llm-gate.</summary>
+    private async Task<TelegramAgentReply> AskImageGatedAsync(
+        string imagePath, string? prompt, CancellationToken ct)
+    {
+        await _llmGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await _host.AskMainLlmWithImageAsync(
+                imagePath, prompt, _config.SyncWithMainChat, ct).ConfigureAwait(false);
+        }
+        finally { _llmGate.Release(); }
+    }
+
+    /// <summary>
+    /// Транскрибация через серийный stt-gate + кэш по file_unique_id/file_id
+    /// (повторные пересылки и дубли в пачке не гоняют движок дважды).
+    /// </summary>
+    private async Task<BrainstormBuddy.Tools.Host.BuddyMediaTranscribeResult> TranscribeCachedAsync(
+        TelegramFile file, string localPath, CancellationToken ct)
+    {
+        var key = !string.IsNullOrEmpty(file.FileUniqueId) ? file.FileUniqueId! : file.FileId;
+        if (_transcriptCache.TryGet(key, out var cachedText))
+        {
+            return new BrainstormBuddy.Tools.Host.BuddyMediaTranscribeResult(
+                true, localPath, null, cachedText, "", TimeSpan.Zero,
+                ResolveVoiceSttEngine() + "+cache", "cache", 0);
+        }
+        await _sttGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_transcriptCache.TryGet(key, out cachedText))
+            {
+                return new BrainstormBuddy.Tools.Host.BuddyMediaTranscribeResult(
+                    true, localPath, null, cachedText, "", TimeSpan.Zero,
+                    ResolveVoiceSttEngine() + "+cache", "cache", 0);
+            }
+            var tr = await _host.TranscribeAudioFileAsync(localPath, ResolveVoiceSttEngine(), ct)
+                .ConfigureAwait(false);
+            var text = (tr.PlainText ?? "").Trim();
+            if (tr.Ok && text.Length > 0) _transcriptCache.Put(key, text);
+            return tr;
+        }
+        finally { _sttGate.Release(); }
+    }
+
+    /// <summary>
+    /// Движок голосовой транскрибации: явно выбранный пользователем
+    /// (gigaam/whisper/cloud) сохраняется; дефолт/«auto» → "meeting"
+    /// (текущий движок звонка без железных оверрайдов файлового окна — BB-085).
+    /// </summary>
+    internal string ResolveVoiceSttEngine()
+    {
+        var e = _config.VoiceSttEngine?.Trim().ToLowerInvariant();
+        return e is "gigaam" or "whisper" or "cloud" or "meeting" ? e! : "meeting";
+    }
+
+    /// <summary>
+    /// Скрытый блок для Telegram: HTML/MarkdownV2 — expandable-цитата «**&gt;»,
+    /// Rich — &lt;details&gt;&lt;summary&gt;, Plain — видимый текст (скрыть нельзя).
+    /// </summary>
+    internal string BuildSpoilerBlock(string title, string body)
+    {
+        var pm = EffectiveParseMode;
+        var safeTitle = (title ?? "Скрыто").Replace('\n', ' ').Trim();
+        if (safeTitle.Length == 0) safeTitle = "Скрыто";
+        var text = (body ?? "").Replace("\r\n", "\n").TrimEnd();
+        if (pm is "Rich")
+            return $"<details><summary>{safeTitle}</summary>\n\n{text}\n\n</details>";
+        if (pm is "Plain")
+            return $"▸ {safeTitle}\n{text}";
+        var sb = new StringBuilder(text.Length + safeTitle.Length + 16);
+        sb.Append("**> ").Append(safeTitle);
+        foreach (var line in text.Split('\n'))
+            sb.Append('\n').Append("> ").Append(line.TrimEnd());
+        return sb.ToString();
     }
 
     // ---------- helpers ----------

@@ -32,6 +32,7 @@ public partial class VoiceWindow : Window
     private bool _micMuted;
     private bool _loopbackActive;
     private bool _collapsed;               // pet-режим: на экране только 3D-голова
+    private bool _petDefaultApplied;       // первый показ уже стартовал в pet-режиме
     private double _expandedHeight;        // высота до свёртки — восстанавливаем при развороте
     private double _expandedWidth;         // ширина до свёртки — восстанавливаем при развороте
     private double _expandedMinHeight;     // MinHeight до свёртки — восстанавливаем при развороте
@@ -87,6 +88,7 @@ public partial class VoiceWindow : Window
     private DateTime _tmSpeakStartUtc;   // вход в Speaking
     private DateTime _tmSpeakEndUtc;     // последнее Speaking
     private DispatcherTimer? _prevFadeTimer;
+    private long? _displayedParticleCue;
 
     // ---- Прогрев локального TTS (2.56.0): баннер «Подготавливаю голос…» ----
     // Пока локальный движок грузит/греет модель и пока реальное приветствие не
@@ -148,7 +150,16 @@ public partial class VoiceWindow : Window
         // При hide-only скрытии сессия продолжает жить — но затухание прежней
         // строки субтитров останавливаем, чтобы её таймер и анимация не бежали
         // впустую (тик уровней гасит хост через свой IsVisibleChanged).
-        IsVisibleChanged += (_, _) => { if (!IsVisible) StopPrevFade(); };
+        IsVisibleChanged += (_, _) =>
+        {
+            if (IsVisible) return;
+            StopPrevFade();
+            ClearParticlePresentation();
+        };
+        StateChanged += (_, _) =>
+        {
+            if (WindowState == WindowState.Minimized) ClearParticlePresentation();
+        };
     }
 
     // ---- Иконки через PressedIconSwap (Icon*Viewbox-алиасы из IconsDark/Light;
@@ -173,6 +184,21 @@ public partial class VoiceWindow : Window
     public bool IsPetMode => _collapsed;
 
     /// <summary>
+    /// Старт окна в pet-режиме по умолчанию: хост вызывает при первом показе —
+    /// на экране сразу только 3D-голова, без шапки и нижней панели. Вызывать
+    /// ПОСЛЕ ApplyConfig: SetCollapsed снимает _expanded* из уже применённой
+    /// геометрии (Width/Height/MinWidth/ResizeMode — не 0×0), и первый
+    /// двойной клик по голове разворачивает в сохранённый компактный размер.
+    /// Разовый: повторные показы не трогают режим, выбранный пользователем.
+    /// </summary>
+    public void EnterPetModeInitially() => MarshalToUi(() =>
+    {
+        if (_petDefaultApplied) return;
+        _petDefaultApplied = true;
+        SetCollapsed(true);
+    });
+
+    /// <summary>
     /// Применить конфиг: геометрия окна (Voice.Window через WindowGeometryHelper),
     /// общая прозрачность, стелс-режим захвата, видимость субтитров.
     /// Вызывать после загрузки окна.
@@ -181,6 +207,7 @@ public partial class VoiceWindow : Window
     public void ApplyConfig(VoiceConfig config) => MarshalToUi(() =>
     {
         _config = config;
+        Sphere.ParticleMode = Controls.VoiceSphereControl.ParseParticleMode(config.ParticleMode);
         if (!_geometryRestored)
         {
             _geometryRestored = true;
@@ -205,6 +232,53 @@ public partial class VoiceWindow : Window
             SubtitleStrip.Visibility = config.ShowLiveSubtitles ? Visibility.Visible : Visibility.Collapsed;
         SetCaptureVisible(!config.HiddenFromCapture, persist: false);
     });
+
+    public bool ShowParticlePhrase(string text, VoiceParticleStyle style = default)
+    {
+        if (!Dispatcher.CheckAccess()) return Dispatcher.Invoke(() => ShowParticlePhrase(text, style));
+        if (!Sphere.SetParticlePhrase(text, style: style)) return false;
+        NoteParticleCaptionCleared();
+        return true;
+    }
+
+    public void ProjectParticleCaption(VoiceParticleCue? cue)
+    {
+        if (cue is not { } current)
+        {
+            Sphere.SetPlaybackParticleCaption(null);
+            NoteParticleCaptionCleared();
+            return;
+        }
+        if (!Sphere.SetPlaybackParticleCaption(current)) return;
+        var restyled = _displayedParticleCue == current.Sequence;
+        if (!restyled)
+        {
+            NoteParticleCaptionCleared();
+            _displayedParticleCue = current.Sequence;
+        }
+        if (!App.Current.Logger.Verbose) return;
+        // Only timing, lengths and appearance; never write caption text to logs.
+        App.Current.Logger.Debug(FormattableString.Invariant(
+            $"{(restyled ? "restyle" : "show")} cue={current.Sequence} source={(current.IsLocal ? "local" : "cloud")} chars={current.Text.Length} pcm_played_ms={current.PlayedMs:F0} cue_start_ms={current.StartMs:F0} cue_end_ms={current.EndMs:F0} tick_ms={Environment.TickCount64} paint={current.Style.Paint} color={DiagnosticColor(current.Style.Color)} color2={DiagnosticColor(current.Style.Color2)} effect={(current.Style.NewYear ? "new_year" : "none")}"),
+            "VoiceParticles");
+    }
+
+    private static string DiagnosticColor(VoiceParticleColor? color) =>
+        color?.OnDark.ToString("X6", System.Globalization.CultureInfo.InvariantCulture) ?? "default";
+
+    private void NoteParticleCaptionCleared()
+    {
+        if (_displayedParticleCue is not { } cue) return;
+        _displayedParticleCue = null;
+        if (App.Current.Logger.Verbose)
+            App.Current.Logger.Debug($"clear cue={cue} tick_ms={Environment.TickCount64}", "VoiceParticles");
+    }
+
+    public void ClearParticlePresentation()
+    {
+        Sphere.ClearParticlePhrase();
+        NoteParticleCaptionCleared();
+    }
 
     /// <summary>Обновить визуальное состояние сферы и пилюлю статуса.
     /// <paramref name="toolName"/> — имя инструмента при ToolActive
@@ -240,6 +314,8 @@ public partial class VoiceWindow : Window
         // Idle приходит только при разъединении (MapVisualState → Disconnected) —
         // хвосты прежней сессии в ленте не должны пережить reconnect/рестарт.
         if (state == VoiceVisualState.Idle) ResetSubtitles();
+        if (state is VoiceVisualState.Idle or VoiceVisualState.Error or VoiceVisualState.Reconnecting)
+            ClearParticlePresentation();
         var (textKey, brushKey) = state switch
         {
             VoiceVisualState.Listening => ("L_Voice_State_Listening", "SuccessBrush"),
@@ -433,7 +509,7 @@ public partial class VoiceWindow : Window
     /// <summary>
     /// Пилюля локального движка (Этап 2): хост вызывает при старте каскада и при смене
     /// активного TTS/STT-бэкенда (ILocalTtsManager.StatusChanged → Dispatcher).
-    /// Строка приходит готовой («Qwen3-TTS 0.6B · CUDA» / «Silero v4 · CPU»);
+    /// Строка приходит готовой («Qwen3-TTS 0.6B · CUDA» / «Silero 5.6 · CPU»);
     /// null/пусто — пилюля скрыта, режим Cloud Omni не меняется.
     /// </summary>
     public void SetLocalEngineStatus(string? description) => MarshalToUi(() =>
@@ -938,24 +1014,47 @@ public partial class VoiceWindow : Window
         }
     }
 
-    /// <summary>Мышь по окну в pet-режиме (BgLayer): один клик — drag по рабочему
-    /// столу, двойной — разворот. В обычном режиме не мешаемся: drag только по
-    /// шапке, лишнего поведения на пустых местах панелей нет. Handled не ставим —
-    /// событие доходит до сферы и остальных элементов как раньше.</summary>
+    private bool _petDragArmed;
+    private System.Windows.Point _petPressPos;
+
     private void OnPetAreaMouseDown(object sender, MouseButtonEventArgs e)
     {
         if (!_collapsed) return;
         if (e.ClickCount == 2)
         {
+            _petDragArmed = false;
             SetCollapsed(false);
             return;
         }
         if (e.ClickCount == 1 && e.ButtonState == MouseButtonState.Pressed)
         {
-            try { DragMove(); } catch { /* окно могло уйти из-под курсора */ }
-            SaveGeometry();
+            // DragMove сразу по MouseDown запускает модальный SC_MOVE-цикл и
+            // съедает второй клик — ClickCount=2 никогда не доходит, разворот
+            // не работает. Взводим drag и стартуем его только после порога.
+            _petDragArmed = true;
+            _petPressPos = e.GetPosition(this);
         }
     }
+
+    private void OnPetAreaMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_petDragArmed) return;
+        if (e.LeftButton != MouseButtonState.Pressed || !_collapsed)
+        {
+            _petDragArmed = false;
+            return;
+        }
+        var p = e.GetPosition(this);
+        if (Math.Abs(p.X - _petPressPos.X) < SystemParameters.MinimumHorizontalDragDistance
+            && Math.Abs(p.Y - _petPressPos.Y) < SystemParameters.MinimumVerticalDragDistance)
+            return;
+        _petDragArmed = false;
+        try { DragMove(); } catch { /* окно могло уйти из-под курсора */ }
+        SaveGeometry();
+    }
+
+    private void OnPetAreaMouseUp(object sender, MouseButtonEventArgs e)
+        => _petDragArmed = false;
 
     private void SaveGeometry()
     {
@@ -1053,6 +1152,7 @@ public partial class VoiceWindow : Window
     {
         StopPrevFade();
         ResetSubtitles();
+        ClearParticlePresentation();
         Sphere.StopRendering();
         base.OnClosed(e);
     }

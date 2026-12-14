@@ -14,11 +14,12 @@ namespace BrainstormBuddy.Markdown;
 public static class MarkdownSupport
 {
     /// Общий конвейер разбора: CommonMark + pipe-таблицы + зачёркивание.
-    /// Без автоссылок, без HTML, без «advanced extensions».
+    /// Голые ссылки в ответах распознаются парсером; безопасные схемы проверяет рендерер.
     /// </summary>
     public static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder()
         .UsePipeTables()
         .UseEmphasisExtras()
+        .UseAutoLinks()
         .Build();
 
     /// Исходный текст документа. AST не хранит пустые строки между блоками,

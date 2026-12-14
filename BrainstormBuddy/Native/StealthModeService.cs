@@ -46,6 +46,10 @@ internal static class StealthModeService
     /// <summary>Alias текущего процесса (null = запущен оригинальный exe / стелс выкл).</summary>
     public static string? ActiveAlias { get; private set; }
 
+    internal static string InstallationDirectory => ActiveAlias != null &&
+        Environment.GetEnvironmentVariable("BUDDY_INSTALL_DIR") is { Length: > 0 } directory
+            ? directory : AppContext.BaseDirectory;
+
     /// <summary>Имя для окон/трея: alias если стелс-режим активен, иначе «BrainstormBuddy».</summary>
     public static string DisplayName => ActiveAlias ?? "BrainstormBuddy";
 
@@ -58,6 +62,8 @@ internal static class StealthModeService
     {
         try
         {
+            // An isolated run must neither inspect the owner's config nor clean the owner's alias directory.
+            if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("BUDDY_DATA_DIR"))) return false;
             var appData = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), AppFolderName);
             var stealthDir = Path.Combine(appData, StealthDirName);
@@ -143,6 +149,7 @@ internal static class StealthModeService
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
         psi.Environment[GuardEnvVar] = "1";
+        psi.Environment["BUDDY_INSTALL_DIR"] = sourceDir;
 
         Process.Start(psi);
         LogStealth($"relaunched as '{alias}' pid-image {targetExe}");

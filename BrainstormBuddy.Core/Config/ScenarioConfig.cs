@@ -1,9 +1,25 @@
+using System.ComponentModel;
+
 namespace BrainstormBuddy.Config;
 
-public class ScenarioConfig
+public class ScenarioConfig : INotifyPropertyChanged
 {
     public string Id { get; set; } = "";
-    public string Name { get; set; } = "";
+    public const string InterviewId = "interview";
+
+    private string _name = "";
+    public string Name
+    {
+        get => _name;
+        set
+        {
+            if (_name == value) return;
+            _name = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Name)));
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
     public string Color { get; set; } = "#4ADE80";
     public string Icon { get; set; } = "";
     public List<AgentConfig> Agents { get; set; } = new();
@@ -50,7 +66,7 @@ public class ScenarioConfig
 
     public static ScenarioConfig CreateInterview() => new()
     {
-        Id = "interview",
+        Id = InterviewId,
         Name = "Собеседование",
         Color = "#4ADE80",
         Agents = new()

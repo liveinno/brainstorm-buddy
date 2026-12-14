@@ -3,6 +3,7 @@ using System.Runtime.Versioning;
 using System.Text;
 
 namespace BrainstormBuddy.Voice.Tts;
+public sealed record DxgiGpu(int Index, string Name, ulong Luid, long VramMb);
 
 /// <summary>
 /// Разрешение «индекса GPU из настроек» в честные device-id ONNX-провайдеров.
@@ -21,8 +22,12 @@ namespace BrainstormBuddy.Voice.Tts;
 /// аппаратном порядке) трактуется как индекс этого списка. Полный сбой
 /// перечисления — честная пустая выборка, движок фолбэчит на device 0.
 /// </summary>
-internal static class TtsGpuDeviceResolver
+public static class TtsGpuDeviceResolver
 {
+    /// <summary>Physical devices as seen by DirectML and Windows GPU performance counters.</summary>
+    public static IReadOnlyList<DxgiGpu> HardwareAdapters() => EnumerateAdapters()
+        .Where(a => !a.IsSoftware).Select(a => new DxgiGpu(a.DxgiIndex, a.Name, a.Luid, a.DedicatedVramMb)).ToArray();
+
     /// <summary>Аппаратный GPU-адаптер в порядке DXGI.</summary>
     internal sealed record Adapter(
         int DxgiIndex,
@@ -31,6 +36,7 @@ internal static class TtsGpuDeviceResolver
         long DedicatedVramMb,
         bool IsSoftware)
     {
+        internal ulong Luid { get; init; }
         public bool IsNvidia => VendorId == 0x10DE;
         /// <summary>Intel/Microsoft Basic/прочая «встройка» — не дискретка.</summary>
         public bool IsIntegrated =>
@@ -79,9 +85,9 @@ internal static class TtsGpuDeviceResolver
         var auto = configuredIndex < 0;
         var note = "";
 
-        if (!auto && configuredIndex < adapters.Count)
+        if (!auto && adapters.FirstOrDefault(a => !a.IsSoftware && a.DxgiIndex == configuredIndex) is { } exact)
         {
-            chosen = adapters[configuredIndex];
+            chosen = exact;
         }
         else
         {
@@ -156,7 +162,7 @@ internal static class TtsGpuDeviceResolver
                     list.Add(new Adapter(
                         checked((int)i), desc.Description.TrimEnd('\0'), desc.VendorId,
                         (long)(desc.DedicatedVideoMemory.ToUInt64() / (1024 * 1024)),
-                        IsSoftware: false));
+                        IsSoftware: false) { Luid = ((ulong)(uint)desc.AdapterLuid.HighPart << 32) | desc.AdapterLuid.LowPart });
                 }
                 finally
                 {
@@ -231,7 +237,7 @@ internal static class TtsGpuDeviceResolver
         public UIntPtr DedicatedSystemMemory;
         public UIntPtr SharedSystemMemory;
         public Luid AdapterLuid;
-        public UIntPtr Flags;
+        public uint Flags;
     }
 
     [StructLayout(LayoutKind.Sequential)]

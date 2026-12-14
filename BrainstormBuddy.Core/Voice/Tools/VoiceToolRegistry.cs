@@ -49,6 +49,11 @@ public sealed class BuddyVoiceToolAdapter : IVoiceTool
             // BB-079: origin назначает host-код; не задан → прямой голосовой вызов.
             Origin = context.Origin ?? new BuddyToolOrigin(BuddyToolActor.Voice),
             Scope = context.Scope,
+            SpaceToolAllowlistJson = context.SpaceToolAllowlistJson,
+            PolicySpaceId = context.PolicySpaceId,
+            SpaceWorkspacePath = context.SpaceWorkspacePath,
+            IsCurrentChat = context.IsCurrentChat,
+            TurnState = context.TurnState,
             MeetingKey = context.MeetingKey,
             MemoryMeetingId = context.MemoryMeetingId,
             SubmitFollowUp = context.SubmitAsyncFollowUp is { } followUp
@@ -65,6 +70,9 @@ public sealed class BuddyVoiceToolAdapter : IVoiceTool
                 : null,
             SetBackgroundWorkActive = context.SetBackgroundWorkActive,
             ApprovalHandler = context.ApprovalHandler,
+            // BB-2.62: карточка согласия file.* — тот же host-контур, что и у
+            // approval; grant живёт в рамках этого вызова (per-call).
+            FileConsentHandler = context.FileConsentHandler,
         };
 
         var result = await _dispatcher.DispatchAsync(
@@ -112,12 +120,19 @@ public sealed class BuddyVoiceToolAdapter : IVoiceTool
 /// (<c>functionDeclarations</c>, <c>behavior:"NON_BLOCKING"</c> для фоновых),
 /// а <see cref="DispatchAsync"/> даёт единый контур: проверка имени, безопасный
 /// парсинг аргументов (в т.ч. когда модель прислала JSON строкой), таймаут вызова
-/// (по умолчанию 15 с) и структурированный JSON-ответ об ошибке вместо исключения.
+/// (15 с для обычных инструментов) и структурированный JSON-ответ об ошибке вместо исключения.
 /// </summary>
 public sealed class VoiceToolRegistry : IVoiceToolRegistry
 {
     /// <summary>Таймаут одного вызова инструмента, если вызывающий не задал свой.</summary>
     public static readonly TimeSpan DefaultToolTimeout = TimeSpan.FromSeconds(15);
+
+    // XMLStock can spend up to 45 s on a single HTTP attempt. Keep the full
+    // lookup bounded, but let the provider settle that attempt before Voice gives up.
+    internal static readonly TimeSpan SearchToolTimeout = TimeSpan.FromSeconds(60);
+
+    internal static bool UsesSearchTimeout(string name) => name is
+        "web_search" or "web.search" or "keyword_stats" or "web.keyword_stats";
 
     /// <summary>Сколько одинаковых вызовов (имя + канонические аргументы) реестр
     /// пропускает внутри <see cref="IdenticalCallWindow"/>. Начиная со следующего —
@@ -338,7 +353,7 @@ public sealed class VoiceToolRegistry : IVoiceToolRegistry
         }
 
         var sw = Stopwatch.StartNew();
-        var limit = timeout ?? DefaultToolTimeout;
+        var limit = timeout ?? (UsesSearchTimeout(tool.Name) ? SearchToolTimeout : DefaultToolTimeout);
         JsonDocument? parsedArgs = null;
         try
         {
@@ -463,6 +478,7 @@ public sealed class VoiceToolRegistry : IVoiceToolRegistry
     // _declarationScope. Scope фильтрует объявления; вызовной scope — из контекста.
     private IVoiceTool[] Snapshot()
         => _tools.Values.Concat(CatalogAdapters())
+            .Where(t => (t is BuddyVoiceToolAdapter a ? a.Inner as IBuddySwitchableTool : t as IBuddySwitchableTool)?.IsEnabledNow != false)
             .GroupBy(t => t.Name, StringComparer.Ordinal)
             .Select(g => g.First())
             .OrderBy(t => t.Name, StringComparer.Ordinal)

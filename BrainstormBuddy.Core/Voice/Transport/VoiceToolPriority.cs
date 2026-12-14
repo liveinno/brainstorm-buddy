@@ -1,3 +1,5 @@
+using BrainstormBuddy.Voice.Tools;
+
 namespace BrainstormBuddy.Voice.Transport;
 
 /// <summary>
@@ -36,15 +38,19 @@ internal static class VoiceToolPriority
         // Тир 0 — маршрутизация: единственный путь к недекларированному хвосту
         // каталога и мгновенный снимок состояния встречи/чата.
         if (name.Equals("delegate_to_main_llm", StringComparison.OrdinalIgnoreCase)
+            || name.Equals(VoiceSetCaptionStyleTool.FunctionName, StringComparison.OrdinalIgnoreCase)
+            || name.Equals("voice_show_words", StringComparison.OrdinalIgnoreCase)
             || name.Equals("peek_meeting_state", StringComparison.OrdinalIgnoreCase)
             // screen_vision — главный «глазной» инструмент Omni («посмотри на экран»):
             // при жёстком TPM-бюджете (Groq) он должен пережить срез первым,
             || name.Equals("screen_vision", StringComparison.OrdinalIgnoreCase)
             || name.Equals("screen_see", StringComparison.OrdinalIgnoreCase)
-            // memory_search — единственный путь Omni к памяти (люди/факты/
-            // встречи). Без него модель галлюцинирует вместо ответа «что ты
-            // знаешь про …» — переживает любое урезание каталога (BB-085).
-            || name.Equals("memory_search", StringComparison.OrdinalIgnoreCase))
+            // memory_search+memory_lookup — пути Omni к памяти (поиск и прямое
+            // чтение memory.db). Без них модель отвечала «нет доступа к памяти»
+            // и галлюцинировала вместо «что ты знаешь про …» — переживают
+            // любое урезание каталога (BB-085).
+            || name.Equals("memory_search", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("memory_lookup", StringComparison.OrdinalIgnoreCase))
             return 0;
         // Тир 1 — ценность голосового контура: голос/окна-хост/микрофон/захват,
         // экран (screen_ocr — «что на экране»), весь браузерный/web набор
@@ -57,9 +63,17 @@ internal static class VoiceToolPriority
             || name.Equals("buddy_hide", StringComparison.OrdinalIgnoreCase)
             || name.Equals("buddy_screenshot", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("screen_", StringComparison.OrdinalIgnoreCase)
-            || name.StartsWith("browser_", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("web_", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("chat_search_current", StringComparison.OrdinalIgnoreCase))
+            || name.StartsWith("browser_", StringComparison.OrdinalIgnoreCase)
+            // Постраничное чтение ПОЛНОГО архива текущего чата — «что было
+            // в начале разговора» не должно упираться в окно свежих реплик.
+            || name.Equals("chat_search_current", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("chat_read_messages", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("chat_get_outline", StringComparison.OrdinalIgnoreCase)
+            // space_* — сферы/треды: «создай сферу»/«переключи пространство»
+            // должны оставаться видимы Omni даже под лимитом AIMLAPI — иначе
+            // create sphere голосом недостижима и отрезается первой (тир 4).
+            || name.StartsWith("space_", StringComparison.OrdinalIgnoreCase))
             return 1;
         // Тир 2 — минимальный десктопный цикл «список окон → inspect →
         // activate/click/press_key → verify» + open_folder (строго папки;

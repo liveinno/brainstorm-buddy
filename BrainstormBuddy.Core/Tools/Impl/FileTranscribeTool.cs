@@ -89,8 +89,11 @@ public sealed class FileTranscribeTool : FileToolBase
         if (_transcriber == null)
             return UnavailableResult("media transcriber is not configured");
 
-        if (!Roots.TryResolve(GetString(arguments, "path"), out var path, out var deny))
-            return SafetyDenied("path-outside-roots", deny);
+        var pathRes = await ResolveForContextAsync(context, GetString(arguments, "path"),
+            BuddyFileConsentOperation.Execute, ct).ConfigureAwait(false);
+        if (!pathRes.Ok)
+            return SafetyDenied("path-outside-roots", pathRes.DenyReason, FileRootsSettingsTarget);
+        var path = pathRes.Path;
         if (!File.Exists(path))
             return Fail("file-not-found", "Файл не найден: " + path);
 
@@ -116,22 +119,20 @@ public sealed class FileTranscribeTool : FileToolBase
         var saveToHistory = GetBool(arguments, "save_to_history", fallback: true);
         var save = GetBool(arguments, "save_transcript", fallback: true);
 
-        string? savePath = null;
-        var savePathArg = GetString(arguments, "save_path");
-        if (!string.IsNullOrWhiteSpace(savePathArg))
+        FileAccessResolution? output = null;
+        var explicitOutput = arguments.TryGetProperty("save_path", out _);
+        if (save || explicitOutput)
         {
-            if (!Roots.TryResolve(savePathArg, out var resolved, out var denySave))
-                return SafetyDenied("path-outside-roots", denySave);
-            savePath = resolved;
-            save = true; // явный save_path — просьба сохранить, независимо от save_transcript
+            // Разрешение обработать источник не разрешает запись соседнего файла.
+            var requestedOutput = explicitOutput ? GetString(arguments, "save_path") :
+                Path.Combine(Path.GetDirectoryName(path)!, Path.GetFileNameWithoutExtension(path) + ".transcript.txt");
+            var saveRes = await ResolveForContextAsync(context, requestedOutput,
+                BuddyFileConsentOperation.Write, ct).ConfigureAwait(false);
+            if (!saveRes.Ok)
+                return SafetyDenied("path-outside-roots", saveRes.DenyReason, FileRootsSettingsTarget);
+            output = saveRes;
         }
-        else if (save)
-        {
-            // Авто-путь рядом с источником: тот же каталог → тот же корень.
-            var dir = Path.GetDirectoryName(path) ?? "";
-            savePath = Path.Combine(dir,
-                Path.GetFileNameWithoutExtension(path) + ".transcript.txt");
-        }
+        var savePath = output?.Path;
 
         // Канал отложенного результата есть → честный deferred: ack сразу, а
         // длинная транскрибация идёт в фоне со своим лимитом, не соревнуясь с
@@ -140,8 +141,7 @@ public sealed class FileTranscribeTool : FileToolBase
         {
             try { context.SetBackgroundWorkActive?.Invoke(true); }
             catch { /* индикатор не должен ломать вызов */ }
-            var bg = RunBackgroundAsync(path, engine, savePath, saveToHistory,
-                includeTimestamps);
+            var bg = RunBackgroundAsync(context, pathRes, engine, output, saveToHistory, includeTimestamps);
             _ = bg.ContinueWith(
                 t => SubmitBackgroundResult(t, submit, context.SetBackgroundWorkActive, path),
                 CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously,
@@ -157,8 +157,7 @@ public sealed class FileTranscribeTool : FileToolBase
         // Follow-up канала нет (Main-контур): ждём итог инлайн. Фоновая задача
         // уже на собственном 30-мин лимите — если вызов срывается по таймауту
         // dispatcher'а, работа продолжается и файл дописывается на диск.
-        var job = RunBackgroundAsync(path, engine, savePath,
-            saveToHistory, includeTimestamps);
+        var job = RunBackgroundAsync(context, pathRes, engine, output, saveToHistory, includeTimestamps);
         try
         {
             return await job.WaitAsync(ct).ConfigureAwait(false);
@@ -199,13 +198,13 @@ public sealed class FileTranscribeTool : FileToolBase
                 : null);
 
     /// <summary>Фоновая транскрибация на собственном CTS (30 мин), не на токене вызова.</summary>
-    private Task<BuddyToolResult> RunBackgroundAsync(string path, string? engine,
-        string? savePath, bool saveToHistory, bool includeTimestamps)
-        => Task.Run(() =>
+    private Task<BuddyToolResult> RunBackgroundAsync(BuddyToolContext context, FileAccessResolution source,
+        string? engine, FileAccessResolution? output, bool saveToHistory, bool includeTimestamps)
+        => Task.Run(async () =>
         {
             using var cts = new CancellationTokenSource(BackgroundTimeout);
-            return RunTranscriptionAsync(
-                path, engine, savePath, saveToHistory, includeTimestamps, cts.Token);
+            return await RunTranscriptionAsync(context, source, engine, output,
+                saveToHistory, includeTimestamps, cts.Token).ConfigureAwait(false);
         });
 
     /// <summary>Доставка финального результата фоновой задачи в follow-up канал.</summary>
@@ -257,11 +256,13 @@ public sealed class FileTranscribeTool : FileToolBase
     /// → структурированный результат с усечением transcript для контекста модели.
     /// </summary>
     private async Task<BuddyToolResult> RunTranscriptionAsync(
-        string path, string? engine, string? savePath,
+        BuddyToolContext context, FileAccessResolution source, string? engine, FileAccessResolution? output,
         bool saveToHistory, bool includeTimestamps, CancellationToken ct)
     {
+        if (!source.StillAllowed(Roots, context))
+            return SafetyDenied("path-outside-roots", "Source changed before transcription.", FileRootsSettingsTarget);
         var res = await _transcriber!.TranscribeFileAsync(
-            path, engine, saveToPath: null, saveToHistory, ct).ConfigureAwait(false);
+            source.Path, engine, saveToPath: null, saveToHistory, ct).ConfigureAwait(false);
 
         if (!res.Ok)
         {
@@ -276,8 +277,11 @@ public sealed class FileTranscribeTool : FileToolBase
             : (res.PlainText ?? res.TimestampedText ?? "");
 
         string? savedPath = null;
-        if (savePath != null)
+        if (output is { } destination)
         {
+            if (!destination.StillAllowed(Roots, context))
+                return SafetyDenied("path-outside-roots", "Transcript destination changed before writing.", FileRootsSettingsTarget);
+            var savePath = destination.Path;
             try
             {
                 var dir = Path.GetDirectoryName(savePath);

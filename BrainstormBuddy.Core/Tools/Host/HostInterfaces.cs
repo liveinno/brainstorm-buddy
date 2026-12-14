@@ -70,6 +70,12 @@ public interface IBuddyHostActions
     /// <summary>Удаляет пользовательскую голосовую команду по id и сохраняет конфиг. Возвращает true, если команда существовала.</summary>
     Task<bool> DeleteVoiceCommandAsync(string id, CancellationToken ct)
         => throw new NotSupportedException("voice commands management is not supported by host");
+
+    /// <summary>Переименование текущего чат-треда (thread_rename): ручной титул
+    /// поверх авто-титула — sidecar журнала + карточка встречи. Возвращает
+    /// фактическое состояние («renamed: …»).</summary>
+    Task<string> RenameThreadAsync(string title, CancellationToken ct)
+        => throw new NotSupportedException("thread rename is not supported by host");
 }
 
 /// <summary>Windows-зависимые операции оболочки (корзина, Explorer).</summary>
@@ -298,11 +304,21 @@ public interface IDocumentReader
 }
 
 public sealed record BuddyWebSearchHit(string Title, string Url, string? Snippet);
+public sealed record BuddyWebSearchPage(string Provider, IReadOnlyList<BuddyWebSearchHit> Hits);
+
+/// <summary>Хит поиска картинок: прямая ссылка на изображение + страница-источник.</summary>
+public sealed record BuddyWebImageHit(string? Title, string Url, string ImageUrl);
 
 /// <summary>Провайдер веб-поиска для web_search (endpoint инжектируется реализацией).</summary>
 public interface IWebSearchProvider
 {
-    Task<IReadOnlyList<BuddyWebSearchHit>> SearchAsync(string query, int maxResults, CancellationToken ct);
+    Task<BuddyWebSearchPage> SearchAsync(string query, int maxResults, CancellationToken ct);
+
+    /// <summary>Поиск прямых ссылок на изображения (web_search kind="images").
+    /// Дефолт — не поддерживается (null → честный Unavailable, не падение).</summary>
+    Task<IReadOnlyList<BuddyWebImageHit>?> SearchImagesAsync(
+        string query, int maxResults, CancellationToken ct)
+        => Task.FromResult<IReadOnlyList<BuddyWebImageHit>?>(null);
 }
 
 /// <summary>Результат транскрибации аудио/видео файла встроенным движком Buddy (file_transcribe).</summary>

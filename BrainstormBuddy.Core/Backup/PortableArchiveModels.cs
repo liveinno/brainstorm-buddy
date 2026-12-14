@@ -20,6 +20,8 @@ public enum ArchiveFailureKind
     MissingRequiredSource,
     Io,
     LifecycleNotClosed,
+    /// <summary>Каталог назначения занят: внутри него открытый файл, образ процесса или чужой cwd.</summary>
+    Locked,
 }
 
 /// <summary>Состояние компонента профиля после переноса.</summary>

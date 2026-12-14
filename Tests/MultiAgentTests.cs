@@ -71,7 +71,7 @@ public class MultiAgentTests
                 if (systemPrompt.Contains("HR/поведенческим")) // HRD-агент
                     response = "[SILENT]";
                 else
-                    response = "Гибридный Scrum с 2-недельными спринтами";
+                    response = "[ROLE_REPLY] Гибридный Scrum с 2-недельными спринтами";
 
                 var json = JsonSerializer.Serialize(new
                 {

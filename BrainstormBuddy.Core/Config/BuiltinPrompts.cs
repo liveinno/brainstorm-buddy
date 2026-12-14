@@ -47,6 +47,22 @@ public static class BuiltinPrompts
         "- Записи в память (memory_save, [[MEMORY_*]]) делай ДОСЛОВНО по словам пользователя: сохраняй отрицания («нельзя», «не», «нет», «never»), имена, числа, даты, адреса, диагнозы, аллергии и дозировки лекарств как сказано; запрещено смягчать, эвфемизировать, перефразировать и терять смысл («нельзя острую еду» ≠ «определённую еду»).";
 
     /// <summary>
+    /// Основной системный промпт «из коробки» (2.77.0): единственный блок, который
+    /// сборка добавляет к КАЖДОМУ системному промпту независимо от выбранного
+    /// пресета/режима (основной чат — BuildSystemPromptWithMemoryAsync, голосовая
+    /// Omni — BuildSessionSystemInstructions). Состав — <see cref="BuddyIdentitySection"/>:
+    /// идентичность Buddy + базовые правила работы с инструментами, веб-поиском,
+    /// браузером, файлами и честности об ошибках инструментов.
+    /// Переопределяется пользователем через AdvancedConfig.CoreSystemPromptOverride
+    /// (настройки → «Промпты» → «Основной системный промпт»); динамический хвост
+    /// RuntimeFileHints (локальные пути) добавляется отдельно и не редактируется.
+    /// </summary>
+    public const string CoreSystemPromptDefault = BuddyIdentitySection;
+
+    public static string EffectiveCorePrompt(AdvancedConfig config) =>
+        string.IsNullOrWhiteSpace(config.CoreSystemPromptOverride) ? CoreSystemPromptDefault : config.CoreSystemPromptOverride;
+
+    /// <summary>
     /// Отрезает хвост «\n\n + OmniContractSection», если он есть — даёт редакцию
     /// промпта ДО добавления контракта (BB-081). Используется мягкой миграцией:
     /// совпадение хранящегося текста со старой редакцией = «не редактировано

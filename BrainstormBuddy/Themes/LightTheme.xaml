@@ -74,6 +74,8 @@
 
     <!-- История -->
     <SolidColorBrush x:Key="QuestionBubbleBrush" Color="#eef1f7"/>
+    <!-- Зеркала голосовой сессии Omni — едва заметный сдвиг в фиолетовый. -->
+    <SolidColorBrush x:Key="OmniBubbleBrush" Color="#eae8f8"/>
     <LinearGradientBrush x:Key="AnswerCardBrush" StartPoint="0,0" EndPoint="0,1">
         <GradientStop Color="#ffffff" Offset="0"/>
         <GradientStop Color="#f7f9fc" Offset="1"/>

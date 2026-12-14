@@ -43,6 +43,10 @@ public enum RoutineRunResult
     /// <summary>Прогон прошёл, но отправлять было нечего — все найденные
     /// элементы уже в routine_seen_items / маркер «новых элементов нет».</summary>
     Skipped,
+    /// <summary>Прогон не выполнялся по состоянию LLM-шлюза: LLM выключена,
+    /// на паузе, нет ключа/модели/адреса провайдера. НЕ сбой провайдера —
+    /// фактическая ошибка исполнения остаётся <see cref="Error"/>.</summary>
+    Blocked,
 }
 
 /// <summary>Чем инициирован запуск (<c>RoutineRuns.trigger_kind</c>).</summary>
@@ -76,6 +80,9 @@ public static class RoutineDbNames
     public const string ScheduledTrigger = "scheduled";
     public const string CatchUpTrigger = "catch_up";
     public const string ManualTrigger = "manual";
+    /// <summary>«blocked» — запуск не выполнялся из-за состояния LLM
+    /// (выключена/пауза/нет ключа/модели); причина — в error_text.</summary>
+    public const string BlockedStatus = "blocked";
 
     public const string RunningStatus = "running";
     public const string OkStatus = "ok";
@@ -146,6 +153,7 @@ public static class RoutineDbNames
         RoutineRunResult.Fallback => FallbackStatus,
         RoutineRunResult.Error => ErrorStatus,
         RoutineRunResult.Skipped => SkippedStatus,
+        RoutineRunResult.Blocked => BlockedStatus,
         _ => RunningStatus,
     };
 
@@ -155,6 +163,7 @@ public static class RoutineDbNames
         FallbackStatus => RoutineRunResult.Fallback,
         ErrorStatus => RoutineRunResult.Error,
         SkippedStatus => RoutineRunResult.Skipped,
+        BlockedStatus => RoutineRunResult.Blocked,
         _ => RoutineRunResult.Running,
     };
 }
@@ -196,9 +205,21 @@ public sealed class ScheduledRoutine
     /// <summary>JSON пресет/allowlist инструментов (Wave 2 исполняет через SpaceToolPolicy).</summary>
     public string? AllowedToolsJson { get; set; }
 
+    /// <summary>Детерминированная дедупликация элементов (opt-in, колонка
+    /// <c>dedup_enabled</c>): прогон обязан вернуть список «одна строка — один
+    /// элемент» вида <c>- [название](https://url)</c> или маркер
+    /// <c>NO_NEW_ITEMS</c>; хост фильтрует по <c>routine_seen_items</c> и шлёт
+    /// только новое. false — обычный текстовый вывод без разбора.</summary>
+    public bool DedupEnabled { get; set; }
+
     public RoutineDeliveryChannel DeliveryChannel { get; set; } = RoutineDeliveryChannel.Both;
     public int MaxSteps { get; set; } = 50;
     public int TimeoutSec { get; set; } = 300;
+
+    public RoutinePaidSearchSettings PaidSearch { get; set; } = RoutinePaidSearchSettings.Default;
+    /// <summary>Exact query and source for a direct-chat grant. Null preserves editor-approved intent.</summary>
+    public RoutinePaidSearchApproval? PaidSearchApproval { get; internal set; }
+    public string? PaidSearchApprovedQuery => PaidSearchApproval?.Query;
 
     public DateTime? LastRunUtc { get; set; }
     public string LastStatus { get; set; } = "";
@@ -206,6 +227,15 @@ public sealed class ScheduledRoutine
     public string? LastError { get; set; }
     public DateTime CreatedUtc { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedUtc { get; set; } = DateTime.UtcNow;
+
+    public ScheduledRoutine CopyForEdit() => (ScheduledRoutine)MemberwiseClone();
+
+    public bool HasSameExecutionSettings(ScheduledRoutine other) =>
+        Name == other.Name && Kind == other.Kind && Enabled == other.Enabled && SpaceId == other.SpaceId &&
+        PromptText == other.PromptText && AllowedToolsJson == other.AllowedToolsJson && DedupEnabled == other.DedupEnabled &&
+        DeliveryChannel == other.DeliveryChannel && MaxSteps == other.MaxSteps && TimeoutSec == other.TimeoutSec &&
+        ScheduleKind == other.ScheduleKind && TimeLocal == other.TimeLocal && DaysOfWeek == other.DaysOfWeek &&
+        DateLocal == other.DateLocal && IntervalMinutes == other.IntervalMinutes && CatchUpMissedToday == other.CatchUpMissedToday;
 
     /// <summary>Распарсенный набор дней недели (Пн=1..Вс=7); пусто = все дни.</summary>
     public IReadOnlyList<int> ParseDaysOfWeek()
@@ -314,6 +344,121 @@ public sealed class ScheduledRoutine
         CatchUpMissedToday && IsDueSlotMissedOrArrived(localNow);
 }
 
+/// <summary>Local limits for one run, in addition to the installation-wide limits.</summary>
+public readonly record struct RoutinePaidSearchSettings(
+    bool Allowed, int MaxQueriesPerRun, decimal MaxRublesPerRun, bool ReuseCache)
+{
+    public bool CanSpend => Allowed && MaxQueriesPerRun > 0 && MaxRublesPerRun > 0m;
+    public static RoutinePaidSearchSettings Default => new(false, 0, 0m, true);
+}
+
+/// <summary>Host-only identity of the already claimed scheduler run.</summary>
+public sealed class RoutineRunContext
+{
+    /// <summary>Верхняя граница записываемых в журнал вызовов инструментов —
+    /// журнал остаётся компактным даже при длинном tool-цикле.</summary>
+    internal const int MaxRecordedToolUses = 40;
+
+    private List<RoutineSeenItem>? _sentItems;
+    private List<RoutineToolUse>? _toolUses;
+    private List<RoutineDeliveryMark>? _deliveries;
+
+    internal RoutineRunContext(RoutineRun run, bool agentInitiated)
+    {
+        RoutineId = run.RoutineId;
+        RootTaskId = FormattableString.Invariant($"routine-run:{run.Id}:{run.StartedUtc.Ticks}");
+        AgentInitiated = agentInitiated;
+    }
+
+    public long RoutineId { get; }
+    public string RootTaskId { get; }
+    public bool AgentInitiated { get; }
+
+    // Record only this run's candidates; the scheduler commits them after delivery.
+    internal IReadOnlyList<RoutineSeenItem>? SentItems => _sentItems;
+    internal void RecordSentItem(RoutineSeenItem item) => (_sentItems ??= []).Add(item);
+
+    /// <summary>Терминальный исход, выставленный исполнителем: запуск не дал
+    /// результата (Blocked — шлюз LLM; Error — сбой). null — исход по тексту.</summary>
+    public RoutineRunResult? OutcomeStatus { get; internal set; }
+    /// <summary>Причина терминального исхода (error_text журнала).</summary>
+    public string? OutcomeError { get; internal set; }
+
+    /// <summary>Запуск не выполнялся: LLM выключена/на паузе/нет ключа/модели.</summary>
+    public void ReportBlocked(string reason) { OutcomeStatus = RoutineRunResult.Blocked; OutcomeError = reason; }
+    /// <summary>Запуск упал: сбой провайдера/инструментов (фактическая ошибка).</summary>
+    public void ReportFailure(string reason) { OutcomeStatus = RoutineRunResult.Error; OutcomeError = reason; }
+
+    /// <summary>Выполненные вызовы инструментов прогона — имя + статус,
+    /// БЕЗ аргументов (аргументы могут содержать секреты).</summary>
+    public IReadOnlyList<RoutineToolUse>? ToolUses => _toolUses;
+    public void RecordToolUse(string name, string status)
+    {
+        if ((_toolUses?.Count ?? 0) >= MaxRecordedToolUses) return;
+        (_toolUses ??= []).Add(new RoutineToolUse(name, status));
+    }
+
+    /// <summary>Суммарные токены прогона по фактическому usage (null —
+    /// провайдер usage не сообщил / LLM не вызывалась; это НЕ «ноль»).</summary>
+    public int? PromptTokens { get; internal set; }
+    public int? CompletionTokens { get; internal set; }
+    public void RecordUsage(int promptTokens, int completionTokens)
+    {
+        PromptTokens = (PromptTokens ?? 0) + Math.Max(0, promptTokens);
+        CompletionTokens = (CompletionTokens ?? 0) + Math.Max(0, completionTokens);
+    }
+
+    /// <summary>Фактическая доставка по каналам («buddy»/«telegram» → статус).</summary>
+    public IReadOnlyList<RoutineDeliveryMark>? Deliveries => _deliveries;
+    public void RecordDelivery(string channel, string status)
+        => (_deliveries ??= []).Add(new RoutineDeliveryMark(channel, status));
+    /// <summary>Запрошенные рутиной каналы доставки.</summary>
+    internal static IReadOnlyList<string> ExpectedDeliveryChannels(RoutineDeliveryChannel requested) =>
+        requested switch
+        {
+            RoutineDeliveryChannel.Buddy => ["buddy"],
+            RoutineDeliveryChannel.Telegram => ["telegram"],
+            _ => ["buddy", "telegram"],
+        };
+
+    /// <summary>ВСЕ запрошенные каналы подтвердили отправку ("ok") — только тогда
+    /// элементы можно помечать «сообщёнными»: «buddy ok» НЕ покрывает упавший
+    /// telegram. Меток нет вообще — делегат без журналирования (legacy/тесты),
+    /// считаем доставленным.</summary>
+    internal bool DeliverySatisfied(RoutineDeliveryChannel requested)
+    {
+        if (_deliveries is not { Count: > 0 } d) return true;
+        return ExpectedDeliveryChannels(requested).All(ch =>
+            d.Any(m => string.Equals(m.Channel, ch, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(m.Status, "ok", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    /// <summary>Запрошенные каналы со статусом "failed" (null — провалов нет).
+    /// "off" (канал не настроен) — не ошибка прогона, но и не подтверждение.</summary>
+    internal string? FailedDeliveryChannels(RoutineDeliveryChannel requested)
+    {
+        if (_deliveries is not { Count: > 0 } d) return null;
+        var failed = ExpectedDeliveryChannels(requested)
+            .Where(ch => d.Any(m => string.Equals(m.Channel, ch, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(m.Status, "failed", StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+        return failed.Count > 0 ? string.Join(", ", failed) : null;
+    }
+
+    /// <summary>Делегат доставки упал/не отметил часть каналов — добиваем
+    /// "failed" всем запрошенным без отметки (консервативно для dedup).</summary>
+    internal void MarkDeliveryFailed(RoutineDeliveryChannel requested)
+    {
+        foreach (var ch in ExpectedDeliveryChannels(requested))
+            if (_deliveries?.Any(m => string.Equals(m.Channel, ch, StringComparison.OrdinalIgnoreCase)) != true)
+                RecordDelivery(ch, "failed");
+    }
+}
+
+/// <summary>Paid-search accounting from the common ledger; unknown charges are separate.</summary>
+public readonly record struct RoutinePaidSearchUsage(
+    int Attempts, decimal EstimatedRubles, decimal UnknownRubles, int CacheHits);
+
 /// <summary>Строка <c>RoutineRuns</c> — один запуск рутины (журнал + идемпотентность).</summary>
 public sealed class RoutineRun
 {
@@ -339,7 +484,32 @@ public sealed class RoutineRun
 
     /// <summary>Долговременный факт-резюме (mem_item.id, source="routine:{name}").</summary>
     public long? MemoryItemId { get; set; }
+
+    /// <summary>Null for runs without accounting data, including runs from older versions.</summary>
+    public RoutinePaidSearchUsage? PaidSearchUsage { get; internal set; }
+
+    /// <summary>Вызванные инструменты прогона (имя+статус, без аргументов).
+    /// null — нет данных: прогоны старых версий и путь без tool-цикла.</summary>
+    public IReadOnlyList<RoutineToolUse>? ToolsUsed { get; internal set; }
+
+    /// <summary>Токены запроса прогона (фактический usage; null — не сообщён).</summary>
+    public int? PromptTokens { get; internal set; }
+    public int? CompletionTokens { get; internal set; }
+
+    /// <summary>Фактическая доставка по каналам; null — старые прогоны или
+    /// запуск без доставки (skipped/blocked/error).</summary>
+    public IReadOnlyList<RoutineDeliveryMark>? Deliveries { get; internal set; }
+
+    /// <summary>Длительность прогона (null — ещё выполняется).</summary>
+    public TimeSpan? Duration => FinishedUtc is { } f ? f - StartedUtc : null;
 }
+
+/// <summary>Один вызов инструмента в журнале прогона: только имя и статус —
+/// аргументы не журналируются (могут содержать секреты/личные данные).</summary>
+public sealed record RoutineToolUse(string Name, string Status);
+
+/// <summary>Факт отправки по каналу доставки: "ok" | "failed" | "off".</summary>
+public sealed record RoutineDeliveryMark(string Channel, string Status);
 
 /// <summary>Итог прогона <see cref="RoutineSchedulerService"/> — payload события
 /// <see cref="RoutineSchedulerService.RoutineRunCompleted"/> и результата RunNowAsync.</summary>

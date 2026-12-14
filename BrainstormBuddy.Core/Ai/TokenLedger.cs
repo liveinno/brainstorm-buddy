@@ -31,12 +31,32 @@ using BrainstormBuddy.Voice;
 public sealed class TokenLedger
 {
     private int _meetingPrompt, _meetingCompletion, _bgPrompt, _bgCompletion;
-    private int _voiceInputText, _voiceOutputText, _voiceInputAudio, _voiceOutputAudio;
+    private int _voiceInputText, _voiceOutputText, _voiceInputAudio, _voiceOutputAudio, _voiceInputCached;
     private long _voiceSessionMillis;
     private int _usageUnknown;
     // Ключ активной встречи (memory-встреча): spend ask'а, стартовавшего в ней,
     // попадает в счётчик встречи только пока ключ совпадает (см. Add).
     private string? _currentMeetingKey;
+    private readonly object _goalSpendGate = new();
+    private readonly Dictionary<string, GoalSpend> _goalSpend = new(StringComparer.Ordinal);
+
+    public readonly record struct GoalSpend(int Prompt, int Completion, bool UsageUnknown);
+
+    public void AddGoalSpend(string thread, AskResult result)
+    {
+        lock (_goalSpendGate)
+        {
+            var prior = _goalSpend.GetValueOrDefault(thread);
+            _goalSpend[thread] = new(prior.Prompt + result.PromptTokens,
+                prior.Completion + result.CompletionTokens, prior.UsageUnknown || !result.UsageReported);
+        }
+    }
+
+    public GoalSpend GetGoalSpend(string? thread)
+    {
+        if (thread == null) return default;
+        lock (_goalSpendGate) return _goalSpend.GetValueOrDefault(thread);
+    }
 
     public int MeetingPromptTokens => Volatile.Read(ref _meetingPrompt);
     public int MeetingCompletionTokens => Volatile.Read(ref _meetingCompletion);
@@ -49,8 +69,13 @@ public sealed class TokenLedger
     public int VoiceOutputTextTokens => Volatile.Read(ref _voiceOutputText);
     public int VoiceInputAudioTokens => Volatile.Read(ref _voiceInputAudio);
     public int VoiceOutputAudioTokens => Volatile.Read(ref _voiceOutputAudio);
+    /// <summary>Кэшированный вход голосовой сессии — ПОДМНОЖЕСТВО
+    /// <see cref="VoiceInputTextTokens"/> (cached_tokens ⊂ text_tokens у OpenAI
+    /// realtime): в итог входит только неучтённый хвост, иначе задваивается.</summary>
+    public int VoiceInputCachedTokens => Volatile.Read(ref _voiceInputCached);
     public int VoiceTotalTokens =>
-        VoiceInputTextTokens + VoiceOutputTextTokens + VoiceInputAudioTokens + VoiceOutputAudioTokens;
+        VoiceInputTextTokens + Math.Max(0, VoiceInputCachedTokens - VoiceInputTextTokens)
+        + VoiceOutputTextTokens + VoiceInputAudioTokens + VoiceOutputAudioTokens;
     public double VoiceSessionSeconds => Volatile.Read(ref _voiceSessionMillis) / 1000.0;
     public bool UsageUnknown => Volatile.Read(ref _usageUnknown) != 0;
     /// <summary>Счётчики показывать как «расход недоступен»: usage неизвестен, а цифр нет.</summary>
@@ -69,7 +94,7 @@ public sealed class TokenLedger
         Volatile.Write(ref _voiceOutputText, 0);
         Volatile.Write(ref _voiceInputAudio, 0);
         Volatile.Write(ref _voiceOutputAudio, 0);
-        Volatile.Write(ref _voiceSessionMillis, 0);
+        Volatile.Write(ref _voiceInputCached, 0);
         Volatile.Write(ref _usageUnknown, 0);
         Volatile.Write(ref _currentMeetingKey, key);
     }
@@ -86,10 +111,17 @@ public sealed class TokenLedger
     /// привязки, память выключена/встреча ещё не создана). Если ключ не совпадает с
     /// активной встречью, расход уходит в фон: ask в полёте на момент смены чата или
     /// фоновое задание, доехавшее после сброса, не должны надувать «Потрачено за встречу».
+    /// <paramref name="bindIfCurrent"/> — вызывающий подтверждает, что
+    /// <paramref name="meetingKey"/> РАВЕН активной встрече (ключ счётчика мог быть
+    /// неизвестен после Reset при загрузке треда, пока ask был в полёте): тогда при
+    /// незаданном ключе привязываемся, а не уводим spend в фон. Без флага чужой
+    /// поздний spend при пустом ключе НЕ принимается за текущий — иначе фоновая
+    /// цель старого треда «переодевала» бы встречу счётчика и надувала
+    /// «Потрачено за встречу» чужого треда.
     /// Возвращает false, если запрос не потратил токенов (отмена/ошибка): вызывающий
     /// код может не дёргать дисплей.
     /// </summary>
-    public bool Add(AskResult? res, bool background = false, string? meetingKey = null)
+    public bool Add(AskResult? res, bool background = false, string? meetingKey = null, bool bindIfCurrent = false)
     {
         if (res == null) return false;
         var prompt = res.PromptTokens;
@@ -98,8 +130,17 @@ public sealed class TokenLedger
         // до смены чата, а ответ вернулся после; либо фоновое задание доехало после
         // сброса. Счётчик текущей встречи такую трату не увеличивает, но фон/итог
         // сохраняют её (провайдер реально списала за оба запроса).
+        var currentKey = Volatile.Read(ref _currentMeetingKey);
+        // Ленивая привязка — только по подтверждению вызывающего, что meetingKey
+        // равен активной встрече (post-Reset загрузки треда). Без подтверждения
+        // поздний spend чужой встречи при пустом ключе уходит в фон.
+        if (bindIfCurrent && meetingKey != null && currentKey == null)
+        {
+            Volatile.Write(ref _currentMeetingKey, meetingKey);
+            currentKey = meetingKey;
+        }
         var staleMeeting = meetingKey != null &&
-            !string.Equals(Volatile.Read(ref _currentMeetingKey), meetingKey, StringComparison.Ordinal);
+            !string.Equals(currentKey, meetingKey, StringComparison.Ordinal);
         if (!res.UsageReported && prompt == 0 && completion == 0)
         {
             // Ответ/ошибка без usage-блока: цифр нет — честный NA, не «0 потрачено».
@@ -143,6 +184,7 @@ public sealed class TokenLedger
         }
 
         if (report.InputTextTokens > 0) Interlocked.Add(ref _voiceInputText, report.InputTextTokens);
+        if (report.InputCachedTextTokens > 0) Interlocked.Add(ref _voiceInputCached, report.InputCachedTextTokens);
         if (report.OutputTextTokens > 0) Interlocked.Add(ref _voiceOutputText, report.OutputTextTokens);
         if (report.InputAudioTokens > 0) Interlocked.Add(ref _voiceInputAudio, report.InputAudioTokens);
         if (report.OutputAudioTokens > 0) Interlocked.Add(ref _voiceOutputAudio, report.OutputAudioTokens);

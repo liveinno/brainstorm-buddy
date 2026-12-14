@@ -89,6 +89,32 @@ public partial class SettingsWindow
     private bool _voiceApiKeyVisible;
     private bool _voiceLocalLlmKeyVisible;
     private bool _voiceTabLoaded;
+    private string[] _originalFileRoots = [];
+
+    // The settings window is cached (even while hidden). Keep a newly persisted
+    // grant visible and removable without discarding pending edits to other rows.
+    internal void ShowGrantedFolder(string root)
+    {
+        if (!_originalFileRoots.Contains(root, StringComparer.Ordinal))
+            _originalFileRoots = [.. _originalFileRoots, root];
+        if (!BuddyFileRootsBox.Items.Contains(root)) BuddyFileRootsBox.Items.Add(root);
+    }
+
+    private void OnBuddyFileRootAdd(object sender, RoutedEventArgs e)
+    {
+        var picker = new Microsoft.Win32.OpenFolderDialog { Multiselect = false };
+        if (picker.ShowDialog(this) != true) return;
+        var path = picker.FolderName;
+        if (!BuddyFileRootsBox.Items.Cast<string>().Contains(path, StringComparer.OrdinalIgnoreCase))
+            BuddyFileRootsBox.Items.Add(path);
+        BuddyFileRootsBox.SelectedItem = path;
+    }
+
+    private void OnBuddyFileRootRemove(object sender, RoutedEventArgs e)
+    {
+        if (BuddyFileRootsBox.SelectedIndex >= 0)
+            BuddyFileRootsBox.Items.RemoveAt(BuddyFileRootsBox.SelectedIndex);
+    }
     private CancellationTokenSource? _voiceWsCts;
     /// <summary>Программная подстановка текста VoiceModelCombo (init/пересборка
     /// списков): пересборка голосов в OnVoiceModelChanged не нужна.</summary>
@@ -174,9 +200,13 @@ public partial class SettingsWindow
         SelectComboByTag(BuddyVoicePolicyCombo, bt.VoicePolicy, fallback: 1);
         SelectComboByTag(BuddyMainPolicyCombo, bt.MainLlmPolicy, fallback: 1);
         SelectComboByTag(BuddyMemoryPolicyCombo, bt.MemoryToolsPolicy, fallback: 1);
-        BuddyFileRootsBox.Text = BuddyFileRootsParser.Join(bt.FileRoots);
+        _originalFileRoots = bt.FileRoots.ToArray();
+        BuddyFileRootsBox.Items.Clear();
+        foreach (var root in _originalFileRoots) BuddyFileRootsBox.Items.Add(root);
         BuddyDesktopObservationCheck.IsChecked = bt.DesktopObservationEnabled;
         BuddyDesktopControlCheck.IsChecked = bt.DesktopControlEnabled;
+        BuddyAssistantSettingsCheck.IsChecked = bt.AllowAssistantSettingsChanges;
+        BuddyExternalDataShortcutsCheck.IsChecked = bt.AllowExternalDataShortcuts;
         _buddyVoiceCommands = new ObservableCollection<BuddyVoiceCommandRow>(
             (bt.VoiceCommands ?? new List<BuddyVoiceCommand>()).Select(BuddyVoiceCommandRow.FromConfig));
         BuddyVoiceCommandsList.ItemsSource = _buddyVoiceCommands;
@@ -201,6 +231,7 @@ public partial class SettingsWindow
         VoiceWindowOpacitySlider.Value = Math.Clamp(_vm.VoiceWindowOpacity, 0.25, 1.0);
         RebuildFaceThemeCombo();
         SelectComboByTag(VoiceFaceThemeCombo, cfg.FaceTheme, fallback: 0);
+        SelectComboByTag(VoiceParticleModeCombo, cfg.ParticleMode, fallback: 0);
 
         ToggleVoiceWindowHotkeyBox.Text = _vm.Config.Hotkeys.ToggleVoiceWindow;
 
@@ -215,7 +246,7 @@ public partial class SettingsWindow
         VoiceLocalLlmKeyTextBox.Text = local.LocalVoiceLlmApiKey;
         SetVoiceLocalLlmKeyVisible(false);
         VoiceLocalLlmModelCombo.Text = local.LocalVoiceLlmModel;
-        // 2.61.0: единственный движок в комбо — Silero v4 (index 0). Сохранённые
+        // 2.61.0: единственный движок в комбо — Silero 5.6 (index 0). Сохранённые
         // "auto"/"qwen3-tts" показываются как Silero — менеджер нормализует их же.
         VoiceLocalTtsEngineCombo.SelectedIndex = 0;
         VoiceLocalTtsAccelCombo.SelectedIndex = local.TtsAcceleration switch
@@ -234,7 +265,8 @@ public partial class SettingsWindow
         };
         VoiceLocalTtsRefWavBox.Text = local.ReferenceWavPath;
         VoiceLocalTtsRefTranscriptBox.Text = local.ReferenceTranscript;
-        VoiceLocalTtsSileroSpeakerCombo.Text = local.SileroSpeaker;
+        VoiceLocalTtsSileroSpeakerCombo.SelectedValue = local.SileroSpeaker?.Trim().ToLowerInvariant();
+        if (VoiceLocalTtsSileroSpeakerCombo.SelectedIndex < 0) VoiceLocalTtsSileroSpeakerCombo.SelectedIndex = 0;
         VoiceLocalTtsSpeedSlider.Value = Math.Clamp(local.SpeechSpeed, 0.5, 2.0);
         VoiceLocalTtsUnloadOnCloseCheck.IsChecked = local.UnloadModelsOnClose;
         VoiceLocalTtsIdleSlider.Value = Math.Clamp(local.UnloadIdleMinutes, 0, 60);
@@ -289,6 +321,37 @@ public partial class SettingsWindow
                 VoiceMicDeviceCombo.SelectedIndex = i;
                 return;
             }
+        }
+    }
+
+    private async void OnParticlePreviewClick(object sender, RoutedEventArgs e)
+    {
+        VoiceParticlePreviewBtn.IsEnabled = false;
+        var mode = ComboTag(VoiceParticleModeCombo, "classic");
+        var face = ComboTag(VoiceFaceThemeCombo, "auto");
+        var preview = new VoiceWindow { Owner = this };
+        preview.SessionClosedByUser += preview.Close;
+        try
+        {
+            preview.ApplyConfig(new VoiceConfig { ParticleMode = mode, FaceTheme = face,
+                HiddenFromCapture = _vm.Config.Voice.HiddenFromCapture });
+            preview.Show();
+            preview.ApplyFaceTheme(face);
+            foreach (var tool in new[] { "routine_run_now", "os_command" })
+            {
+                if (!preview.IsVisible) return;
+                preview.SetVisualState(VoiceVisualState.ToolActive, tool);
+                await Task.Delay(2200);
+            }
+            if (!preview.IsVisible) return;
+            preview.SetVisualState(VoiceVisualState.Listening);
+            if (mode != "classic") preview.ShowParticlePhrase("Привет\nHello");
+            await Task.Delay(4500);
+        }
+        finally
+        {
+            if (preview.IsLoaded) preview.Close();
+            VoiceParticlePreviewBtn.IsEnabled = true;
         }
     }
 
@@ -394,15 +457,17 @@ public partial class SettingsWindow
         cfg.HiddenFromCapture = VoiceHiddenFromCaptureCheck.IsChecked == true;
         _vm.VoiceWindowOpacity = Math.Clamp(VoiceWindowOpacitySlider.Value, 0.25, 1.0);
         cfg.FaceTheme = ComboTag(VoiceFaceThemeCombo, "auto");
+        cfg.ParticleMode = ComboTag(VoiceParticleModeCombo, "classic");
 
         // BB-079: BuddyTools-блок — политики/корни/наблюдение/команды.
         var bt = _vm.Config.BuddyTools;
         bt.VoicePolicy = ComboTag(BuddyVoicePolicyCombo, "AskEach");
         bt.MainLlmPolicy = ComboTag(BuddyMainPolicyCombo, "AskEach");
         bt.MemoryToolsPolicy = ComboTag(BuddyMemoryPolicyCombo, "AskEach");
-        bt.FileRoots = BuddyFileRootsParser.Parse(BuddyFileRootsBox.Text).ToList();
         bt.DesktopObservationEnabled = BuddyDesktopObservationCheck.IsChecked == true;
         bt.DesktopControlEnabled = BuddyDesktopControlCheck.IsChecked == true;
+        bt.AllowAssistantSettingsChanges = BuddyAssistantSettingsCheck.IsChecked == true;
+        bt.AllowExternalDataShortcuts = BuddyExternalDataShortcutsCheck.IsChecked == true;
         _vm.BuddyOsCommandsEnabled = BuddyOsCommandsCheck.IsChecked == true;
         if (_buddyVoiceCommands != null)
         {
@@ -445,8 +510,8 @@ public partial class SettingsWindow
         local.LocalVoiceLlmModel = VoiceLocalLlmModelCombo.Text.Trim();
         var effort = ComboTag(VoiceLocalLlmReasoningEffortCombo, "");
         local.LocalVoiceLlmReasoningEffort = string.IsNullOrEmpty(effort) ? null : effort;
-        // 2.61.0: в комбо один пункт — Silero v4 (Qwen снят с рантайма).
-        local.TtsEngine = "silero-v4";
+        // 2.61.0: в комбо один пункт — Silero 5.6 (Qwen снят с рантайма).
+        local.TtsEngine = "silero-v56";
         local.TtsAcceleration = VoiceLocalTtsAccelCombo.SelectedIndex switch
         {
             1 => "cuda",
@@ -463,8 +528,7 @@ public partial class SettingsWindow
         };
         local.ReferenceWavPath = VoiceLocalTtsRefWavBox.Text.Trim();
         local.ReferenceTranscript = VoiceLocalTtsRefTranscriptBox.Text.Trim();
-        local.SileroSpeaker = string.IsNullOrWhiteSpace(VoiceLocalTtsSileroSpeakerCombo.Text)
-            ? "xenia" : VoiceLocalTtsSileroSpeakerCombo.Text.Trim();
+        local.SileroSpeaker = VoiceLocalTtsSileroSpeakerCombo.SelectedValue as string ?? "xenia";
         local.SpeechSpeed = VoiceLocalTtsSpeedSlider.Value;
         local.UnloadModelsOnClose = VoiceLocalTtsUnloadOnCloseCheck.IsChecked == true;
         local.UnloadIdleMinutes = (int)Math.Round(VoiceLocalTtsIdleSlider.Value);
@@ -822,7 +886,7 @@ public partial class SettingsWindow
 
     private void OnVoiceDelegationModeChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!_voiceTabLoaded) return;
+        if (!_voiceTabLoaded || _reflectingDelegationMode) return;
         // strict/balanced подставляют свой пресет; custom — текст редактируется руками.
         if (VoiceDelegationModeCombo.SelectedIndex is 0 or 1)
             VoiceSystemInstructionsBox.Text = VoiceConfig.GetPresetPrompt(
@@ -994,6 +1058,12 @@ public partial class SettingsWindow
         => OnBuddyPolicyComboChanged(this, null!);
 
     private void OnBuddyPolicyComboChanged(object sender, SelectionChangedEventArgs e)
+        => RefreshBuddyEffectivePoliciesIfExpanded();
+
+    private void OnMainChatToolConsentChanged(object sender, RoutedEventArgs e)
+        => RefreshBuddyEffectivePoliciesIfExpanded();
+
+    private void RefreshBuddyEffectivePoliciesIfExpanded()
     {
         if (BuddyEffectivePoliciesExpander?.IsExpanded == true)
             RebuildBuddyEffectivePolicies();
@@ -1015,6 +1085,7 @@ public partial class SettingsWindow
         {
             VoicePolicy = ComboTag(BuddyVoicePolicyCombo, "AskEach"),
             MainLlmPolicy = ComboTag(BuddyMainPolicyCombo, "AskEach"),
+            AllowAllMainChatTools = BuddyAllowAllMainChatToolsCheck.IsChecked == true,
             MemoryToolsPolicy = ComboTag(BuddyMemoryPolicyCombo, "AskEach"),
             // BB-081: ключ словаря — ConfigKey (actor-prefix «Voice:»/«MainLlm:» +
             // ключ, "" = applies-to-both), чтобы превью повторяло матрицу
@@ -1033,6 +1104,8 @@ public partial class SettingsWindow
                     StringComparer.OrdinalIgnoreCase),
         };
         var provider = new ConfigBuddyToolPolicyProvider(() => draft);
+        var voice = new BuddyToolOrigin(BuddyToolActor.Voice);
+        var main = new BuddyToolOrigin(BuddyToolActor.MainLlm) { IsInteractiveMainChat = true };
         BuddyEffectivePoliciesList.ItemsSource = catalog.All
             .Select(t => new BuddyEffectivePolicyRow
             {
@@ -1040,10 +1113,8 @@ public partial class SettingsWindow
                 Name = t.Descriptor.Name,
                 Group = t.Descriptor.Group.ToString(),
                 DetailText = BuddyEffectivePolicyRow.Tooltip(t.Descriptor),
-                VoiceText = BuddyEffectivePolicyRow.Format(
-                    provider, BuddyToolActor.Voice, t.Descriptor),
-                MainText = BuddyEffectivePolicyRow.Format(
-                    provider, BuddyToolActor.MainLlm, t.Descriptor),
+                VoiceText = BuddyEffectivePolicyRow.Format(provider, voice, t.Descriptor),
+                MainText = BuddyEffectivePolicyRow.Format(provider, main, t.Descriptor),
             })
             .ToList();
     }
@@ -1381,8 +1452,8 @@ public partial class SettingsWindow
             LocalVoiceLlmApiKey = _voiceLocalLlmKeyVisible
                 ? VoiceLocalLlmKeyTextBox.Text : VoiceLocalLlmKeyBox.Password,
             LocalVoiceLlmModel = VoiceLocalLlmModelCombo.Text.Trim(),
-            // 2.61.0: в комбо один пункт — Silero v4 (Qwen снят с рантайма).
-            TtsEngine = "silero-v4",
+            // 2.61.0: в комбо один пункт — Silero 5.6 (Qwen снят с рантайма).
+            TtsEngine = "silero-v56",
             TtsAcceleration = VoiceLocalTtsAccelCombo.SelectedIndex switch
             {
                 1 => "cuda",
@@ -1399,8 +1470,7 @@ public partial class SettingsWindow
             },
             ReferenceWavPath = VoiceLocalTtsRefWavBox.Text.Trim(),
             ReferenceTranscript = VoiceLocalTtsRefTranscriptBox.Text.Trim(),
-            SileroSpeaker = string.IsNullOrWhiteSpace(VoiceLocalTtsSileroSpeakerCombo.Text)
-                ? "xenia" : VoiceLocalTtsSileroSpeakerCombo.Text.Trim(),
+            SileroSpeaker = VoiceLocalTtsSileroSpeakerCombo.SelectedValue as string ?? "xenia",
             SpeechSpeed = VoiceLocalTtsSpeedSlider.Value,
             UnloadModelsOnClose = VoiceLocalTtsUnloadOnCloseCheck.IsChecked == true,
             UnloadIdleMinutes = (int)Math.Round(VoiceLocalTtsIdleSlider.Value),
@@ -1501,7 +1571,7 @@ public partial class SettingsWindow
     }
 
     /// <summary>
-    /// 2.61.0: Qwen3-TTS снят с рантайма — в комбо остался один пункт (Silero v4).
+    /// 2.61.0: Qwen3-TTS снят с рантайма — в комбо остался один пункт (Silero 5.6).
     /// Все Qwen-панели (ускорение, GPU-выбор, пресеты/клонирование голоса,
     /// VRAM-индикатор) всегда Collapsed; видна только Silero-панель. Панели
     /// оставлены в XAML для будущего ре-энейбла — логика сведена к одной ветке.

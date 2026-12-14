@@ -14,6 +14,7 @@ using System.Windows.Navigation;
 using NAudio.Wave;
 using BrainstormBuddy.Ai;
 using BrainstormBuddy.Config;
+using BrainstormBuddy.Core.Images;
 using BrainstormBuddy.Core.Ocr;
 using BrainstormBuddy.Memory;
 using BrainstormBuddy.Memory.Embeddings;
@@ -25,6 +26,11 @@ namespace BrainstormBuddy;
 public partial class SettingsWindow : Window
 {
     private readonly SettingsViewModel _vm;
+    private void OnAddSpecialist(object sender, RoutedEventArgs e) => _vm.AddScenarioSpecialist();
+    private void OnRemoveSpecialist(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: AgentConfig role }) _vm.RemoveScenarioSpecialist(role);
+    }
     private readonly DispatcherTimer _rmsTimer;
     private DispatcherTimer? _mcpPendingTimer;
     private bool _sttApiKeyVisible;
@@ -45,6 +51,9 @@ public partial class SettingsWindow : Window
         InitializeComponent();
         _vm = vm;
         DataContext = vm;
+        IsVisibleChanged += (_, _) => UpdateResourceMonitor();
+        StateChanged += (_, _) => UpdateResourceMonitor();
+        Closed += (_, _) => ResourceMonitor.SetSampling(null);
 
         LogPathRun.Text = App.Current.Logger.LogDirectory;
         var asmVer = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
@@ -124,12 +133,21 @@ public partial class SettingsWindow : Window
         // Статический текст при открытии окна на EN-конфиге (SelectedValue выше не отстрелит
         // OnLanguageChanged до IsLoaded — язык для статики применяем явно).
         ApplyStaticStrings(App.Current.Config.Ui.Language);
-        // Подсказка-плейсхолдер: в пустом поле промпта саммари показываем дефолт в тултипе.
-        SummaryPromptBox.ToolTip = FileTranscriptionWindow.DefaultSummaryPrompt;
+        InitializeXmlStockSettings();
+        // 2.77.0 (IMG 13): поле промпта саммари теперь показывает сам встроенный
+        // текст (биндинг SummaryPromptText), а не тултип-подсказку.
+        // IMG 5: живой предпросмотр блока «Доступные инструменты» на открытии.
+        RefreshToolsPromptPreview();
 
         // Закрытие окна = Hide(): отменяем идущую backup-операцию, чтобы
         // staging/частичный архив не оставался работать в фоне незаметно.
         IsVisibleChanged += (s, e2) => { if (IsVisible == false) _backupCts?.Cancel(); };
+        // The permission draft must not survive closing this cached window without Save.
+        IsVisibleChanged += (_, _) =>
+        {
+            if (!IsVisible) BuddyAllowAllMainChatToolsCheck.GetBindingExpression(
+                System.Windows.Controls.Primitives.ToggleButton.IsCheckedProperty)?.UpdateTarget();
+        };
 
         // Движок STT: пусто → встроенный GigaAM; старое значение "remote" при включённом
         var savedEng = App.Current.Config.Audio.SttEngine?.ToLowerInvariant();
@@ -214,15 +232,18 @@ public partial class SettingsWindow : Window
         McpCloudSetupBtn.Click += (s, e) => OpenMcpWizard(cloud: true);
         UpdateMcpCloudStatus();
 
-        // Статус поддержки изображений: кэш без сети + обновление при смене
-        // модели/endpoint/ключа (биндинг обновляет VM раньше, чем сработает событие).
-        _vm.PropertyChanged += (_, e) =>
+        _vm.PropertyChanged += OnSettingsPropertyChanged;
+        Closed += (_, _) => _vm.PropertyChanged -= OnSettingsPropertyChanged;
+        IsVisibleChanged += (_, _) =>
         {
-            if (e.PropertyName is nameof(SettingsViewModel.ChatModel)
-                or nameof(SettingsViewModel.BaseUrl)
-                or nameof(SettingsViewModel.ApiKey)
-                or nameof(SettingsViewModel.ProviderId))
+            if (IsVisible)
+            {
                 RefreshImageSupportStatus();
+                // Окно кешируется: за время «закрытого» состояния провайдера могли
+                // переключить из оверлея — перечитываем чипы и доступность скана.
+                RefreshSavedProviders();
+                UpdateLocalScanButton();
+            }
         };
 
         // Ключ скрыт по умолчанию (волна 06): PasswordBox поверх TextBox,
@@ -236,6 +257,40 @@ public partial class SettingsWindow : Window
         InitializeStorageTab();
 
         App.Current.Logger.Info($"SettingsWindow constructed (ApiKey present: {!string.IsNullOrEmpty(vm.ApiKey)}, devices: {vm.AudioDevices.Count})", "UI");
+    }
+
+    private void OnSettingsPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(SettingsViewModel.ChatModel) or nameof(SettingsViewModel.BaseUrl)
+            or nameof(SettingsViewModel.ApiKey) or nameof(SettingsViewModel.ProviderId) or "")
+        {
+            RefreshImageSupportStatus();
+            // Локальность эндпоинта и подписи чипов зависят от этих полей.
+            if (e.PropertyName is nameof(SettingsViewModel.BaseUrl) or nameof(SettingsViewModel.ProviderId))
+                UpdateLocalScanButton();
+            RefreshSavedProviders();
+        }
+        if (e.PropertyName == nameof(SettingsViewModel.WindowOpacity))
+            App.Current.ApplyOverlayPresentation();
+    }
+
+    private void OnAlwaysOnTopChanged(object sender, RoutedEventArgs e)
+    {
+        if (_vm == null || sender is not System.Windows.Controls.CheckBox check
+            || check.IsChecked is not bool enabled || enabled == _vm.AlwaysOnTop) return;
+        try
+        {
+            new ConfigLoader(App.Current.ConfigPath, App.Current.Logger).SaveAlwaysOnTop(_vm.Config, enabled);
+        }
+        catch (Exception ex)
+        {
+            App.Current.Logger.Error("Settings: always-on-top save failed", ex, "UI");
+            check.GetBindingExpression(System.Windows.Controls.CheckBox.IsCheckedProperty)?.UpdateTarget();
+            ShowSaveStatus(SaveFlash, $"{FindResource("L_Set_SaveErrorTitle")}: {ex.Message}", "ErrorBrush", autoHide: false);
+            return;
+        }
+        _vm.NotifyAlwaysOnTopChanged();
+        App.Current.ApplyOverlayPresentation();
     }
 
     /// <summary>
@@ -268,6 +323,7 @@ public partial class SettingsWindow : Window
         // Статический текст окна (сайдбар-заголовок без ключа, заголовок окна) не на DynamicResource —
         // после смены словаря обновляем вручную.
         ApplyStaticStrings(lang);
+        RefreshImageSupportStatus();
         App.Current.Logger.Info($"Settings: language switched to {lang}", "UI");
     }
 
@@ -346,14 +402,55 @@ public partial class SettingsWindow : Window
         // Метки состояния панели обнаружения — тоже код-построенные строки.
         RefreshDiscoveryRows();
         RefreshSettingsSearchResults();
+        RefreshBuddyEffectivePoliciesIfExpanded();
     }
 
 
     // No62: сброс системного промпта AI-саммари к дефолту (Advanced.SummaryPrompt).
+    // Через VM-свойство: текст совпал со встроенным → в конфиг пишется "" и
+    // биндинг сам подтягивает дефолт обратно в поле (2.77.0).
     private void OnSummaryPromptReset(object sender, RoutedEventArgs e)
+        => _vm.SummaryPromptText = MeetingSummarizer.DefaultSummaryPrompt;
+
+    // 2.77.0 (IMG 5): сброс основного системного промпта к встроенному —
+    // override стирается (null), поле перечитывает CoreSystemPromptDefault.
+    private void OnCoreSystemPromptReset(object sender, RoutedEventArgs e)
+        => _vm.CoreSystemPromptText = BuiltinPrompts.CoreSystemPromptDefault;
+
+    /// <summary>
+    /// Живой предпросмотр системного блока «Доступные инструменты» (2.77.0,
+    /// IMG 5): строится тем же BuddyCapabilityPromptBuilder и по тем же
+    /// каталогу/политике, что и реальный промпт основного чата; дополнение
+    /// пользователя (ToolsPromptAddendum) показываем следом, как оно поедет
+    /// в запрос. Каталога ещё нет (раннее окно) — честная пометка вместо текста.
+    /// </summary>
+    private void RefreshToolsPromptPreview()
     {
-        SummaryPromptBox.Text = FileTranscriptionWindow.DefaultSummaryPrompt;
+        try
+        {
+            var catalog = App.Current.BuddyToolCatalog;
+            var policy = App.Current.BuddyToolPolicyProvider;
+            // Дополнение читаем из поля, а не из сохранённого конфига — превью
+            // живо реагирует на правку сразу при уходе фокуса, до Save.
+            ToolsPromptPreview.Text = catalog == null || policy == null
+                ? App.TT("L_SetPt_ToolsPreviewUnavailable", "Каталог инструментов ещё не инициализирован — предпросмотр появится после запуска Buddy.")
+                : BrainstormBuddy.Tools.BuddyCapabilityPromptBuilder.Build(
+                    catalog, policy,
+                    BrainstormBuddy.Tools.BuddyToolActor.MainLlm,
+                    BrainstormBuddy.Tools.BuddyToolScope.Full)
+                  + (ToolsPromptAddendumBox.Text is { Length: > 0 } addendum
+                      ? "\n\n" + addendum : "");
+        }
+        catch (Exception ex)
+        {
+            ToolsPromptPreview.Text = ex.Message;
+        }
     }
+
+    /// <summary>Предпросмотр блока инструментов перечитываем при уходе фокуса
+    /// с поля дополнения — текст дополнения виден в превью до Save.</summary>
+    private void OnToolsPromptAddendumLostFocus(object sender, RoutedEventArgs e)
+        => RefreshToolsPromptPreview();
 
     private void OnToggleApiKeyVisibility(object sender, RoutedEventArgs e)
         => SetApiKeyVisible(!_apiKeyVisible);
@@ -510,6 +607,8 @@ public partial class SettingsWindow : Window
         ModelsStatusText.Visibility = Visibility.Visible;
         try
         {
+            var providerId = ChatProviderSwitcher.EffectiveProviderId(_vm.Config.Api);
+            var endpoint = ChatProviderSwitcher.EffectiveBaseUrl(_vm.Config.Api);
             var models = await _vm.ApiClient.GetModelsAsync();
             if (models.Count == 0)
             {
@@ -517,6 +616,7 @@ public partial class SettingsWindow : Window
                 ModelsStatusText.SetResourceReference(ForegroundProperty, "WarnBrush");
                 return;
             }
+            if (!RememberModelCatalog(providerId, endpoint, models)) return;
             var current = _vm.ChatModel;
             // Текущий ID обязан быть в списке: иначе после смены ItemsSource SelectedItem = null,
             // WPF сбрасывает Text редактируемого комбо и биндинг затирает сохранённый ChatModel.
@@ -537,10 +637,14 @@ public partial class SettingsWindow : Window
             var caps = App.Current.ImageCapabilities;
             if (caps != null)
             {
-                var key = Core.Images.ImageCapabilityService.KeyFor(App.Current.Config.Api);
+                var key = ImageCapabilityService.KeyFor(_vm.Config.Api);
                 _ = Task.Run(async () =>
                 {
-                    try { await caps.RefreshCatalogAsync(key, force: true, CancellationToken.None); }
+                    try
+                    {
+                        await caps.RefreshCatalogAsync(key, force: true, CancellationToken.None);
+                        await Dispatcher.InvokeAsync(RefreshImageSupportStatus);
+                    }
                     catch (Exception ex2) { App.Current.Logger.Warn($"image-capability catalog: {ex2.Message}", "UI"); }
                 });
             }
@@ -554,59 +658,170 @@ public partial class SettingsWindow : Window
         finally { FetchModelsBtn.IsEnabled = true; }
     }
 
-    // ── Поддержка изображений выбранной моделью (image-chat, спека §8) ─────
+    // ── «Найти локальные» + чипы настроенных провайдеров ─────────────────────
 
-    /// <summary>Кэшированный статус под выбранной моделью; без обращения к сети.</summary>
-    private void RefreshImageSupportStatus()
+    // Чип панели «Настроенные профили»: Id для выбора в комбо + готовая подпись.
+    private sealed class SavedProviderRow
     {
-        var flow = App.Current.ChatImages;
-        if (flow == null)
-        {
-            ImageSupportText.Text = (string)FindResource("L_ImgSupport_Unknown");
-            ProbeImageSupportBtn.IsEnabled = false;
-            return;
-        }
-        ProbeImageSupportBtn.IsEnabled = true;
-        var info = flow.GetSupportInfo();
-        var key = info.State switch
-        {
-            Core.Images.ImageSupportState.Supported => "L_ImgSupport_Supported",
-            Core.Images.ImageSupportState.Unsupported => "L_ImgSupport_Unsupported",
-            _ => "L_ImgSupport_Unknown",
-        };
-        var src = info.Source switch
-        {
-            Core.Images.ImageSupportSource.ProviderCatalog => "L_ImgSupport_Catalog",
-            Core.Images.ImageSupportSource.ExplicitProbe => "L_ImgSupport_Probe",
-            Core.Images.ImageSupportSource.ApiRefusal => "L_ImgSupport_Confirmed",
-            _ => null,
-        };
-        ImageSupportText.Text = src == null
-            ? (string)FindResource(key)
-            : $"{(string)FindResource(key)} ({(string)FindResource(src)})";
+        public string Id { get; set; } = "";
+        public string Label { get; set; } = "";
+        public bool IsActive { get; set; }
     }
 
-    /// <summary>Ручной probe по кнопке: синтетическая картинка, отдельный запрос.</summary>
-    private async void OnProbeImageSupport(object sender, RoutedEventArgs e)
+    // Кнопка сканирования активна только на локальном эндпоинте (loopback/LAN):
+    // для остальных LocalModelDiscovery отказывает до первого сетевого обращения.
+    private void UpdateLocalScanButton()
     {
-        var flow = App.Current.ChatImages;
-        if (flow == null) return;
-        ProbeImageSupportBtn.IsEnabled = false;
-        ImageSupportText.Text = (string)FindResource("L_ImgProbing");
+        var profile = LlmProviderCombo.SelectedItem as LlmProviderProfile;
+        var endpoint = !string.IsNullOrWhiteSpace(_vm.BaseUrl) ? _vm.BaseUrl : profile?.BaseUrl;
+        LocalModelsScanBtn.IsEnabled = LocalModelDiscovery.IsLocalEndpoint(endpoint);
+    }
+
+    // GET {endpoint}{ModelsPath} по клику юзера. Сканируется ЭФФЕКТИВНЫЙ адрес из
+    // поля BaseUrl (юзер мог поправить URL вручную): при расхождении с профилем
+    // берём клон профиля с подменённым BaseUrl — реестр/конфиг не трогаем.
+    private async void OnScanLocalModels(object sender, RoutedEventArgs e)
+    {
+        if (LlmProviderCombo.SelectedItem is not LlmProviderProfile profile) return;
+        var api = _vm.Config.Api;
+        var endpoint = !string.IsNullOrWhiteSpace(_vm.BaseUrl) ? _vm.BaseUrl : profile.BaseUrl;
+        if (!LocalModelDiscovery.IsLocalEndpoint(endpoint))
+        {
+            ModelsStatusText.Text = (string)FindResource("L_Set_ModelsNotLocal");
+            ModelsStatusText.SetResourceReference(ForegroundProperty, "WarnBrush");
+            ModelsStatusText.Visibility = Visibility.Visible;
+            return;
+        }
+        var probe = ChatProviderSwitcher.SameEndpoint(endpoint, profile.BaseUrl)
+            ? profile : CloneWithBaseUrl(profile, endpoint);
+        // Ключ — только тот, что сохранён под этот эндпоинт, либо активный из
+        // поля ключа (та же экспозиция, что у OnFetchModels).
+        var key = ChatProviderSwitcher.DiscoveryKey(api, profile) ?? _vm.ApiKey;
+
+        LocalModelsScanBtn.IsEnabled = false;
+        ModelsStatusText.Text = (string)FindResource("L_Set_ModelsLoading");
+        ModelsStatusText.SetResourceReference(ForegroundProperty, "TextMutedBrush");
+        ModelsStatusText.ToolTip = null;
+        ModelsStatusText.Visibility = Visibility.Visible;
         try
         {
-            await flow.ProbeImageSupportAsync();
+            var res = await LocalModelDiscovery.FetchAsync(probe, key);
+            if (!res.Ok)
+            {
+                ModelsStatusText.Text = (string)FindResource("L_Set_ModelsUnavailable");
+                ModelsStatusText.ToolTip = res.Error;
+                ModelsStatusText.SetResourceReference(ForegroundProperty, "WarnBrush");
+                App.Current.Logger.Warn($"Settings: local model scan failed — {res.Error}", "UI");
+                return;
+            }
+            if (!RememberModelCatalog(profile.Id, endpoint, res.Models)) return;
+            var current = _vm.ChatModel;
+            // Текущий ID обязан остаться в списке — та же страховка, что в OnFetchModels.
+            ChatModelCombo.ItemsSource = SettingsViewModel.ModelItemsWithCurrent(res.Models, current);
+            if (ChatModelCombo.Text != current)
+                ChatModelCombo.SetCurrentValue(System.Windows.Controls.ComboBox.TextProperty, current);
+            if (!string.IsNullOrWhiteSpace(current))
+                ChatModelCombo.SelectedItem = current;
+            ModelsStatusText.Text = string.Format((string)FindResource("L_Set_ModelsCountFmt"), res.Models.Count);
+            ModelsStatusText.SetResourceReference(ForegroundProperty, "AccentBrush");
+            App.Current.Logger.Info($"Settings: local scan found {res.Models.Count} models", "UI");
         }
         catch (Exception ex)
         {
-            App.Current.Logger.Warn($"Settings: image probe failed: {ex.Message}", "UI");
+            ModelsStatusText.Text = (string)FindResource("L_Set_ModelsUnavailable");
+            ModelsStatusText.ToolTip = ex.Message;
+            ModelsStatusText.SetResourceReference(ForegroundProperty, "WarnBrush");
+            App.Current.Logger.Error("Settings: local model scan threw", ex, "UI");
         }
-        finally
+        finally { UpdateLocalScanButton(); }
+    }
+
+    private bool RememberModelCatalog(string providerId, string endpoint, IReadOnlyList<string> models)
+    {
+        var api = _vm.Config.Api;
+        if (providerId != ChatProviderSwitcher.EffectiveProviderId(api) ||
+            !ChatProviderSwitcher.SameEndpoint(endpoint, ChatProviderSwitcher.EffectiveBaseUrl(api))) return false;
+        ChatProviderSwitcher.StashCurrent(api);
+        ChatProviderSwitcher.FindState(api, providerId)!.CatalogModels = models.ToList();
+        return true;
+    }
+
+    private static LlmProviderProfile CloneWithBaseUrl(LlmProviderProfile p, string baseUrl)
+    {
+        var clone = p.Clone();
+        clone.BaseUrl = baseUrl;
+        return clone;
+    }
+
+    // Клик по чипу = обычный выбор провайдера в комбо: stash уходящего и restore
+    // выбранного уже делает ApplyProviderSelection — дублировать не нужно.
+    private void OnSavedProviderChipClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.DataContext is SavedProviderRow row
+            && !string.IsNullOrWhiteSpace(row.Id))
+            LlmProviderCombo.SelectedValue = row.Id;
+    }
+
+    // Чип виден, когда у провайдера есть сохранённое состояние с ключом/refresh-
+    // токеном, либо локальный эндпоинт (локальный сервер работает и без ключа);
+    // активный показываем всегда — юзер видит, «где он сейчас».
+    private void RefreshSavedProviders()
+    {
+        var api = _vm.Config.Api;
+        var activeId = ChatProviderSwitcher.EffectiveProviderId(api);
+        var rows = new List<SavedProviderRow>();
+        foreach (var p in _vm.LlmProviders)
         {
-            RefreshImageSupportStatus();
-            ProbeImageSupportBtn.IsEnabled = true;
+            var st = ChatProviderSwitcher.FindState(api, p.Id);
+            bool isActive = string.Equals(activeId, p.Id, StringComparison.OrdinalIgnoreCase);
+            bool local = LocalModelDiscovery.IsLocalEndpoint(
+                !string.IsNullOrWhiteSpace(st?.Endpoint) ? st!.Endpoint : p.BaseUrl);
+            bool configured = st != null
+                && (!string.IsNullOrEmpty(st.ApiKey)
+                    || !string.IsNullOrEmpty(st.CodexRefreshToken)
+                    || local);
+            if (!configured && !isActive) continue;
+            // У активного показываем живую модель из поля, у прочих — сохранённую.
+            var model = isActive ? _vm.ChatModel
+                : (!string.IsNullOrWhiteSpace(st?.ChatModel) ? st!.ChatModel
+                    : (p.ModelPresets.Count > 0 ? p.ModelPresets[0] : ""));
+            rows.Add(new SavedProviderRow
+            {
+                Id = p.Id,
+                Label = string.IsNullOrWhiteSpace(model) ? p.Name : $"{p.Name} · {model}",
+                IsActive = isActive
+            });
+        }
+        SavedProvidersItems.ItemsSource = rows;
+        SavedProvidersPanel.Visibility = rows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    // ── Поддержка изображений выбранной моделью (image-chat, спека §8) ─────
+
+    /// <summary>Кэшированный статус под выбранной моделью; без обращения к сети.</summary>
+    internal void RefreshImageSupportStatus()
+    {
+        var caps = App.Current.ImageCapabilities;
+        ProbeImageSupportBtn.IsEnabled = caps != null && _imageProbeKey == null;
+        if (caps == null)
+        {
+            SetImageSupportStatus(UnknownImageSupport);
+            return;
+        }
+        var key = ImageCapabilityService.KeyFor(_vm.Config.Api);
+        if (_imageProbeKey == key)
+        {
+            ImageSupportText.SetResourceReference(TextBlock.TextProperty, "L_ImgProbing");
+            ImageSupportText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        }
+        else
+        {
+            SetImageSupportStatus(caps.GetCached(key));
         }
     }
+
+    /// <summary>Ручной probe по кнопке: синтетическая картинка, отдельный запрос.</summary>
+    private async void OnProbeImageSupport(object sender, RoutedEventArgs e) => await RunImageProbeAsync();
 
     // Локальный статус сохранения рядом с кнопкой: «Сохранено» — 3 с и авто-скрытие,
     // ошибки и персистентные подсказки («нажмите Сохранить») висят до следующей записи.
@@ -634,6 +849,7 @@ public partial class SettingsWindow : Window
     private void OnSave(object sender, RoutedEventArgs e)
     {
         App.Current.Logger.Info($"Settings: Save clicked", "UI");
+        if (!TryReadXmlStockDraft(out var xmlStock)) return;
         // «Динамик (loopback)» живёт в code-behind (комбо без биндинга): устройство → его Id,
         // «По умолчанию» (строка [0]) → пустая строка = системный дефолт + автоследование.
         // Рестарт захвата при смене Id делает AudioEngine.UpdateConfig (через ApplyLiveConfigChanges).
@@ -652,13 +868,27 @@ public partial class SettingsWindow : Window
         _vm.Config.Ui.StealthProcessName = stealthAlias; // нормализовано (trim, без «.exe»)
 
         if (!SaveVoiceTabToConfig()) return;
+        if (!_vm.ApplyPresetNameDraft())
+        {
+            ShowSaveStatus(SaveFlash, (string)FindResource("L_Set_PresetNameConflict"), "ErrorBrush", autoHide: false);
+            return;
+        }
+        if (!ConfirmXmlStockConsents(xmlStock)) return;
 
         // Два отдельных контракта: запись файла и применение. У каждого — свой
         // текст в статус-строке: «не записано» ≠ «записано, но не применено».
         try
         {
+            // Снимок активного провайдера в ProviderStates — то же, что stash при
+            // переключении: иначе сохранённые поля и ProviderStates разъезжаются.
+            ChatProviderSwitcher.StashCurrent(_vm.Config.Api);
             var loader = new ConfigLoader(App.Current.ConfigPath, App.Current.Logger);
-            loader.Save(_vm.Config);
+            loader.SaveFileRootEdits(_vm.Config, _originalFileRoots, BuddyFileRootsBox.Items.Cast<string>().ToArray(),
+                allowAllMainChatTools: BuddyAllowAllMainChatToolsCheck.IsChecked, xmlStock: xmlStock);
+            XmlStockSettingsSaved();
+            _originalFileRoots = _vm.Config.BuddyTools.FileRoots.ToArray();
+            BuddyFileRootsBox.Items.Clear();
+            foreach (var root in _originalFileRoots) BuddyFileRootsBox.Items.Add(root);
         }
         catch (Exception ex)
         {
@@ -679,6 +909,10 @@ public partial class SettingsWindow : Window
             ShowSaveStatus(SaveFlash, string.Format(partialFmt, ex.Message), "WarnBrush", autoHide: false);
             return;
         }
+        RefreshSavedProviders(); // stash выше мог создать первую запись провайдера
+        // 2.77.0 (IMG 5): предпросмотр блока инструментов перечитываем и на
+        // сохранении — разрешения/дополнение могли измениться.
+        RefreshToolsPromptPreview();
         ShowSaveStatus(SaveFlash,
             TryFindResource("L_Set_SavedFlash") as string ?? "Сохранено",
             "AccentBrush", autoHide: true);
@@ -805,13 +1039,10 @@ public partial class SettingsWindow : Window
     private void OnNewEmptyPrompt(object sender, RoutedEventArgs e)
     {
         var name = (string)FindResource("L_Set_PresetNewName") + DateTime.Now.ToString("HH:mm");
-        var newPreset = new NamedPrompt { Name = name, Content = string.Empty };
-        _vm.SystemPromptPresets.Add(newPreset);
-        _vm.Config.Advanced.SystemPromptPresets.Add(newPreset);
-        _vm.SelectedSystemPromptPreset = newPreset;
+        _vm.CreateEmptyPreset(name);
         PresetNameBox.Focus();
         PresetNameBox.SelectAll();
-        App.Current.Logger.Info($"Settings: created new empty prompt preset '{name}'", "UI");
+        App.Current.Logger.Info($"Settings: created new empty prompt preset '{_vm.SelectedSystemPromptPreset?.Name}'", "UI");
     }
 
     protected override void OnClosed(EventArgs e)
@@ -989,32 +1220,22 @@ public partial class SettingsWindow : Window
     // SettingsCatalog; вспышка рисуется вокруг КОНКРЕТНОГО контрола записи.
     public void HighlightSection(string? target)
     {
-        FrameworkElement? el = null;
-        var entry = SettingsCatalog.Resolve(target);
-        if (entry != null)
-        {
-            el = FindName(entry.ControlName) as FrameworkElement;
-            // "voice": у локального транспорта ws-поля нет — подсвечиваем
-            // ближайший видимый контрол (комбо транспорта).
-            if (el == null && entry.Id == "voice.baseurl" && IsVoiceLocalTransportSelected)
-                el = VoiceTransportCombo;
-        }
-        if (el == null)
-        {
-            // Совместимость для прямых вызовов старых ключей вне каталога.
-            el = target switch
-            {
-                "voice" => IsVoiceLocalTransportSelected ? VoiceTransportCombo : (FrameworkElement)VoiceBaseUrlBox,
-                "overlay" => OverlaySection,
-                _ => SttEngineCombo,
-            };
-        }
-        if (el == null) return;
-        RevealSetting(el);
+        if (SettingsCatalog.Resolve(target) is { } entry) RevealSetting(entry);
     }
 
-    private void RevealSetting(FrameworkElement target)
+    private void RevealSetting(SettingsCatalogEntry entry)
     {
+        int generation = ++_settingsNavigationGeneration;
+        _settingsSearchDebounce?.Stop();
+        ClearSettingsSearchResults();
+        var alternateName = SettingsCatalog.AlternateControl(entry.ControlName);
+        if ((FindName(entry.ControlName) as FrameworkElement ??
+             (alternateName == null ? null : FindName(alternateName) as FrameworkElement)) is not { } target)
+        {
+            ShowSettingsNavigationNotice("L_SetNav_Unavailable");
+            return;
+        }
+
         SelectTabContaining(target);
         // Раскрываем Expander'ы-предки: контент свёрнутого Expander'а есть в
         // логическом, но не в визуальном дереве — BringIntoView/вспышка
@@ -1026,12 +1247,46 @@ public partial class SettingsWindow : Window
             if (d is Expander { IsExpanded: false } ex)
                 ex.IsExpanded = true;
         }
-        UpdateLayout();
-        // дать вкладке раскрыться после смены, затем подсветить
+        // Выбранная вкладка и её шаблоны должны появиться до проверки видимости.
         Dispatcher.BeginInvoke(new Action(() =>
         {
+            if (generation != _settingsNavigationGeneration || !IsVisible) return;
             try
             {
+                if (!target.IsVisible && alternateName != null && FindName(alternateName) is FrameworkElement { IsVisible: true } alternate)
+                    target = alternate;
+
+                if (!target.IsVisible || !target.IsEnabled)
+                {
+                    string hint = "L_SetNav_Unavailable";
+                    for (DependencyObject? d = target; d != null;
+                         d = LogicalTreeHelper.GetParent(d) ?? VisualTreeHelper.GetParent(d))
+                    {
+                        if (d is not FrameworkElement element || (element.IsVisible && element.IsEnabled)
+                            || SettingsCatalog.UnavailableSetting(element.Name) is not { } rule
+                            || FindName(rule.Control) is not FrameworkElement { IsVisible: true } prerequisite)
+                            continue;
+
+                        hint = rule.Hint;
+                        // Disabled but visible controls still get their own highlight (e.g. RMS).
+                        if (!target.IsVisible) target = prerequisite;
+                        break;
+                    }
+                    ShowSettingsNavigationNotice(hint);
+                    if (!target.IsVisible) return;
+                }
+                else if (target.ActualHeight == 0 && SettingsCatalog.EmptyCollectionAnchor(target.Name) is { } groupName
+                    && FindName(groupName) is FrameworkElement { IsVisible: true } group)
+                {
+                    target = group;
+                    ShowSettingsNavigationNotice("L_SetNav_ListEmpty");
+                }
+                else if (entry.DescriptionKey == "L_SetNav_RepeatedEditor")
+                {
+                    ShowSettingsNavigationNotice(entry.DescriptionKey);
+                }
+
+                UpdateLayout();
                 target.BringIntoView();
                 UpdateLayout();
                 // BringIntoView оставляет поле у края viewport и обрезает рамку.
@@ -1079,7 +1334,7 @@ public partial class SettingsWindow : Window
     }
 
     // Золотая рамка-мигание вокруг контрола: 3 пульса, потом исчезает.
-    private void FlashElement(FrameworkElement target)
+    internal static void FlashElement(FrameworkElement target)
     {
         var layer = AdornerLayer.GetAdornerLayer(target);
         if (layer == null)
@@ -1263,11 +1518,18 @@ public partial class SettingsWindow : Window
         // Биндинг уже записал profile.Id в _vm.ProviderId -> источник истины по смене
         // провайдера это _appliedProviderId, а не _vm.ProviderId (иначе изменение не видно).
         bool providerChanged = _appliedProviderId != profile.Id;
+        // Состояние (ключ/модель/effort) уходящего провайдера — до перезаписи полей.
+        // Id берём из _appliedProviderId: биндинг уже переписал _vm.ProviderId.
+        if (providerChanged && !string.IsNullOrEmpty(_appliedProviderId))
+            _vm.StashActiveProviderState(_appliedProviderId);
         _appliedProviderId = profile.Id;
         if (providerChanged) _vm.ProviderId = profile.Id;
         if (!string.IsNullOrWhiteSpace(profile.BaseUrl) &&
             (providerChanged || string.IsNullOrWhiteSpace(_vm.BaseUrl)))
             _vm.BaseUrl = profile.BaseUrl;
+        else if (providerChanged && string.IsNullOrWhiteSpace(profile.BaseUrl)
+                 && ChatProviderSwitcher.FindState(_vm.Config.Api, profile.Id) is { Endpoint.Length: > 0 } savedEp)
+            _vm.BaseUrl = savedEp.Endpoint; // как SwitchTo: адрес из сохранённого состояния
 
         // Модель провайдера ≠ модель другого провайдера — при СМЕНЕ провайдера не оставляем
         // «чужой» ID («not a valid model ID», реальный кейс с OpenRouter). Без смены провайдера
@@ -1306,6 +1568,19 @@ public partial class SettingsWindow : Window
             }
         }
 
+        // Сохранённые ключ/модель/effort выбранного провайдера — ПОСЛЕ пресет-фолбэка,
+        // иначе presets[0] затёр бы сохранённую вне списка модель. Ключ возвращается
+        // только при совпадающем эндпоинте (никакого переноса ключа на чужой адрес).
+        if (providerChanged)
+        {
+            _vm.RestoreProviderState(profile);
+            var rm = _vm.ChatModel ?? "";
+            ChatModelCombo.ItemsSource = SettingsViewModel.ModelItemsWithCurrent(profile.ModelPresets, rm);
+            if (ChatModelCombo.Text != rm)
+                ChatModelCombo.SetCurrentValue(System.Windows.Controls.ComboBox.TextProperty, rm);
+            SyncApiKeyFields(); // PasswordBox без биндинга — пушим ключ вручную
+        }
+
         // Заметка о приватности профиля (например, «запросы идут через шлюз opencode.ai»).
         // Заметка о приватности профиля: встроенные берём из ресурсов по Id (EN-совместимо),
         // кастомные — текстовое поле провайдера.
@@ -1337,6 +1612,10 @@ public partial class SettingsWindow : Window
         // Статус поддержки изображений зависит от (profile, endpoint, model, auth) —
         // ключ сменился вместе с применённым профилем, перечитываем кэш без сети.
         RefreshImageSupportStatus();
+        // Чипы настроенных провайдеров (stash только что записал уходящего) и
+        // доступность локального сканирования зависят от применённого профиля.
+        RefreshSavedProviders();
+        UpdateLocalScanButton();
     }
 
     // Ключ ресурса заметки о приватности для встроенного провайдера; кастом — текст профиля.
@@ -1450,6 +1729,7 @@ public partial class SettingsWindow : Window
         HideProviderEditor();
         LlmProviderCombo.SelectedIndex = 0;
         App.Current.Logger.Info($"Settings: deleted custom provider '{profile.Id}'", "UI");
+        RefreshSavedProviders();
     }
 
     // Панель редактирования custom-профиля.
@@ -1942,6 +2222,9 @@ public partial class SettingsWindow : Window
         // Вкладка лениво обновляется при каждом открытии — подхватываем встречи,
         // записанные с момента последнего просмотра.
         if (!ReferenceEquals(e.Source, SettingsTabs)) return;
+        UpdateResourceMonitor();
+        if (IsLoaded && SettingsTabs.SelectedItem == ApiTab) RefreshImageSupportStatus();
+        if (IsLoaded && e.RemovedItems.Contains(PromptsTab)) _vm.CommitNewPresetName();
         if (SettingsTabs.SelectedItem == HistoryTab) RefreshMeetingList();
         if (SettingsTabs.SelectedItem == MemoryTab) RefreshMemoryTab();
         if (SettingsTabs.SelectedItem == ScreenOcrTab) PopulateScreenOcrMonitors();
@@ -1956,6 +2239,10 @@ public partial class SettingsWindow : Window
             Dispatcher.BeginInvoke(new Action(() => ScrollSettingsTabIntoView(tab)),
                 System.Windows.Threading.DispatcherPriority.Background);
     }
+
+    private void UpdateResourceMonitor() => ResourceMonitor?.SetSampling(
+        IsVisible && WindowState != WindowState.Minimized && TaskManagerTab.IsSelected && !App.Current.IsShuttingDown
+            ? App.Current : null);
 
     private void ScrollSettingsTabIntoView(TabItem tab)
     {
@@ -2307,6 +2594,7 @@ public partial class SettingsWindow : Window
         try
         {
             store.UpsertProject(new MemoryProject { Name = name.Trim() });
+            _ = App.Current.RefreshOverlaySpaceStateAsync();
             RefreshMemoryProjects(store);
             UpdateMemoryStats(store);
         }
@@ -2332,6 +2620,7 @@ public partial class SettingsWindow : Window
             if (p == null) return;
             p.Name = name.Trim();
             store.UpsertProject(p);
+            _ = App.Current.RefreshOverlaySpaceStateAsync();
             RefreshMemoryProjects(store);
             UpdateMemoryStats(store);
         }
@@ -2355,6 +2644,7 @@ public partial class SettingsWindow : Window
         {
             store.DeleteProject(opt.Id.Value);
             if (_vm.MemoryActiveProjectId == opt.Id) _vm.MemoryActiveProjectId = null;
+            _ = App.Current.RefreshOverlaySpaceStateAsync();
             RefreshMemoryProjects(store);
             UpdateMemoryStats(store);
         }

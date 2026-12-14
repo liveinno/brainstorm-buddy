@@ -294,39 +294,112 @@
             <StackPanel Grid.Row="0">
                 <ProgressBar x:Name="RunProgress" Height="8" Minimum="0" Maximum="100" Value="0"
                              AutomationProperties.AutomationId="IW_Progress"/>
-                <TextBlock x:Name="RunStage" Text="Подготовка…" Margin="0,8,0,2"
-                           Foreground="{DynamicResource TextBrush}"
-                           AutomationProperties.AutomationId="IW_RunStage"/>
+                <DockPanel Margin="0,8,0,2">
+                    <TextBlock x:Name="RunElapsed" DockPanel.Dock="Right" Text=""
+                               Foreground="{DynamicResource TextDimBrush}" FontSize="12"
+                               AutomationProperties.AutomationId="IW_Elapsed"/>
+                    <TextBlock x:Name="RunStage" Text="Подготовка…"
+                               Foreground="{DynamicResource TextBrush}"
+                               AutomationProperties.AutomationId="IW_RunStage"/>
+                </DockPanel>
             </StackPanel>
             <Border Grid.Row="1" Background="{DynamicResource PanelBrush}"
                     BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
                     CornerRadius="8" Padding="8">
                 <Grid>
                     <Grid.RowDefinitions>
-                        <RowDefinition Height="*"/>
+                        <RowDefinition x:Name="LogRow" Height="*" MinHeight="80"/>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition x:Name="DetailRow" Height="Auto"/>
                     </Grid.RowDefinitions>
-                    <ListBox x:Name="RunLog" Background="Transparent" BorderThickness="0"
+                    <ListBox x:Name="RunLog" Grid.Row="0" Background="Transparent" BorderThickness="0"
                              FontFamily="{DynamicResource MonoFont}" FontSize="12"
                              AutomationProperties.AutomationId="IW_RunLog"/>
-                    <Border x:Name="PlaybookPanel" Grid.Row="1" Visibility="Collapsed"
-                            BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0"
-                            Padding="0,8,0,0" Margin="0,8,0,0">
-                        <StackPanel>
-                            <TextBlock Text="Предложенное дополнение к Playbook (применится только по кнопке ниже):"
-                                       Style="{StaticResource LabelText}"
-                                       Foreground="{DynamicResource TextBrightBrush}"/>
-                            <TextBox x:Name="PlaybookPreview" IsReadOnly="True" TextWrapping="Wrap"
-                                     AcceptsReturn="True" VerticalScrollBarVisibility="Auto"
-                                     MaxHeight="140" Margin="0,6,0,6"
-                                     Style="{StaticResource InputText}" FontFamily="{DynamicResource MonoFont}"
-                                     AutomationProperties.AutomationId="IW_PlaybookPreview"/>
-                            <Button x:Name="ApplyPlaybookBtn" Style="{StaticResource PrimaryButton}"
-                                    Content="Применить в Playbook пространства" HorizontalAlignment="Left"
-                                    Padding="14,4" Click="OnApplyPlaybook"
-                                    AutomationProperties.AutomationId="IW_ApplyPlaybook"/>
-                        </StackPanel>
-                    </Border>
+                    <GridSplitter x:Name="DetailSplitter" Grid.Row="1" Height="5"
+                                  HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                                  Background="{DynamicResource BorderBrush}"
+                                  Visibility="Collapsed"
+                                  AutomationProperties.AutomationId="IW_DetailSplitter"/>
+                    <Grid x:Name="DetailHost" Grid.Row="2">
+                        <!-- Режим фактов: извлечённые факты с исходом по каждому. -->
+                        <Border x:Name="FactsPanel" Visibility="Collapsed"
+                                BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0"
+                                Padding="0,8,0,0" Margin="0,4,0,0"
+                                AutomationProperties.AutomationId="IW_FactsPanel">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="*"/>
+                                </Grid.RowDefinitions>
+                                <TextBlock x:Name="FactsHeader" Grid.Row="0"
+                                           Style="{StaticResource LabelText}"
+                                           Foreground="{DynamicResource TextBrightBrush}"/>
+                                <Grid Grid.Row="1" Margin="0,4,0,0">
+                                    <ListBox x:Name="FactsList" Background="Transparent" BorderThickness="0"
+                                             FontSize="12"
+                                             AutomationProperties.AutomationId="IW_FactsList">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <StackPanel Margin="0,4,0,2">
+                                                    <TextBlock Text="{Binding Header}"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="{DynamicResource TextBrightBrush}"/>
+                                                    <ItemsControl ItemsSource="{Binding Facts}"
+                                                                  Margin="12,2,0,0">
+                                                        <ItemsControl.ItemTemplate>
+                                                            <DataTemplate>
+                                                                <DockPanel Margin="0,1">
+                                                                    <TextBlock DockPanel.Dock="Left"
+                                                                               Text="{Binding Glyph}"
+                                                                               Width="16"
+                                                                               FontFamily="{DynamicResource MonoFont}"
+                                                                               Foreground="{Binding GlyphBrush}"/>
+                                                                    <TextBlock Text="{Binding Text}"
+                                                                               TextWrapping="Wrap"
+                                                                               Foreground="{DynamicResource TextBrush}"/>
+                                                                </DockPanel>
+                                                            </DataTemplate>
+                                                        </ItemsControl.ItemTemplate>
+                                                    </ItemsControl>
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                    <TextBlock x:Name="FactsEmpty" TextWrapping="Wrap"
+                                               Foreground="{DynamicResource TextMutedBrush}"
+                                               AutomationProperties.AutomationId="IW_FactsEmpty"/>
+                                </Grid>
+                            </Grid>
+                        </Border>
+                        <!-- Режим Playbook: редактируемое многострочное превью
+                             (MultilineInputText — InputText фиксирует Height=36). -->
+                        <Border x:Name="PlaybookPanel" Visibility="Collapsed"
+                                BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0"
+                                Padding="0,8,0,0" Margin="0,4,0,0">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="*"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <TextBlock x:Name="PlaybookHeader" Grid.Row="0"
+                                           Style="{StaticResource LabelText}"
+                                           Foreground="{DynamicResource TextBrightBrush}"
+                                           TextWrapping="Wrap"/>
+                                <TextBox x:Name="PlaybookPreview" Grid.Row="1"
+                                         Style="{StaticResource MultilineInputText}"
+                                         FontFamily="{DynamicResource MonoFont}" FontSize="12"
+                                         MinHeight="110" Margin="0,6,0,6"
+                                         AutomationProperties.AutomationId="IW_PlaybookPreview"/>
+                                <Button x:Name="ApplyPlaybookBtn" Grid.Row="2"
+                                        Style="{StaticResource PrimaryButton}"
+                                        Content="Применить в Playbook пространства"
+                                        HorizontalAlignment="Left"
+                                        Padding="14,4" Click="OnApplyPlaybook"
+                                        AutomationProperties.AutomationId="IW_ApplyPlaybook"/>
+                            </Grid>
+                        </Border>
+                    </Grid>
                 </Grid>
             </Border>
             <StackPanel Grid.Row="2" Margin="0,10,0,0">

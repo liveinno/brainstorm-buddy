@@ -17,8 +17,10 @@ public sealed class DocReadTool : BuddyToolBase
         IFileTextReader? fileReader = null,
         FileRootsGuard? roots = null) : base(
         "doc.read", "doc_read",
-        "Read an attached document or a file inside configured file roots " +
-        "(PDF/DOCX/XLSX/PPTX/TXT/MD; PNG/JPG/WEBP via OCR) by document id or path. " +
+        "Read an attached document or a file (PDF/DOCX/XLSX/PPTX/TXT/MD; " +
+        "PNG/JPG/WEBP via OCR) by document id or path. Path inside configured " +
+        "file roots or the space workspace; outside roots the owner may grant " +
+        "it once or always-for-folder via the consent card. " +
         "PDF: text layer first, pages without it go through local OCR. " +
         "Returns extracted text and a source reference.",
         BuddyToolGroup.Documents, BuddyToolRisk.Low,
@@ -50,24 +52,31 @@ public sealed class DocReadTool : BuddyToolBase
             return Fail("doc-read-failed", ex.Message);
         }
 
-        // Вложение не нашлось — пробуем как путь файла из разрешённых корней
-        // (Documents-scope НЕ должен открывать файлы: без LocalFiles — отказ).
+        // Вложение не нашлось — пробуем как путь файла: штатный roots/workspace-
+        // гард, а вне корней — ленивая карточка согласия владельца (BB-2.62,
+        // Read). Documents-scope НЕ должен открывать файлы: без LocalFiles —
+        // отказ.
         if (content == null && _fileReader != null && _roots != null &&
             context.Scope.Allows(BuddyToolGroup.LocalFiles))
         {
-            if (!_roots.TryResolve(doc.Trim(), out var path, out var deny))
+            var res = await FileAccessConsent.TryResolveAsync(_roots, context,
+                doc, BuddyFileConsentOperation.Read,
+                Descriptor.StableId, ct).ConfigureAwait(false);
+            if (!res.Ok)
             {
-                // Похоже на путь, но вне корней — честный отказ; голый id —
+                // Похоже на путь, но вне разрешённого — честный отказ; голый id —
                 // обычный doc-not-found ниже.
                 if (LooksLikePath(doc.Trim()))
-                    return SafetyDenied("path-outside-roots", deny);
-            }
-            else if (!File.Exists(path))
-            {
-                return Fail("doc-not-found", "File does not exist: " + path);
+                    return SafetyDenied("path-outside-roots", res.DenyReason,
+                        FileRootsSettingsTarget);
             }
             else
             {
+                var path = res.Path;
+                if (!File.Exists(path))
+                {
+                    return Fail("doc-not-found", "File does not exist: " + path);
+                }
                 var fileRes = await _fileReader.ReadAsync(path, ct).ConfigureAwait(false);
                 if (fileRes.Content == null)
                     return Fail(fileRes.Error ?? "doc-read-failed",

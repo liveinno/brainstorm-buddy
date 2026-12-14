@@ -16,6 +16,10 @@ public abstract class OsAccessToolBase : BuddyToolBase
     /// <summary>Настройка SettingsCatalog, снимающая OS-gate (тумблер «Команды ОС»).</summary>
     internal const string OsCommandsSettingsTarget = "voice.oscommands";
 
+    /// <summary>Настройка SettingsCatalog глобального allowlist команд
+    /// (точная ссылка для отказа «команда вне списка»).</summary>
+    internal const string OsCommandAllowlistSettingsTarget = "voice.oscommandallowlist";
+
     protected OsAccessToolBase(
         Func<bool>? enabled, string stableId, string name, string description,
         BuddyToolRisk risk, JsonObject schema, bool requiresConfirmation = false)
@@ -71,8 +75,8 @@ public sealed class AppLaunchTool : OsAccessToolBase
                 "Exact app id from app_search (AppUserModelID, exe path, or virtual app id). Launched verbatim."),
             ["path"] = Prop("string", "Executable or document path (or a command resolvable by the shell)."),
             ["name"] = Prop("string", "Installed app name to resolve via the inventory (use app_search first)."),
-            ["args"] = Prop("string", "Optional command-line arguments (only for path launches)."),
-            ["working_dir"] = Prop("string", "Optional working directory; must be inside file roots when set. Only for path launches."),
+            ["args"] = Prop("string", "For a browser launch pass one http(s) URL. Use app_id=browser if the user named no browser: Chrome, then Firefox, then Edge. An explicit browser is never substituted. To read or interact with tabs use the permitted browser tools."),
+            ["working_dir"] = Prop("string", "Optional working directory; must be inside file roots or owner-consented when set. Only for path launches."),
             ["wait_for_exit"] = Prop("boolean", "Wait for process exit and capture output (default false). Only for path launches."),
         }))
     {
@@ -99,6 +103,17 @@ public sealed class AppLaunchTool : OsAccessToolBase
         {
             if (!string.IsNullOrWhiteSpace(path))
                 return InvalidArgs("path cannot be combined with app_id/name");
+            if (BrowserAppNavigation.TryParse(arguments, out var browser, out var url))
+            {
+                if (WebSearch.BuddySearchRouting.ReservedApi(url!)) return SafetyDenied("search-api-route", "Use the XMLStock search tool, not a raw API URL.");
+                var exe = BrowserAppNavigation.InstalledExecutable(browser!);
+                if (exe == null) return UnavailableResult("Requested browser executable not found. No other browser was opened.");
+                var opened = await _launcher.LaunchAsync(exe, url!.AbsoluteUri, workingDir: null, waitForExit: false, ct).ConfigureAwait(false);
+                return opened.Error != null ? Fail("launch-failed", opened.Error) : BuddyToolResult.Success(new JsonObject
+                {
+                    ["launched_app_id"] = appId ?? name, ["browser"] = Path.GetFileNameWithoutExtension(exe), ["url"] = url.AbsoluteUri, ["via"] = "browser-url"
+                });
+            }
             return await LaunchInstalledAsync(
                 appId, name, GetString(arguments, "args"), context, ct).ConfigureAwait(false);
         }
@@ -106,12 +121,17 @@ public sealed class AppLaunchTool : OsAccessToolBase
 
         string? workDir = null;
         var workDirArg = GetString(arguments, "working_dir");
-        if (!string.IsNullOrWhiteSpace(workDirArg))
+        if (arguments.TryGetProperty("working_dir", out _))
         {
-            if (!_roots.TryResolve(workDirArg, out var resolved, out var deny))
-                return SafetyDenied("path-outside-roots", "working_dir: " + deny,
+            // BB-2.62: вне корней — карточка согласия владельца (Open).
+            var res = await FileAccessConsent.TryResolveAsync(_roots, context,
+                workDirArg, BuddyFileConsentOperation.Open,
+                Descriptor.StableId, ct, directoryOperand: true).ConfigureAwait(false);
+            if (!res.Ok)
+                return SafetyDenied("path-outside-roots", "working_dir: " + res.DenyReason,
                     OsAccessToolBase.FileRootsSettingsTarget);
-            workDir = resolved;
+            workDir = res.Path;
+            if (!Directory.Exists(workDir)) return InvalidArgs("working_dir does not exist: " + workDir);
         }
 
         try
@@ -528,9 +548,10 @@ public sealed class ExplorerOpenTool : OsAccessToolBase
 
     public ExplorerOpenTool(IBuddyFileShell shell, FileRootsGuard roots, Func<bool>? osEnabled = null) : base(
         osEnabled, "explorer.open", "explorer_open",
-        "Open a file or folder inside configured file roots in Windows Explorer.",
+        "Open a file or folder in Windows Explorer. Path inside configured file roots " +
+        "or the space workspace; outside roots the owner may grant it via the consent card.",
         BuddyToolRisk.Low,
-        Schema(new JsonObject { ["path"] = Prop("string", "Path inside allowed roots.") }, "path"))
+        Schema(new JsonObject { ["path"] = Prop("string", "Path inside allowed roots (or owner-consented).") }, "path"))
     {
         _shell = shell;
         _roots = roots;
@@ -539,9 +560,14 @@ public sealed class ExplorerOpenTool : OsAccessToolBase
     public override async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments, BuddyToolContext context, CancellationToken ct)
     {
-        if (!_roots.TryResolve(GetString(arguments, "path"), out var path, out var deny))
-            return SafetyDenied("path-outside-roots", deny,
+        // BB-2.62: вне корней — ленивая карточка согласия (операция Open).
+        var res = await FileAccessConsent.TryResolveAsync(_roots, context,
+            GetString(arguments, "path"), BuddyFileConsentOperation.Open,
+            Descriptor.StableId, ct).ConfigureAwait(false);
+        if (!res.Ok)
+            return SafetyDenied("path-outside-roots", res.DenyReason,
                 OsAccessToolBase.FileRootsSettingsTarget);
+        var path = res.Path;
         try
         {
             await _shell.OpenInExplorerAsync(path, ct).ConfigureAwait(false);
@@ -758,8 +784,7 @@ public sealed class OsCommandTool : OsAccessToolBase
         "output-limit setting with a truncated flag), exit code, duration_ms, " +
         "timed_out. Timeout defaults to the configured cap (0 = unlimited); on " +
         "timeout the whole process tree is killed. Default working directory is " +
-        "the active space workspace (explicit working_dir must be inside file " +
-        "roots or the workspace). A global command allowlist and per-space " +
+        "roots, the workspace, or an owner-consented folder). A global command allowlist and per-space " +
         "allowed_commands may restrict commands. Marked requires-confirmation " +
         "(card under AskEach; AllowAll executes directly).",
         BuddyToolRisk.High,
@@ -768,7 +793,7 @@ public sealed class OsCommandTool : OsAccessToolBase
             ["command"] = Prop("string", "Executable or shell command file name."),
             ["args"] = Prop("string", "Command-line arguments."),
             ["working_dir"] = Prop("string",
-                "Working directory; must be inside file roots or the space workspace. " +
+                "Working directory; must be inside file roots, the space workspace, or owner-consented. " +
                 "Defaults to the active space workspace when configured."),
             ["timeout_seconds"] = Prop("integer",
                 "Timeout in seconds (defaults to the configured cap; 0 = unlimited). " +
@@ -794,17 +819,19 @@ public sealed class OsCommandTool : OsAccessToolBase
 
         // Глобальный allowlist (настройка OsCommandAllowlist) — сужает поверх
         // пространственного: при активном списке команда вне его — чистый отказ,
-        // если диспетчер не выдал подтверждение (ApprovalConfirmed).
+        // если диспетчер не выдал подтверждение (ApprovalConfirmed). Ссылка —
+        // на сам редактор списка, а не на тумблер OS-команд.
         var globalAllowed = _getCommandAllowlist?.Invoke();
         if (globalAllowed != null && globalAllowed.Count > 0
             && !SpaceToolPolicy.CommandAllowed(globalAllowed, command, args)
             && context?.ApprovalConfirmed != true)
         {
             return SafetyDenied("command-not-allowed",
-                "Команда не входит в глобальный список разрешённых команд (OsCommandAllowlist) и требует подтверждения пользователя.",
-                OsAccessToolBase.OsCommandsSettingsTarget);
+                "Команда не входит в глобальный список разрешённых команд (OsCommandAllowlist) " +
+                "и требует подтверждения пользователя. Одноразовое «Разрешить» не добавляет " +
+                "её в список — постоянное разрешение правится в настройке.",
+                OsAccessToolBase.OsCommandAllowlistSettingsTarget);
         }
-
         // Защита вглубь: при активном списке allowed_commands неразрешённая команда —
         // чистый отказ, если диспетчер не выдал подтверждение (ApprovalConfirmed).
         var spaceSpec = SpaceToolPolicy.Parse(context?.SpaceToolAllowlistJson);
@@ -813,27 +840,33 @@ public sealed class OsCommandTool : OsAccessToolBase
             && context?.ApprovalConfirmed != true)
         {
             return SafetyDenied("command-not-allowed",
-                "Команда не входит в allowed_commands активного пространства и требует подтверждения пользователя.");
+                "Команда не входит в allowed_commands активного пространства и требует " +
+                "подтверждения пользователя. Список правится в настройках пространства.",
+                BuddyPermissionSettingsTarget.ForSpace(context?.PolicySpaceId));
         }
 
-        // working_dir: явный — только внутри roots/WorkspacePath; иначе — WorkspacePath.
+        // working_dir: явный — roots/WorkspacePath либо разово/постоянно
+        // согласованная владельцем папка (BB-2.62, Open); иначе — WorkspacePath.
         string? workDir = null;
         var workDirArg = GetString(arguments, "working_dir");
-        if (!string.IsNullOrWhiteSpace(workDirArg))
+        if (arguments.TryGetProperty("working_dir", out _))
         {
-            if (!SpaceToolPolicy.TryResolveWithWorkspace(_roots, workDirArg,
-                    context?.SpaceWorkspacePath, out var resolved, out var deny))
-                return SafetyDenied("path-outside-roots", "working_dir: " + deny,
+            var res = await FileAccessConsent.TryResolveAsync(_roots, context,
+                workDirArg, BuddyFileConsentOperation.Open,
+                Descriptor.StableId, ct, directoryOperand: true).ConfigureAwait(false);
+            if (!res.Ok)
+                return SafetyDenied("path-outside-roots", "working_dir: " + res.DenyReason,
                     OsAccessToolBase.FileRootsSettingsTarget);
-            workDir = resolved;
+            workDir = res.Path;
             if (!Directory.Exists(workDir))
                 return InvalidArgs("working_dir does not exist: " + workDir);
         }
-        else
+        else if (!string.IsNullOrEmpty(context?.SpaceWorkspacePath))
         {
-            var ws = SpaceToolPolicy.NormalizeWorkspacePath(context?.SpaceWorkspacePath);
-            if (ws != null && Directory.Exists(ws))
-                workDir = ws;
+            workDir = SpaceToolPolicy.NormalizeWorkspacePath(context.SpaceWorkspacePath);
+            if (workDir == null || !Directory.Exists(workDir))
+                return SafetyDenied("path-outside-roots", "The space workspace is unsafe or unavailable.",
+                    OsAccessToolBase.FileRootsSettingsTarget);
         }
 
         // Таймаут: аргумент опускается до настроенного кепа; кеп 0 — без лимита.

@@ -39,7 +39,10 @@ public sealed record McpToolCallResult(
     bool IsError,
     long DurationMs,
     /// <summary>Картинки, приложенные инструментом (file.view_image → vision).</summary>
-    IReadOnlyList<ChatImagePayload>? Images = null);
+    IReadOnlyList<ChatImagePayload>? Images = null)
+{
+    public string? SettingsTarget { get; init; }
+}
 
 /// <summary>Прогресс из progress-уведомлений MCP-сервера (done/total могут отсутствовать).</summary>
 public readonly record struct McpToolProgress(double? Done, double? Total, string? Message);

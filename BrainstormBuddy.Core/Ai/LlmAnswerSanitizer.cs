@@ -68,6 +68,8 @@ public static class LlmAnswerSanitizer
     // страхуемся от ложного среза.
     private const int MinTailLength = 10;
 
+    internal static bool StartsWithReasoning(string text) => s_cotPreambleStart.IsMatch(text);
+
     /// <summary>debug — опциональный лог при срабатывании CoT-среза (диагностика).</summary>
     public static string? Sanitize(string? text, Action<string>? debug = null)
     {

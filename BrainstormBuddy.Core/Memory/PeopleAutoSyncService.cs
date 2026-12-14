@@ -73,6 +73,11 @@ public sealed class PeopleAutoSyncService
         "document", "settings", "config", "model", "test", "error", "release",
         "commit", "memory", "notes", "segment", "reply", "answer", "question",
         "summary", "protocol", "forwarded", "attachment",
+        // Спикер-метки каналов и самого ассистента/владельца — не люди
+        // («[Omni · Вы]», «Динамик», «Микрофон», «screen», диаризация «Speaker N»).
+        "вы", "мы", "ты", "omni", "buddy", "screen", "ocr", "tg",
+        "speaker", "спикер", "динамик", "микрофон", "канал", "эхо", "голос",
+        "человек", "кто", "никто",
         "суббота", "воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница",
         "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
         "сентября", "октября", "ноября", "декабря",
@@ -92,7 +97,7 @@ public sealed class PeopleAutoSyncService
     // ставят заголовок секции как «имя» («Решение Yesenia Romanova», «Прошлые
     // партнёры: …», «Доходы: 400»). Срезаются ТОЛЬКО с краёв кандидата —
     // внутреннее имя сохраняется, а чистый заголовок отбрасывается целиком.
-    // Это НЕ стоп-слова: имя «Азат Доходов» не пострадает.
+    // Это НЕ стоп-слова: имя «Иван Иванов» не пострадает.
     private static readonly HashSet<string> LabelWords = new(StringComparer.OrdinalIgnoreCase)
     {
         "доходы", "расходы", "крупные", "крупный", "обновлённые", "обновленные",
@@ -104,8 +109,20 @@ public sealed class PeopleAutoSyncService
         "взносы", "условия", "сроки", "риски", "выводы", "контакты", "задачи",
         "задача", "финансы", "карьера", "образование", "навыки", "история",
         "опыт", "детали", "подробности", "выплаты", "выплата",
+        // Метки метаданных «[Входящий файл]»/import-SourceQuote: строки
+        // «Тип:/Файл:/Путь:/Дата:/Размер:/Длительность:/Источник:/Диалог:» —
+        // HeaderPerson ловил метку как имя (карточки «Тип», «Размер», «Дата»).
+        "тип", "путь", "дата", "размер", "длительность", "источник", "диалог",
+        "отправитель", "автор", "метка", "тег", "название", "имя файла",
+        "входящий", "входящие", "вложение", "вложения",
+        // Склонения метаданных-меток: «Тип файла» → срез до «файла» — тоже мусор.
+        "файла", "файлы", "типа", "пути", "даты", "размера", "длительности",
+        "источника", "диалога", "рождения",
         "income", "expenses", "major", "updated", "accepted", "previous",
         "regular", "key", "insight", "decision", "partners", "partner",
+        "type", "size", "path", "date", "duration", "source", "dialog",
+        "conversation", "sender", "author", "label", "tag", "filename",
+        "metadata", "incoming", "attachments",
         "goal", "goals", "plan", "stage", "section", "budget", "estimate",
         "payments", "terms", "deadlines", "risks", "conclusions", "contacts",
         "tasks", "details", "experience", "education", "skills",
@@ -419,7 +436,7 @@ public sealed class PeopleAutoSyncService
         var stripped = PersonNameNormalizer.StripVerbTail(name);
         if (stripped != null) name = stripped;
         // Ярлыки секций только с краёв: «Прошлые партнёры» исчезает целиком,
-        // «Решение Yesenia Romanova» отдаёт чистое имя, «Азат» не страдает.
+        // «Решение Yesenia Romanova» отдаёт чистое имя, «Иван» не страдает.
         name = StripLabelAffixes(name);
         if (name.Length == 0) return null;
         if (name.Length > 50) return null;
@@ -452,7 +469,7 @@ public sealed class PeopleAutoSyncService
     /// (<see cref="LabelWords"/>): «Решение Yesenia Romanova» -&gt;
     /// «Yesenia Romanova», «Доходы» -&gt; «». Стоп-слова/роли/цифры не трогает —
     /// их решают проверки <see cref="Canonicalize"/>; имя из обычных слов
-    /// («Азат Доходов») не страдает — срез идёт только по ярлыкам.</summary>
+    /// («Иван Иванов») не страдает — срез идёт только по ярлыкам.</summary>
     private static string StripLabelAffixes(string name)
     {
         var words = name.Split(' ', StringSplitOptions.RemoveEmptyEntries);

@@ -7,11 +7,13 @@ using BrainstormBuddy.Transcription;
 namespace BrainstormBuddy.Tools.Impl;
 
 /// <summary>Поиск фактов долговременной памяти (явный поиск, не legacy-авто-recall).</summary>
-public sealed class MemorySearchTool : BuddyToolBase
+public sealed class MemorySearchTool : BuddyToolBase, IBuddySwitchableTool
 {
     private readonly IBuddyMemoryAdapter _memory;
+    private readonly Func<bool>? _enabled;
+    public bool IsEnabledNow => _enabled?.Invoke() != false;
 
-    public MemorySearchTool(IBuddyMemoryAdapter memory) : base(
+    public MemorySearchTool(IBuddyMemoryAdapter memory, Func<bool>? enabled = null) : base(
         "memory.search", "memory_search",
         "Search Buddy long-term memory: people cards, facts, meetings, agreements. " +
         "MANDATORY first step for any user question about a person, past conversation, " +
@@ -29,11 +31,12 @@ public sealed class MemorySearchTool : BuddyToolBase
             ["scope"] = Prop("string", "active (default): current sphere, general facts and people; all: non-isolated spheres; global: general facts only."),
             ["person"] = Prop("string", "Optional person name. Filters facts by the linked person without creating a card."),
         }, "query"))
-        => _memory = memory;
+        => (_memory, _enabled) = (memory, enabled);
 
     public override async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments, BuddyToolContext context, CancellationToken ct)
     {
+        if (!IsEnabledNow) return Fail("memory-read-disabled", "Fact reading is disabled for this thread.");
         var query = GetString(arguments, "query");
         if (string.IsNullOrWhiteSpace(query))
             return InvalidArgs("query is required");
@@ -171,12 +174,14 @@ public sealed class MemorySaveTool : BuddyToolBase
 /// MeetingSearchService.SearchDetailedAsync — сервис остаётся единственным
 /// владельцем индекса, инструмент лишь маппит аргументы.
 /// </summary>
-public sealed class MeetingSearchTool : BuddyToolBase
+public sealed class MeetingSearchTool : BuddyToolBase, IBuddySwitchableTool
 {
     private readonly Func<string, MeetingSearchOptions?, CancellationToken, Task<MeetingSearchResult>> _search;
+    private readonly Func<bool>? _enabled;
+    public bool IsEnabledNow => _enabled?.Invoke() != false;
 
     public MeetingSearchTool(
-        Func<string, MeetingSearchOptions?, CancellationToken, Task<MeetingSearchResult>> search) : base(
+        Func<string, MeetingSearchOptions?, CancellationToken, Task<MeetingSearchResult>> search, Func<bool>? enabled = null) : base(
         "meeting.search", "meeting_search",
         "Search past meeting transcripts. Returns transcript snippets with meeting date/speaker and source refs.",
         BuddyToolGroup.MemoryMeetings, BuddyToolRisk.Low,
@@ -186,12 +191,14 @@ public sealed class MeetingSearchTool : BuddyToolBase
             ["max_results"] = Prop("integer", "Max snippets to return (default 10, max 60)."),
             ["date_from"] = Prop("string", "Optional YYYY-MM-DD lower bound for meeting date."),
             ["date_to"] = Prop("string", "Optional YYYY-MM-DD upper bound for meeting date."),
+            ["space"] = Prop("string", "Limit search to one space: 'active' (current space + General chat), 'all' (every non-isolated space), 'global' (General chat only) or an exact space/project name or id."),
         }, "query"))
-        => _search = search;
+        => (_search, _enabled) = (search, enabled);
 
     public override async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments, BuddyToolContext context, CancellationToken ct)
     {
+        if (!IsEnabledNow) return Fail("meeting-search-disabled", "Past-meeting search is disabled.");
         var query = GetString(arguments, "query") ?? "";
         var maxResults = Math.Clamp(GetInt(arguments, "max_results") ?? 10, 1, 60);
 
@@ -213,6 +220,8 @@ public sealed class MeetingSearchTool : BuddyToolBase
             DateFrom = from,
             DateTo = to,
             IncludeMeetingsInRange = from != null || to != null,
+            SpaceFilter = GetString(arguments, "space")?.Trim() is { Length: > 0 } space
+                ? space : null,
         };
 
         MeetingSearchResult result;
@@ -253,11 +262,13 @@ public sealed class MeetingSearchTool : BuddyToolBase
 /// Чтение исходного текста факта памяти по MemoryItem.Id: документ-вложение,
 /// сегмент встречи либо сам content + provenance. Разрешение — в адаптере.
 /// </summary>
-public sealed class MemorySourceReadTool : BuddyToolBase
+public sealed class MemorySourceReadTool : BuddyToolBase, IBuddySwitchableTool
 {
     private readonly IBuddyMemoryAdapter _memory;
+    private readonly Func<bool>? _enabled;
+    public bool IsEnabledNow => _enabled?.Invoke() != false;
 
-    public MemorySourceReadTool(IBuddyMemoryAdapter memory) : base(
+    public MemorySourceReadTool(IBuddyMemoryAdapter memory, Func<bool>? enabled = null) : base(
         "memory.source_read", "memory_source_read",
         "Read the original source text of a memory item by its id (attachment document, meeting segment or the fact itself with provenance).",
         BuddyToolGroup.MemoryMeetings, BuddyToolRisk.Low,
@@ -265,11 +276,12 @@ public sealed class MemorySourceReadTool : BuddyToolBase
         {
             ["id"] = Prop("integer", "Memory item id (from memory_search results)."),
         }, "id"))
-        => _memory = memory;
+        => (_memory, _enabled) = (memory, enabled);
 
     public override async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments, BuddyToolContext context, CancellationToken ct)
     {
+        if (!IsEnabledNow) return Fail("memory-read-disabled", "Fact reading is disabled for this thread.");
         var id = GetInt(arguments, "id");
         if (id is null or <= 0)
             return InvalidArgs("id is required");

@@ -43,16 +43,19 @@ public sealed class VoiceStartupMemoryPackBuilder : IVoiceStartupMemoryPackBuild
     /// открытая) встреча: её саммари в стартовый контекст не нужно.
     /// Никогда не бросает: ошибки SQLite → пустой пакет + warn в лог.
     /// </summary>
-    public VoiceStartupMemoryPack Build(long? excludeCurrentMeetingId = null)
+    public VoiceStartupMemoryPack Build(long? excludeCurrentMeetingId = null) =>
+        Build(excludeCurrentMeetingId, readThreadFacts: true, readMeetings: true);
+
+    public VoiceStartupMemoryPack Build(long? excludeCurrentMeetingId, bool readThreadFacts, bool readMeetings)
     {
         try
         {
             var cfg = _cfgSource();
-            if (!cfg.LoadStartupMemory)
+            if (!cfg.LoadStartupMemory || (!readThreadFacts && !readMeetings))
                 return Empty();
 
-            var factsCount = Math.Clamp(cfg.StartupMemoryFactsCount, 0, 50);
-            var meetingsCount = Math.Clamp(cfg.StartupRecentMeetingsCount, 0, 20);
+            var factsCount = readThreadFacts ? Math.Clamp(cfg.StartupMemoryFactsCount, 0, 50) : 0;
+            var meetingsCount = readMeetings ? Math.Clamp(cfg.StartupRecentMeetingsCount, 0, 20) : 0;
 
             var projectId = _getActiveProjectId?.Invoke();
             var visibleItems = factsCount == 0
@@ -62,7 +65,9 @@ public sealed class VoiceStartupMemoryPackBuilder : IVoiceStartupMemoryPackBuild
             if (factsCount > 0 && projectId is { } pid)
                 visibleItems.AddRange(_store.ListItems(MemoryScopeType.Project, pid,
                     MemoryItemStatus.Active, factsCount));
-            var selectedItems = visibleItems.OrderByDescending(i => i.UpdatedAtUtc)
+            var selectedItems = visibleItems.Count == 0 ? visibleItems : visibleItems
+                .Where(MemoryFactVisibility.ForTurn(_store, projectId))
+                .OrderByDescending(i => i.UpdatedAtUtc).ThenByDescending(i => i.Id)
                 .Take(factsCount).ToList();
             var facts = selectedItems.Select(i => new VoiceStartupFactEntry(
                 i.Id, i.Type.ToString(), i.Content, i.UpdatedAtUtc)).ToList();
@@ -83,17 +88,18 @@ public sealed class VoiceStartupMemoryPackBuilder : IVoiceStartupMemoryPackBuild
             List<string> people = new();
             try
             {
-                people = _store.ListPeople()
-                    .Where(p => personIds.Contains(p.Id))
-                    .Select(p => p.Name)
-                    .Where(n => !string.IsNullOrWhiteSpace(n))
-                    .Take(30)
-                    .ToList();
+                if (personIds.Count > 0)
+                    people = _store.ListPeople()
+                        .Where(p => personIds.Contains(p.Id))
+                        .Select(p => p.Name)
+                        .Where(n => !string.IsNullOrWhiteSpace(n))
+                        .Take(30)
+                        .ToList();
             }
             catch (Exception ex) { _log?.Debug($"people list failed: {ex.Message}", LogCategory); }
 
-            var pending = FindPendingSummaryMeeting(excludeCurrentMeetingId, projectId);
-            var block = FormatBlock(facts, meetings, people, pending);
+            var pending = meetingsCount > 0 ? FindPendingSummaryMeeting(excludeCurrentMeetingId, projectId) : null;
+            var block = FormatBlock(facts, meetings, people, pending, readThreadFacts);
 
             return new VoiceStartupMemoryPack(
                 facts, meetings, pending,
@@ -157,7 +163,7 @@ public sealed class VoiceStartupMemoryPackBuilder : IVoiceStartupMemoryPackBuild
 
     /// <summary>Markdown-блок для контекста Omni: факты + люди + последние встречи.</summary>
     private static string FormatBlock(List<VoiceStartupFactEntry> facts,
-        List<VoiceStartupMeetingEntry> meetings, List<string> people, long? pendingMeetingId)
+        List<VoiceStartupMeetingEntry> meetings, List<string> people, long? pendingMeetingId, bool readThreadFacts)
     {
         var sb = new StringBuilder(2048);
         sb.AppendLine("<voice_startup_memory>");
@@ -194,12 +200,12 @@ public sealed class VoiceStartupMemoryPackBuilder : IVoiceStartupMemoryPackBuild
         // BB-085: жёсткое правило — вопрос о человеке/событии/договорённости
         // всегда сначала в memory_search, имена не выдумывать и не подменять
         // на похожие слова.
-        sb.AppendLine("## Правило памяти");
-        sb.AppendLine("На ЛЮБОЙ вопрос пользователя о человеке, прошлом разговоре, " +
-            "событии, договорённости или личном факте СНАЧАЛА вызови memory_search " +
-            "(подойдёт имя как услышано, любой падеж/алфавит). НЕ выдумывай ответ и " +
-            "НЕ подменяй имя похожим словом. Если первый поиск " +
-            "пуст — повтори с другим написанием/алфавитом или scope=\"all\".");
+        if (readThreadFacts)
+        {
+            sb.AppendLine("## Правило памяти");
+            sb.AppendLine("На вопрос о сохранённом факте сначала вызови memory_search. " +
+                "Не выдумывай имена. Если поиск пуст, проверь другое написание.");
+        }
         sb.Append("</voice_startup_memory>");
         return sb.ToString();
     }

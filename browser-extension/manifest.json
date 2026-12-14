@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "BrainstormBuddy Relay",
-  "version": "2.49.0",
+  "version": "2.76.0",
   "description": "Lets BrainstormBuddy control this browser: open/tabs/snapshot/screenshot/act/close via local relay (127.0.0.1:8765+).",
   "background": { "service_worker": "background.js" },
   "permissions": ["tabs", "scripting", "alarms"],

@@ -1,4 +1,5 @@
 using BrainstormBuddy.Ai;
+using BrainstormBuddy.Services;
 
 namespace BrainstormBuddy.Stt;
 
@@ -55,6 +56,7 @@ public sealed class NativeGigaamV3SttService : IGigaamSttEngine
     /// <summary>16кГц mono float → текст (чаккинг длинных записей, как у v2).</summary>
     public string TranscribeSamples(float[] samples, CancellationToken ct = default)
     {
+        using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Stt, samples.LongLength * sizeof(float));
         int sr = MelFrontend.SampleRate;
         int maxLen = _chunkSec * sr;
         if (samples.Length <= maxLen)
@@ -85,6 +87,7 @@ public sealed class NativeGigaamV3SttService : IGigaamSttEngine
     /// </summary>
     public TimedTranscript? TranscribeTimed(float[] samples, CancellationToken ct = default)
     {
+        using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Stt, samples.LongLength * sizeof(float));
         int sr = MelFrontend.SampleRate;
         int maxLen = _chunkSec * sr;
         if (samples.Length <= maxLen)

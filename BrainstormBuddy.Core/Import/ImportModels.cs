@@ -125,6 +125,8 @@ public sealed class ImportPreviewItem : INotifyPropertyChanged
         }
     }
 
+    /// <summary>Заголовок диалога для строки превью.</summary>
+    public string Title => Conversation.Title;
     /// <summary>Имя источника для колонки превью.</summary>
     public string SourceLabel => Conversation.Provider;
 
@@ -148,16 +150,89 @@ public sealed class ImportPreviewItem : INotifyPropertyChanged
 
 /// <summary>Точка прогресса импорта (IProgress&lt;ImportProgress&gt;).</summary>
 public sealed record ImportProgress(
-    /// <summary>Стадия: "scan" | "import" | "facts" | "playbook" | "done" | "error".</summary>
+    /// <summary>Стадия: "import" | "facts" | "playbook" | "item" | "done" | "error".
+    /// "item" — завершённый диалог, детали в <see cref="Item"/>.</summary>
     string Stage,
-    /// <summary>Текущая позиция (1..Total).</summary>
+    /// <summary>Завершённых диалогов (0..Total). На старте диалога — ещё без него
+    /// (pos-1): бар показывает только реально завершённую работу.</summary>
     int Current,
     /// <summary>Всего элементов.</summary>
     int Total,
-    /// <summary>Краткое описание текущей работы.</summary>
+    /// <summary>Краткое описание текущей работы (локализовано через UiText).</summary>
     string Message,
     /// <summary>Внешний id текущего диалога (null между элементами).</summary>
-    string? ExternalId = null);
+    string? ExternalId = null,
+    /// <summary>true — активная операция с неизвестной длительностью (запрос к LLM,
+    /// ленивая загрузка реплик); UI показывает индетерминированный бар и игнорирует
+    /// Current/Total до следующего детерминированного отчёта.</summary>
+    bool Indeterminate = false,
+    /// <summary>Итог обработанного диалога — только при Stage="item".</summary>
+    ImportItemReport? Item = null);
+
+/// <summary>Исход обработки одного диалога (этап "item" прогресса).</summary>
+public enum ImportItemStatus
+{
+    /// <summary>Тред создан (и в режиме фактов — экстракция отработала).</summary>
+    Imported,
+    /// <summary>Пропущен: external_id уже в индексе дедупа.</summary>
+    Duplicate,
+    /// <summary>Пропущен: 0 реплик после парсинга/загрузки.</summary>
+    Empty,
+    /// <summary>Диалог не импортирован — ошибка обработки.</summary>
+    Error,
+    /// <summary>Прогон остановлен, пока диалог был в работе.</summary>
+    Canceled
+}
+
+/// <summary>Исход одного извлечённого факта (режим MemoryFacts).</summary>
+public enum ImportFactStatus
+{
+    /// <summary>Записан в память.</summary>
+    Saved,
+    /// <summary>Отброшен дедупликацией по нормализованному тексту в рамках сферы.</summary>
+    Duplicate,
+    /// <summary>Отклонён: после нормализации короче 4 символов.</summary>
+    Invalid,
+    /// <summary>Не сохранён: хранилище вернуло ошибку.</summary>
+    StorageError
+}
+
+/// <summary>Один факт диалога с исходом сохранения (UI-отчёт шага 3 мастера).
+/// Предназначен только для показа в окне: в логи/файлы факты не пишутся.</summary>
+public sealed record ImportFactReport(
+    /// <summary>Текст факта (как вернул экстрактор).</summary>
+    string Content,
+    /// <summary>Тип факта из экстрактора (decision|preference|…).</summary>
+    string Type,
+    /// <summary>Итог сохранения.</summary>
+    ImportFactStatus Status,
+    /// <summary>Ошибка хранилища — только при StorageError.</summary>
+    string? Error = null);
+
+/// <summary>Сводка по одному обработанному диалогу (этап "item" прогресса).</summary>
+public sealed record ImportItemReport(
+    /// <summary>External id диалога.</summary>
+    string ExternalId,
+    /// <summary>Заголовок диалога.</summary>
+    string Title,
+    /// <summary>Итог диалога.</summary>
+    ImportItemStatus Status,
+    /// <summary>Сохранено фактов (режим MemoryFacts).</summary>
+    int FactsSaved = 0,
+    /// <summary>Фактов-дубликатов по содержимому.</summary>
+    int FactsDuplicates = 0,
+    /// <summary>Отклонено невалидных фактов.</summary>
+    int FactsInvalid = 0,
+    /// <summary>Фактов не сохранено из-за ошибок хранилища.</summary>
+    int FactsStorageErrors = 0,
+    /// <summary>Факты диалога с исходами (null — режим без фактов либо список пуст).</summary>
+    IReadOnlyList<ImportFactReport>? Facts = null,
+    /// <summary>Ошибка: диалог Error — причина; Imported — неудача экстракции
+    /// при сохранённом треде (частичная неудача).</summary>
+    string? Error = null,
+    /// <summary>true — диалог учтён в образце стиля (PlaybookStyle): тред и
+    /// факты не создавались, «сохранён» — неверная формулировка.</summary>
+    bool PlaybookSampled = false);
 
 /// <summary>Итог прогона импорта.</summary>
 public sealed class ImportResult
@@ -172,6 +247,13 @@ public sealed class ImportResult
     public int FactsSaved { get; set; }
     /// <summary>Пропущено фактов-дубликатов по содержимому (режим MemoryFacts).</summary>
     public int FactsDuplicates { get; set; }
+    /// <summary>Отклонено невалидных фактов (режим MemoryFacts).</summary>
+    public int FactsInvalid { get; set; }
+    /// <summary>Фактов не сохранено из-за ошибок хранилища (режим MemoryFacts).</summary>
+    public int FactsStorageErrors { get; set; }
+    /// <summary>Поэлементный отчёт: итог каждого диалога и его фактов
+    /// (для UI и тестов; в логи не пишется).</summary>
+    public List<ImportItemReport> ItemReports { get; } = new();
     /// <summary>Ошибок по диалогам (продолжали дальше — они в Errors).</summary>
     public int Errors { get; set; }
     /// <summary>Импорт остановлен пользователем до конца списка.</summary>

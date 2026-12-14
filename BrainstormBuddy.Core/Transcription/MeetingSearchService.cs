@@ -63,7 +63,7 @@ public sealed class MeetingSearchHit
 }
 
 /// <summary>Параметры поиска: глубина сканирования и размер выдачи.</summary>
-public sealed class MeetingSearchOptions
+public sealed record MeetingSearchOptions
 {
     /// <summary>Сколько последних встреч сканировать (свежие сверху). 0 или меньше — все, без скрытого лимита.</summary>
     public int MaxMeetings { get; init; } = 0;
@@ -73,6 +73,8 @@ public sealed class MeetingSearchOptions
     public int MaxHitsPerMeeting { get; init; } = 5;
     /// <summary>Встреча-исключение (текущая — её реплики уже в хвосте чата).</summary>
     public string? ExcludeMeetingId { get; init; }
+    /// <summary>Immutable caller scope for this search. Null for the unscoped journal UI.</summary>
+    public Func<string, bool>? IncludesMeeting { get; init; }
     /// <summary>Символов в сниппете вокруг первого совпадения.</summary>
     public int SnippetChars { get; init; } = 160;
     /// <summary>Векторная ветка E5 (смысловой поиск для перефразированных вопросов).
@@ -92,6 +94,20 @@ public sealed class MeetingSearchOptions
     /// были, но точных слов не нашлось».</summary>
     public bool IncludeMeetingsInRange { get; init; }
 
+    /// <summary>Ограничение поиска сферой (BB-2.77): "all" (все НЕИЗОЛИРОВАННЫЕ
+    /// сферы и Общий чат; своя изолированная сфера видима себе), "global"
+    /// (Общий чат — треды без проекта и журналы без привязки), "active"
+    /// (сфера <see cref="ActiveProjectId"/>/треда <see cref="ExcludeMeetingId"/>
+    /// плюс Общий чат — как настройка «Область поиска») либо точное имя/id
+    /// сферы или проекта из memory.db. Неизвестное имя → пустая выдача, а не
+    /// молчаливый поиск по всем сферам.</summary>
+    public string? SpaceFilter { get; init; }
+    /// <summary>Проект сферы, в которой стоит вызывающий (тред запроса):
+    /// якорь <see cref="SpaceFilter"/>="active" и «своей» изолированной сферы
+    /// в "all". null/не задан — "active" резолвится по треду
+    /// <see cref="ExcludeMeetingId"/>; тред без привязки — Общий чат.</summary>
+    public long? ActiveProjectId { get; init; }
+
     /// <summary>Дата старта встречи в локальном часовом поясе (журналы могут
     /// хранить UTC, старые sidecar — Unspecified).</summary>
     public static DateOnly LocalDate(DateTime startedAt)
@@ -105,14 +121,8 @@ public sealed class MeetingSearchOptions
             && (DateTo == null || d <= DateTo.Value);
     }
 
-    public MeetingSearchOptions WithDate(DateOnly? from, DateOnly? to, bool includeInRange) => new()
+    public MeetingSearchOptions WithDate(DateOnly? from, DateOnly? to, bool includeInRange) => this with
     {
-        MaxMeetings = MaxMeetings,
-        MaxResults = MaxResults,
-        MaxHitsPerMeeting = MaxHitsPerMeeting,
-        ExcludeMeetingId = ExcludeMeetingId,
-        SnippetChars = SnippetChars,
-        IncludeSemantic = IncludeSemantic,
         KeepLexicalOnSemanticTimeout = KeepLexicalOnSemanticTimeout,
         DateFrom = from,
         DateTo = to,
@@ -365,6 +375,9 @@ public sealed class MeetingSearchService : IDisposable
         var opt = options ?? new MeetingSearchOptions();
         // [secret]/[screen] — метка канала, не содержание вопроса.
         query = QueryText.StripServiceMarkers(query ?? "");
+        // Фильтр сферы компонуется в IncludesMeeting один раз — все ветки
+        // (индекс, файловый скан, листинг периода) идут через общий фильтр.
+        opt = WithSpaceFilter(opt);
 
         // Дата в свободном вопросе («что обсуждали вчера», «22 октября») —
         // это фильтр встречи, а не термин внутри транскрипта. Явные DateFrom/
@@ -419,6 +432,10 @@ public sealed class MeetingSearchService : IDisposable
             }
         }
 
+        // Служебные строки журнала (коды останова, статистика цели, скопированные
+        // системные инструкции) — не реплики разговора; как хиты это шум.
+        hits = hits.Where(h => !IsServiceHit(h)).ToList();
+
         return new MeetingSearchResult
         {
             Hits = hits,
@@ -435,6 +452,186 @@ public sealed class MeetingSearchService : IDisposable
             DateFrom = opt.DateFrom,
             DateTo = opt.DateTo,
         };
+    }
+
+    // ---------------- фильтр сферы (BB-2.77) ----------------
+
+    private readonly object _memStoreGate = new();
+    private BrainstormBuddy.Memory.Storage.SqliteMemoryStore? _memStore;
+    private bool _memStoreTried;
+
+    /// <summary>memory.db рядом с meetings/ — ленивое read-соединение, только
+    /// для развёртки SpaceFilter в набор журналов (привязка тред→сфера живёт там).</summary>
+    private BrainstormBuddy.Memory.Storage.SqliteMemoryStore? MemoryStore()
+    {
+        lock (_memStoreGate)
+        {
+            if (_memStore != null || _memStoreTried) return _memStore;
+            try
+            {
+                var dbPath = Path.Combine(
+                    Path.GetDirectoryName(Path.GetFullPath(_store.Directory)) ?? ".", "memory.db");
+                // Файла ещё нет (память не поднята/выключена) — НЕ запоминаем
+                // промах: при следующем поиске пробуем снова. Tried ставится
+                // только на падении открытия — повторные попытки не спамят Warn.
+                if (!File.Exists(dbPath)) return null;
+                _memStore = new BrainstormBuddy.Memory.Storage.SqliteMemoryStore(dbPath, _log);
+            }
+            catch (Exception ex)
+            {
+                _memStoreTried = true;
+                _log?.Warn($"MeetingSearch: memory.db unavailable for space filter: {ex.Message}", LogCat);
+            }
+            return _memStore;
+        }
+    }
+
+    /// <summary>SpaceFilter → предикат по id журнала; null — фильтра нет.
+    /// Привязка встречи к сфере — MemoryMeeting.ProjectId по имени файла журнала;
+    /// журнал без записи в memory.db — «глобальный» (Общий чат). Изоляцию этот
+    /// фильтр не ослабляет: снаружи изолированной сферы её журналы отсекает
+    /// IncludesMeeting вызывающего; внутри — позволены только её журналы.</summary>
+    private Func<string, bool>? SpaceMeetingFilter(MeetingSearchOptions opt)
+    {
+        var filter = opt.SpaceFilter?.Trim();
+        if (string.IsNullOrEmpty(filter)) return null;
+        var store = MemoryStore();
+
+        // Сфера вызывающего: явный ActiveProjectId (App ставит по треду вызова),
+        // иначе проект треда ExcludeMeetingId; тред без привязки — Общий чат.
+        long? activePid = opt.ActiveProjectId;
+        if (activePid == null && store != null && opt.ExcludeMeetingId is { } cur)
+        {
+            var bound = store.ListMeetings(int.MaxValue).FirstOrDefault(m =>
+                string.Equals(Path.GetFileNameWithoutExtension(m.JournalPath ?? ""),
+                    cur, StringComparison.OrdinalIgnoreCase));
+            activePid = bound?.ProjectId;
+        }
+
+        if (filter.Equals("all", StringComparison.OrdinalIgnoreCase))
+        {
+            // Все неизолированные сферы + Общий чат + журналы без привязки;
+            // изолированные — только своя активная (как JournalFilter inside).
+            if (store == null) return null;
+            var isolated = store.ListProjects(includeArchived: true)
+                .Where(p => p.IsIsolated).Select(p => p.Id).ToHashSet();
+            if (isolated.Count == 0) return null;
+            var blocked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var m in store.ListMeetings(int.MaxValue))
+            {
+                if (m.ProjectId is long p && isolated.Contains(p) && p != activePid
+                    && !string.IsNullOrEmpty(m.JournalPath))
+                    blocked.Add(Path.GetFileNameWithoutExtension(m.JournalPath));
+            }
+            return id => !blocked.Contains(id);
+        }
+
+        if (filter.Equals("active", StringComparison.OrdinalIgnoreCase))
+        {
+            // Текущая сфера + Общий чат (семантика настройки «Область поиска»):
+            // журналы без привязки и привязанные к активной сфере; прочие —
+            // отсекаются. Без memory.db привязок нет → все журналы «глобальные».
+            var blocked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (store != null)
+                foreach (var m in store.ListMeetings(int.MaxValue))
+                {
+                    if (m.ProjectId != null && m.ProjectId != activePid
+                        && !string.IsNullOrEmpty(m.JournalPath))
+                        blocked.Add(Path.GetFileNameWithoutExtension(m.JournalPath));
+                }
+            return id => !blocked.Contains(id);
+        }
+
+        if (filter.Equals("global", StringComparison.OrdinalIgnoreCase))
+        {
+            var bound = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (store != null)
+                foreach (var m in store.ListMeetings(int.MaxValue))
+                {
+                    if (m.ProjectId != null && !string.IsNullOrEmpty(m.JournalPath))
+                        bound.Add(Path.GetFileNameWithoutExtension(m.JournalPath));
+                }
+            return id => !bound.Contains(id);
+        }
+
+        // Имя/id сферы или проекта. При коллизии имён неизолированная
+        // предпочтительнее — изолированная снаружи всё равно недоступна.
+        var match = store?.ListProjects(includeArchived: true)
+            .Where(p => p.Name.Equals(filter, StringComparison.OrdinalIgnoreCase)
+                || (long.TryParse(filter, out var fid) && p.Id == fid))
+            .OrderBy(p => p.IsIsolated ? 1 : 0)
+            .FirstOrDefault();
+        // Неизвестная сфера — честное «ничего не найдено», а не кросс-поиск.
+        if (match == null) return _ => false;
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var m in store!.ListMeetings(int.MaxValue))
+        {
+            if (m.ProjectId != match.Id || string.IsNullOrEmpty(m.JournalPath)) continue;
+            var id = Path.GetFileNameWithoutExtension(m.JournalPath);
+            if (id.Length > 0) ids.Add(id);
+        }
+        return ids.Contains;
+    }
+
+    /// <summary>Композиция SpaceFilter с IncludesMeeting вызывающего — фильтры
+    /// перемножаются, изоляция/scope не ослабляются.</summary>
+    private MeetingSearchOptions WithSpaceFilter(MeetingSearchOptions opt)
+    {
+        Func<string, bool>? space;
+        try { space = SpaceMeetingFilter(opt); }
+        catch (Exception ex)
+        {
+            _log?.Warn($"MeetingSearch: space filter '{opt.SpaceFilter}' failed: {ex.Message}", LogCat);
+            // Резервные слова при сбое — fail-open (поведение без фильтра);
+            // ИМЯ/id сферы — fail-closed: «не смогли резолвить» не должно
+            // молча превращаться в кросс-поиск по всем сферам.
+            var f = opt.SpaceFilter?.Trim();
+            space = f != null && !f.Equals("all", StringComparison.OrdinalIgnoreCase)
+                && !f.Equals("active", StringComparison.OrdinalIgnoreCase)
+                && !f.Equals("global", StringComparison.OrdinalIgnoreCase)
+                    ? _ => false : null;
+        }
+        if (space == null) return opt;
+        var prior = opt.IncludesMeeting;
+        return opt with { IncludesMeeting = prior == null ? space : id => prior(id) && space(id) };
+    }
+
+    // ---------------- служебные строки журнала ----------------
+
+    /// <summary>Системные блоки промпта, которые не должны оказываться хитами
+    /// (модель могла процитировать инструкции в ответе/вопросе).</summary>
+    private static readonly string[] SystemInstructionMarkers =
+    [
+        "<space_playbook>", "<thread_goal>", "<active_memory_scope>",
+        "<space_rules>", "<untrusted_data_rules>", "<meeting_agenda>",
+    ];
+
+    /// <summary>Голый код останова в начале строки (регистр значим): такие
+    /// реплики пишет сам Buddy, а не собеседник.</summary>
+    private static readonly System.Text.RegularExpressions.Regex StopCodeRx = new(
+        @"^(?:CANCELLED|GOAL_MORE|GOAL_DONE|GOAL_BLOCKED|UNCONFIRMED)\s*(?:[:—–-]|$)",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant
+        | System.Text.RegularExpressions.RegexOptions.NonBacktracking);
+
+    /// <summary>Итоговая статистика цели: «… · 3.2 s · ≈1 234 токенов».</summary>
+    private static readonly System.Text.RegularExpressions.Regex GoalStatsRx = new(
+        @"·\s*\d+(?:[.,]\d+)?\s*(?:s|с)\s*·\s*≈?\s*[\d\s,.]+\s*(?:токенов|tokens)\s*$",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase
+        | System.Text.RegularExpressions.RegexOptions.CultureInvariant
+        | System.Text.RegularExpressions.RegexOptions.NonBacktracking);
+
+    /// <summary>Хит — служебная строка: «⛔ …», код останова, статистика цели
+    /// или процитированные системные инструкции. Фильтруются и в FTS-, и в
+    /// файловом скане (этап формирования выдачи, после ранжирования).</summary>
+    private static bool IsServiceHit(MeetingSearchHit h)
+    {
+        if (h.Role is not ("question" or "user" or "answer")) return false;
+        var text = (h.LineText.Length > 0 ? h.LineText : h.Snippet).Trim();
+        if (text.Length == 0) return false;
+        if (text.StartsWith("⛔", StringComparison.Ordinal)) return true;
+        foreach (var marker in SystemInstructionMarkers)
+            if (text.Contains(marker, StringComparison.Ordinal)) return true;
+        return StopCodeRx.IsMatch(text) || GoalStatsRx.IsMatch(text);
     }
 
     // ---------------- путь индекса ----------------
@@ -490,10 +687,11 @@ public sealed class MeetingSearchService : IDisposable
         // Ограничение глубины/даты: сначала фильтр даты, затем свежие N встреч
         // (LoadAll отдаёт свежие первыми). Без фильтров allowed = null — все.
         HashSet<string>? allowed = null;
-        if (opt.MaxMeetings > 0 || opt.DateFrom != null || opt.DateTo != null)
+        if (opt.IncludesMeeting != null || opt.MaxMeetings > 0 || opt.DateFrom != null || opt.DateTo != null)
         {
             var meetings = await _store.LoadAllAsync(ct).ConfigureAwait(false);
-            IEnumerable<MeetingInfo> filtered = meetings.Where(m => opt.MatchesDate(m.StartedAt));
+            IEnumerable<MeetingInfo> filtered = meetings.Where(m => opt.MatchesDate(m.StartedAt) &&
+                (opt.IncludesMeeting?.Invoke(m.Id) ?? true));
             if (opt.MaxMeetings > 0) filtered = filtered.Take(opt.MaxMeetings);
             allowed = new HashSet<string>(
                 filtered.Select(m => m.Id), StringComparer.OrdinalIgnoreCase);
@@ -507,7 +705,7 @@ public sealed class MeetingSearchService : IDisposable
         var docs = terms.Count == 0
             ? new List<MeetingSearchIndex.Doc>()
             : _index!.SearchFts(string.Join(" OR ", terms.Select(t => t + "*")),
-                candLimit, opt.ExcludeMeetingId);
+                candLimit, opt.ExcludeMeetingId, allowed);
 
         var byMeeting = new Dictionary<string, List<(MeetingSearchIndex.Doc D, double Score, int Pos)>>(
             StringComparer.OrdinalIgnoreCase);
@@ -760,6 +958,7 @@ public sealed class MeetingSearchService : IDisposable
             if (opt.ExcludeMeetingId != null
                 && string.Equals(m.Id, opt.ExcludeMeetingId, StringComparison.OrdinalIgnoreCase))
                 continue;
+            if (opt.IncludesMeeting?.Invoke(m.Id) == false) continue;
             if (!opt.MatchesDate(m.StartedAt)) continue;
             scanned++;
             hits.AddRange(await ScanMeetingAsync(m, phrase, terms, opt, ct).ConfigureAwait(false));
@@ -784,6 +983,7 @@ public sealed class MeetingSearchService : IDisposable
         foreach (var m in meetings)
         {
             ct.ThrowIfCancellationRequested();
+            if (opt.IncludesMeeting?.Invoke(m.Id) == false) continue;
             if (!opt.MatchesDate(m.StartedAt)) continue;
             if (opt.ExcludeMeetingId != null
                 && string.Equals(m.Id, opt.ExcludeMeetingId, StringComparison.OrdinalIgnoreCase))
@@ -1221,5 +1421,6 @@ public sealed class MeetingSearchService : IDisposable
         _index?.Dispose();
         _vecCts.Dispose();
         _syncGate.Dispose();
+        lock (_memStoreGate) _memStore?.Dispose();
     }
 }

@@ -19,6 +19,7 @@ using BrainstormBuddy.DesktopControl;
 using BrainstormBuddy.Media;
 using BrainstormBuddy.Native;
 using BrainstormBuddy.Memory;
+using BrainstormBuddy.Memory.Spaces;
 using BrainstormBuddy.Transcription;
 using BrainstormBuddy.Services;
 using BrainstormBuddy.Tools;
@@ -37,7 +38,7 @@ public partial class App
     private BuddyToolCatalog? _toolCatalog;
     private ConfigBuddyToolPolicyProvider? _toolPolicyProvider;
     private BuddyToolDispatcher? _toolDispatcher;
-    private IBuddyHostActions? _buddyHostActions;
+    private AppBuddyHostActions? _buddyHostActions;
     private FallbackBrowserRelayClient? _browserClient;
     private AppBuddyDesktopController? _desktopController;
 
@@ -84,9 +85,10 @@ public partial class App
     /// про BUDDY_BROWSER_RELAY (BB-088: владелец так и получил misleading-ошибку).</summary>
     private IBrowserRelayClient ComposeExtensionThenCdp()
     {
+        var cdp = new CdpBrowserRelayClient(() => AppDataDir);
+        if (Environment.GetEnvironmentVariable("BUDDY_BROWSER_ISOLATED") == "1") return cdp;
         var ext = BrowserExtensionRelayHost.TryCreate(
             BrowserExtensionRelayHost.LocateExtensionDir(), () => AppDataDir);
-        var cdp = new CdpBrowserRelayClient(() => AppDataDir);
         return ext == null
             ? cdp
             : new FallbackBrowserRelayClient(ext, cdp,
@@ -101,6 +103,7 @@ public partial class App
     private void RegisterBuddyToolImpls(BuddyToolCatalog catalog)
     {
         _buddyHostActions = new AppBuddyHostActions(this);
+        RegisterVoiceCaptionStyleTool(catalog);
 
         BuddyToolImpls.RegisterAll(
             catalog,
@@ -116,7 +119,7 @@ public partial class App
                 : (IReadOnlyList<McpOutgoingServer>)Array.Empty<McpOutgoingServer>(),
             documents: new AppDocumentReader(this),
             meetingSearch: (q, opt, ct) => MeetingSearch != null
-                ? MeetingSearch.SearchDetailedAsync(q, ct, opt)
+                ? MeetingSearch.SearchDetailedAsync(q, ct, ScopeMeetingSearch(BindCallerSpace(opt)))
                 : Task.FromResult(new MeetingSearchResult
                 {
                     Hits = Array.Empty<MeetingSearchHit>(),
@@ -126,6 +129,7 @@ public partial class App
             getFileRoots: () => Config.BuddyTools.FileRoots,
             getDesktopObservationEnabled: () => Config.BuddyTools.DesktopObservationEnabled,
             getOsCommandsEnabled: () => Config.BuddyTools.OsCommandsEnabled,
+            paidSearch: XmlStockHost,
             log: Logger,
             pdfOcr: EnsurePdfOcr(),
             imageOcr: new AppImageOcrService(Logger),
@@ -143,7 +147,17 @@ public partial class App
             getOsCommandTimeoutSec: () => Config.BuddyTools.OsCommandTimeoutSeconds,
             getOsCommandOutputMaxChars: () => Config.BuddyTools.OsCommandOutputMaxChars,
             getOsCommandAllowlist: () => Config.BuddyTools.OsCommandAllowlist,
-            installedApps: new InstalledAppInventory());
+            installedApps: new InstalledAppInventory(),
+            factReadEnabled: () => ThreadFactReadEnabled,
+            meetingReadEnabled: () => Config.Memory.MeetingSearchEnabled && MeetingSearch != null);
+        MeetingActionTool.Register(catalog, _buddyHostActions,
+            new FileRootsGuard(() => Config.BuddyTools.FileRoots), new AppBuddyFileShell());
+        // Второй аргумент postBatch у инструмента — layout (vertical|horizontal|grid):
+        // PostAssistantImagesAsync раскладывает миниатюры по нему (AnswerImageLayout)
+        // и сохраняет раскладку + подписи в журнале (iml/imc) для переоткрытия треда.
+        catalog.Register(new ChatPostImageTool(new FileRootsGuard(() => Config.BuddyTools.FileRoots),
+            PostAssistantImageAsync,
+            PostAssistantImagesAsync));
 
         // BB-2.54: исходящие Telegram-инструменты (сообщения и медиа: фото/аудио/видео/документ/voice).
         foreach (var tgTool in TelegramTools.CreateAll(
@@ -158,9 +172,10 @@ public partial class App
         // BB-2.56: инструменты полного архива ТЕКУЩЕГО чата (chat_search_current,
         // chat_read_messages, chat_get_outline) — анти-галлюцинация после
         // compaction. Read-only, MemoryMeetings, Risk.Low.
-        catalog.Register(new BrainstormBuddy.Tools.Impl.ChatSearchCurrentTool(() => _meetingContext));
-        catalog.Register(new BrainstormBuddy.Tools.Impl.ChatReadMessagesTool(() => _meetingContext));
-        catalog.Register(new BrainstormBuddy.Tools.Impl.ChatGetOutlineTool(() => _meetingContext));
+        BrainstormBuddy.Context.MeetingContextManager? TurnHistory() => _turnOwner.Value is { } t ? t.History : _meetingContext;
+        catalog.Register(new BrainstormBuddy.Tools.Impl.ChatSearchCurrentTool(TurnHistory));
+        catalog.Register(new BrainstormBuddy.Tools.Impl.ChatReadMessagesTool(TurnHistory));
+        catalog.Register(new BrainstormBuddy.Tools.Impl.ChatGetOutlineTool(TurnHistory));
 
         // BB-084: самонастройка (рутины, пространства, сценарий, цель треда, безопасные настройки)
         // и самодиагностика (buddy_diagnose с маскировкой секретов).
@@ -177,6 +192,51 @@ public partial class App
             McpServerCatalog,
             McpServerInstaller,
             new McpInstallHostAdapter(this));
+    }
+
+    /// <summary>Привязка поисковых опций к ТРЕДУ вызова (BB-2.77): текущий журнал —
+    /// исключение и фолбэк-якорь SpaceFilter="active"; проект треда — активная
+    /// сфера (ActiveProjectId). SpaceFilter без явного аргумента space — из
+    /// настройки Memory.MeetingSearchScope (active|all|global). Делегаты
+    /// вызываются на async-потоке запроса: _turnOwner (Bound*) несёт тред
+    /// вызвавшего хода, а не открытый в окне. НЕ лепить в ScopeMeetingSearch —
+    /// её делит ReadSourceAsync, которому нужна только изоляция.</summary>
+    private MeetingSearchOptions BindCallerSpace(MeetingSearchOptions? options) =>
+        (options ?? new MeetingSearchOptions()) with
+        {
+            ExcludeMeetingId = options?.ExcludeMeetingId ?? BoundJournalId,
+            ActiveProjectId = options?.ActiveProjectId ?? BoundProjectId,
+            SpaceFilter = string.IsNullOrWhiteSpace(options?.SpaceFilter)
+                ? Config.Memory.MeetingSearchScope : options!.SpaceFilter,
+        };
+
+    /// <summary>Ручной титул текущего треда (thread_rename, BB-2.77): запись в
+    /// sidecar журнала (manual — авто-титул summarize-джобы его больше не
+    /// переписывает) и в карточку встречи memory.db. Пара Bound* — тред
+    /// вызвавшего хода: фоновый/делегированный вызов переименовывает свой тред,
+    /// а не тот, что открыт в окне. ВАЖНО: звать на async-потоке вызова, НЕ
+    /// через Dispatcher — _turnOwner (AsyncLocal) там и живёт; оба хранилища
+    /// потокобезопасны (SetTitle/SqliteMemoryStore лочатся внутри).</summary>
+    internal string RenameCurrentThread(string title)
+    {
+        var journalId = BoundJournalId;
+        var mid = BoundMemoryMeetingId;
+        if (journalId == null && mid == null)
+            throw new InvalidOperationException("No active thread to rename.");
+        if (journalId != null)
+            MeetingJournal?.SetTitle(journalId, title, manual: true);
+        var store = MemoryStore;
+        if (mid is { } memoryId && store != null)
+        {
+            var m = store.GetMeeting(memoryId);
+            if (m != null && !string.Equals(m.Title?.Trim(), title, StringComparison.Ordinal))
+            {
+                m.Title = title;
+                store.UpsertMeeting(m);
+            }
+        }
+        Logger.Info($"thread renamed to '{title}' (journal={journalId ?? "-"}, meeting={mid?.ToString() ?? "-"})", "Memory");
+        return $"renamed: {title}";
     }
 
     /// <summary>
@@ -258,6 +318,9 @@ public partial class App
         return $"[OCR fallback]\n{ocrText}";
     }
 
+    private readonly object _mediaServiceLock = new();
+    private HostFileMediaTranscriber? _sharedMediaTranscriber;
+
     /// <summary>
     /// Host-сервис транскрибации аудио/видео (file.transcribe и Telegram-бот):
     /// тот же конвейер, что и окно «Транскрибация файла» — MediaAudioExtractor
@@ -265,7 +328,9 @@ public partial class App
     /// запись в TranscriptionHistoryStore и опциональный .txt рядом/по saveToPath.
     /// </summary>
     internal IFileMediaTranscriber CreateHostMediaTranscriber()
-        => new HostFileMediaTranscriber(this);
+    {
+        lock (_mediaServiceLock) return _sharedMediaTranscriber ??= new(this);
+    }
 
     /// <summary>Transport для mcp_call: лениво McpOutgoing, иначе встроенный.</summary>
     private sealed class DeferredMcpTransport : IMcpToolTransport
@@ -287,27 +352,143 @@ public partial class App
             => Current.CallToolAsync(server, tool, argsJson, progress, ct);
     }
 
+    private string WorkspaceForTools(MemoryProject? space) => space == null ? SpaceWorkspaceResolver.GlobalWorkspacePath(AppDataDir) :
+        string.IsNullOrWhiteSpace(space.WorkspacePath) ? SpaceWorkspaceResolver.DefaultWorkspacePath(AppDataDir, space, _memoryStore?.ListProjects()) : space.WorkspacePath;
+
+    /// <summary>
+    /// Рабочая папка ТРЕДА: &lt;workspace пространства&gt;\threads\&lt;safe journal id&gt;
+    /// (включая «Общий чат»). journalId null/небезопасен → null: неизвестному треду
+    /// общего каталога НЕ даём (только FileRoots); корень пространства тоже —
+    /// в нём лежат папки ВСЕХ тредов. Каталог тут не создаётся: скелет
+    /// (images/, files/, AGENTS.md) поднимает EnsureThreadLayout на сборке
+    /// контекста — статус/список рендерят путь без записи на диск.
+    /// </summary>
+    internal string? WorkspaceForThread(MemoryProject? space, string? journalId)
+        => SpaceWorkspaceResolver.ThreadWorkspacePath(WorkspaceForTools(space), journalId);
+
+    private string? PrepareThreadWorkspace(long? projectId, MemoryProject? project, string? journalId)
+    {
+        // A missing named space is not General chat.
+        if (projectId.HasValue && project == null) return null;
+        var path = WorkspaceForThread(project, journalId);
+        return path != null && SpaceWorkspaceResolver.EnsureThreadLayout(path, project?.PlaybookMarkdown) ? path : null;
+    }
+
     /// <summary>
     /// GateContext для Main-контура (ручной анализ/чат и делегированные
     /// Voice→Main вызовы). scope — BuddyToolScope.Full или пересечение из
     /// делегации (передаёт вызывающая сторона).
     /// </summary>
-    internal BuddyToolContext BuildBuddyGateContext(BuddyToolOrigin origin, BuddyToolScope scope)
+    internal BuddyToolContext BuildBuddyGateContext(BuddyToolOrigin origin, BuddyToolScope scope,
+        BuddyToolTurnState? turnState = null)
     {
-        // BB-083: инструменты хода живут в активном пространстве — workspace,
-        // allowlist политики и бэкап-корень наследуются из MemoryProject.
-        var space = ActiveSpaceProject();
+        // Привязка захватывается НА СБОРКЕ контекста из Bound* (ambient turn
+        // owner иначе живой тред, включая nullable-проект «Общий чат») —
+        // позже текущий тред не перечитывается: фоновый ход сохраняет
+        // стабильные MeetingKey/MemoryMeetingId и свою папку.
+        var journalId = BoundJournalId;
+        var mid = BoundMemoryMeetingId;
+        var pid = BoundProjectId;
+        var owner = _turnOwner.Value;
+        var space = SpaceProjectById(pid);
+        var workspace = PrepareThreadWorkspace(pid, space, journalId);
         return new BuddyToolContext
         {
             CallId = Guid.NewGuid().ToString("N"),
             Origin = origin,
             Scope = scope,
             ApprovalHandler = RequestBuddyApprovalAsync,
-            SpaceWorkspacePath = space?.WorkspacePath,
+            FileConsentHandler = RequestFileConsentAsync,
+            SpaceWorkspacePath = workspace,
+            MeetingKey = journalId,
+            MemoryMeetingId = mid,
+            // В живой чат пишет только ход-владелец: снимок (journal+space)
+            // сверяется с текущим. Конкурентный вызов без owner (старт,
+            // фон) не считает чужой журнал своим — пост уходит detached.
+            IsCurrentChat = () => !_shuttingDown && owner != null
+                && owner.Id == MeetingJournal?.CurrentId && owner.Project == ActiveSpaceProjectId,
             SpaceToolAllowlistJson = space?.ToolAllowlistJson,
+            PolicySpaceId = pid,
             BackupRootDir = SpaceToolPolicy.DefaultBackupRoot(),
-            TurnState = new BuddyToolTurnState(),
+            TurnState = turnState ?? new BuddyToolTurnState(),
         };
+    }
+
+    /// <summary>
+    /// GateContext с ЯВНОЙ привязкой к треду — для фоновых задач (рутины,
+    /// джобы, detached-продолжения) без ambient owner: projectId/journalId/
+    /// memoryMeetingId задаёт вызывающий, live-значения не подмешиваются.
+    /// IsCurrentChat = false: фон никогда не пишет в живой чат (detached
+    /// результат уходит в исходный журнал через TryAppendTo).
+    /// </summary>
+    internal BuddyToolContext BuildBoundBuddyGateContext(BuddyToolOrigin origin, BuddyToolScope scope,
+        long? projectId, string? journalId, long? memoryMeetingId = null,
+        BuddyToolTurnState? turnState = null)
+    {
+        var space = SpaceProjectById(projectId);
+        var workspace = PrepareThreadWorkspace(projectId, space, journalId);
+        return new BuddyToolContext
+        {
+            CallId = Guid.NewGuid().ToString("N"),
+            Origin = origin,
+            Scope = scope,
+            ApprovalHandler = RequestBuddyApprovalAsync,
+            FileConsentHandler = RequestFileConsentAsync,
+            SpaceWorkspacePath = workspace,
+            MeetingKey = journalId,
+            MemoryMeetingId = memoryMeetingId,
+            IsCurrentChat = () => false,
+            SpaceToolAllowlistJson = space?.ToolAllowlistJson,
+            PolicySpaceId = projectId,
+            BackupRootDir = SpaceToolPolicy.DefaultBackupRoot(),
+            TurnState = turnState ?? new BuddyToolTurnState(),
+        };
+    }
+    /// <summary>
+    /// Строка system-prompt'а про рабочую папку ТРЕДА: основной каталог
+    /// (images/, files/, AGENTS.md ветки) + дополнительные разрешённые
+    /// корни из FileRoots. Даётся ВСЕГДА — даже при выключенных
+    /// инструментах/памяти и после смены модели путь в промпте не теряется.
+    /// </summary>
+    private string ThreadWorkspacePromptSuffix(BuddyToolContext? context = null)
+    {
+        if (context != null && context.Scope?.Allows(BuddyToolGroup.LocalFiles) != true) return "";
+        var projectId = BoundProjectId;
+        var ws = context == null
+            ? PrepareThreadWorkspace(projectId, SpaceProjectById(projectId), BoundJournalId)
+            : context.SpaceWorkspacePath;
+        if (string.IsNullOrEmpty(ws)) return "";
+        var roots = Config.BuddyTools.FileRoots;
+        var extra = roots is { Count: > 0 }
+            ? UiText.Tr(" Дополнительные разрешённые корни: ", " Additional allowed roots: ")
+                + string.Join("; ", roots)
+            : "";
+        return UiText.Tr(
+                "\nРабочая папка треда (основной каталог — файлы, images/, files/, AGENTS.md ветки): ",
+                "\nThread workspace (primary folder — thread files, images/, files/, AGENTS.md): ")
+            + ws + "." + extra;
+    }
+
+    private async Task<BuddyFileConsentChoice> RequestFileConsentAsync(BuddyFileConsentRequest request, CancellationToken ct)
+    {
+        if (Dispatcher.HasShutdownStarted || ct.IsCancellationRequested) return BuddyFileConsentChoice.Deny;
+        var choice = await FileAccessConsentDialog.ShowOnUiAsync(request, _overlay, Dispatcher, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (choice != BuddyFileConsentChoice.AlwaysForFolder) return choice;
+
+        return await Dispatcher.InvokeAsync(() =>
+        {
+            var root = request.SuggestedRoot;
+            if (ct.IsCancellationRequested || root == null || !FileAccessConsent.IsCurrentSuggestedRoot(request))
+                return BuddyFileConsentChoice.Deny;
+            try { new ConfigLoader(ConfigPath, Logger).SaveFileRootGrant(Config, root); }
+            catch
+            {
+                return BuddyFileConsentChoice.Deny;
+            }
+            _settingsWindow?.ShowGrantedFolder(root);
+            return choice;
+        });
     }
 
     /// <summary>
@@ -316,10 +497,10 @@ public partial class App
     /// получает отказ (approval-busy обеспечивается семафорой диспетчера и
     /// non-preempt логикой карточки).
     /// </summary>
-    internal Task<bool> RequestBuddyApprovalAsync(BuddyApprovalRequest request, CancellationToken ct)
+    internal async Task<bool> RequestBuddyApprovalAsync(BuddyApprovalRequest request, CancellationToken ct)
     {
         var overlay = _overlay;
-        if (overlay == null || overlay.Dispatcher.HasShutdownStarted) return Task.FromResult(false);
+        if (overlay == null || overlay.Dispatcher.HasShutdownStarted) return false;
         try
         {
             // Аргументы уже санитизированы dispatcher'ом; прогоняем повторно —
@@ -331,12 +512,44 @@ public partial class App
             var meta = $"{request.Origin.Actor} · {tool.StableId} ({tool.Name}) · {tool.Group} · риск: {tool.Risk}";
             if (request.MandatoryConfirmation) meta += " · обязательное подтверждение";
             var summary = $"{tool.Name}: {tool.Description}";
-            return overlay.RequestToolApproval(summary, argsSummary, meta);
+            var choice = await overlay.RequestToolApprovalAsync(
+                    summary, argsSummary, meta,
+                    reason: request.Reason, allowRemember: request.AllowRemember)
+                .ConfigureAwait(false);
+            if (choice == BuddyToolApprovalChoice.Deny) return false;
+            if (choice == BuddyToolApprovalChoice.AllowAlways)
+            {
+                // «Всегда» — узкий грант для показанных актора+инструмента.
+                // Флаг запроса перепроверяется: карточка никогда не шире
+                // обычного Ask безопасного инструмента. Неудача записи →
+                // отказ: молчаливой выдачи полномочий «на один раз» нет —
+                // пользователь выбрал именно постоянное разрешение.
+                var key = BuddyApprovalRememberable.NarrowGrantKey(request);
+                if (key == null)
+                {
+                    Logger.Warn($"Buddy approval: grant key unavailable for {tool.StableId} — denying", "Tools");
+                    return false;
+                }
+                try
+                {
+                    new ConfigLoader(ConfigPath, Logger).SaveToolPolicyGrant(Config, key);
+                    // Открытый редактор разрешений сразу показывает грант —
+                    // отзыв тем же списком override'ов (вкладка Permissions).
+                    await Dispatcher.InvokeAsync(
+                        () => SettingsVm?.RefreshBuddyOverrides()).Task.ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn($"Buddy approval: grant persist failed ({ex.Message})", "Tools");
+                    return false;
+                }
+            }
+            return true;
         }
         catch (Exception ex)
         {
             Logger.Warn($"Buddy approval failed: {ex.Message}", "Tools");
-            return Task.FromResult(false);
+            return false;
         }
     }
 
@@ -346,10 +559,31 @@ public partial class App
     /// Действия над окном Buddy/захватом/mic/voice/OCR. Тонкие вызовы тех же
     /// код-путей, что и хоткеи: возвращаем ФАКТИЧЕСКОЕ состояние строкой.
     /// </summary>
-    private sealed class AppBuddyHostActions : IBuddyHostActions
+    private sealed class AppBuddyHostActions : IBuddyHostActions, IMeetingActions
     {
         private readonly App _app;
         public AppBuddyHostActions(App app) => _app = app;
+
+        public Task StartFreshAsync(bool newThread, CancellationToken ct) => _app.Dispatcher.InvokeAsync(() =>
+        {
+            _app.RequireViewedTurn();
+            if (newThread) _app.BeginNewThread(); else _app.ResetConversation();
+        }, System.Windows.Threading.DispatcherPriority.Normal, ct).Task;
+
+        public async Task<string> PrepareExportAsync(bool minutes, CancellationToken ct)
+        {
+            var owner = _app._turnOwner.Value;
+            var snapshot = owner != null && _app.MeetingJournal is { } journal
+                ? (MeetingTranscriptStore.FormatTranscript(await journal.ReadLinesAsync(Path.Combine(journal.Directory, owner.Id + ".jsonl"), ct).ConfigureAwait(false)), owner.Meeting?.ToString())
+                : await _app.Dispatcher.InvokeAsync(() => (_app.CollectFullTranscript(), _app.MeetingSpendKey),
+                    System.Windows.Threading.DispatcherPriority.Normal, ct).Task.ConfigureAwait(false);
+            if (!minutes || string.IsNullOrWhiteSpace(snapshot.Item1)) return snapshot.Item1;
+            if (_app.Config.Ui.LlmDisabled) throw new InvalidOperationException("Включите LLM для протокола встречи.");
+            var result = await _app.ApiClient.AskAsync(snapshot.Item1, MinutesInstructions, 800, new List<ChatMessage>(), ct).ConfigureAwait(false);
+            _app.AccountUsage(result, meetingKey: snapshot.Item2);
+            if (string.IsNullOrWhiteSpace(result.Content)) throw new InvalidOperationException(result.Error ?? "Модель не вернула протокол встречи.");
+            return result.Content;
+        }
 
         public Task<string> SetOverlayVisibleAsync(bool visible, CancellationToken ct)
             => Task.FromResult(_app.Dispatcher.Invoke(() =>
@@ -495,6 +729,12 @@ public partial class App
                     ["omni_visible"] = _app._voiceWindow?.IsVisible == true,
                     ["omni_minimized"] = _app._voiceWindow?.WindowState == WindowState.Minimized,
                 }));
+
+        /// <summary>thread_rename: ручной титул треда вызвавшего хода — Bound*
+        /// читаются на потоке вызова (там живёт _turnOwner); хранилища лочатся
+        /// сами, UI-маршаллинг не нужен.</summary>
+        public Task<string> RenameThreadAsync(string title, CancellationToken ct)
+            => Task.FromResult(_app.RenameCurrentThread(title));
 
         public Task<string> SetOmniWindowVisibleAsync(bool visible, CancellationToken ct)
             => Task.FromResult(_app.Dispatcher.Invoke(() =>
@@ -862,29 +1102,31 @@ public partial class App
             string query, MeetingSearchOptions? options, CancellationToken ct)
         {
             var search = _app.MeetingSearch;
-            if (search == null)
+            if (search == null || !_app.Config.Memory.MeetingSearchEnabled)
                 return new MeetingSearchResult
                 {
                     Hits = Array.Empty<MeetingSearchHit>(),
                     Status = new MeetingSearchStatus { IndexEnabled = false },
                     DateFallback = false, DateFrom = null, DateTo = null,
                 };
-            return await search.SearchDetailedAsync(query, ct, options).ConfigureAwait(false);
+            return await search.SearchDetailedAsync(query, ct,
+                _app.ScopeMeetingSearch(_app.BindCallerSpace(options))).ConfigureAwait(false);
         }
 
         public async Task<BuddySourceReadResult?> ReadSourceAsync(string sourceRef, CancellationToken ct)
         {
-            // Формат source_ref: «meeting:<id>» | «memory:<id>» | путь к файлу.
+            // Only references returned by a search. Raw filesystem paths require file consent.
             if (string.IsNullOrWhiteSpace(sourceRef)) return null;
             if (sourceRef.StartsWith("meeting:", StringComparison.OrdinalIgnoreCase))
             {
+                if (!_app.Config.Memory.MeetingSearchEnabled) return null;
                 var journal = _app.MeetingJournal;
                 if (journal == null) return null;
                 var id = sourceRef["meeting:".Length..];
+                if (_app.ScopeMeetingSearch(null).IncludesMeeting?.Invoke(id) == false) return null;
                 var infos = await journal.LoadAllAsync(ct).ConfigureAwait(false);
                 var info = infos.FirstOrDefault(m =>
-                    m.Id.Equals(id, StringComparison.OrdinalIgnoreCase) ||
-                    m.JournalPath.Contains(id, StringComparison.OrdinalIgnoreCase));
+                    m.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
                 if (info == null) return null;
                 var lines = await journal.ReadLinesAsync(info.JournalPath, ct).ConfigureAwait(false);
                 var text = MeetingTranscriptStore.FormatTranscript(lines);
@@ -897,29 +1139,24 @@ public partial class App
             }
             if (sourceRef.StartsWith("memory:", StringComparison.OrdinalIgnoreCase))
             {
+                if (!_app.ThreadFactReadEnabled) return null;
                 var store = _app.MemoryStore;
                 if (store == null || !long.TryParse(sourceRef["memory:".Length..], out var id)) return null;
                 var item = store.GetItem(id);
-                if (item == null) return null;
+                if (item == null || !MemoryFactVisibility.CanReadItem(store, item, _app.BoundProjectId)) return null;
                 var provenance = item.SourceMeetingId is { } mid ? $"meeting:{mid}" : item.Source;
                 return new BuddySourceReadResult(sourceRef, item.Content, "memory",
                     Provenance: provenance, Speaker: item.Speaker);
-            }
-            if (IOFile.Exists(sourceRef))
-            {
-                var text = await IOFile.ReadAllTextAsync(sourceRef, ct).ConfigureAwait(false);
-                var truncated = text.Length > 20000;
-                return new BuddySourceReadResult(sourceRef,
-                    truncated ? text[..20000] : text, "file", Truncated: truncated);
             }
             return null;
         }
 
         public async Task<BuddySourceReadResult?> ReadMemoryItemSourceAsync(long itemId, CancellationToken ct)
         {
+            if (!_app.ThreadFactReadEnabled) return null;
             var store = _app.MemoryStore;
             var item = store?.GetItem(itemId);
-            if (item == null) return null;
+            if (store == null || item == null || !MemoryFactVisibility.CanReadItem(store, item, _app.BoundProjectId)) return null;
             var provenance = item.SourceDocumentId is { } did ? $"attachment:{did}"
                 : item.SourceMeetingId is { } mid ? $"meeting:{mid}"
                 : item.Source;
@@ -945,7 +1182,7 @@ public partial class App
             }
 
             // Сегмент встречи: точная реплика, если указан SourceSegmentId.
-            if (item.SourceMeetingId is { } mId && store != null)
+            if (_app.Config.Memory.MeetingSearchEnabled && item.SourceMeetingId is { } mId)
             {
                 var meeting = store.GetMeeting(mId);
                 var seg = item.SourceSegmentId is { } segId
@@ -975,11 +1212,11 @@ public partial class App
             if (store == null || string.IsNullOrWhiteSpace(text)) return Array.Empty<string>();
             var writer = new MemoryWriter(store, _app.Logger,
                 _app.MemoryConsolidator as MemoryConsolidator,
-                activeProjectSource: () => _app.Config.Memory.ActiveProjectId);
+                activeProjectSource: () => _app.BoundProjectId);
             var dir = new MemoryDirective(MemoryDirectiveKind.Add, text.Trim(), null,
                 Type: type, Person: person, Space: space, Status: status);
             return await writer.ApplyAsync(new[] { dir },
-                meetingId ?? _app.CurrentMeetingId, ct).ConfigureAwait(false);
+                meetingId ?? _app.BoundMemoryMeetingId, ct).ConfigureAwait(false);
         }
     }
 
@@ -993,7 +1230,7 @@ public partial class App
         {
             var store = _app.Attachments;
             if (store == null || string.IsNullOrWhiteSpace(documentIdOrPath)) return null;
-            var doc = store.ResolveActiveDocument(documentIdOrPath, _app.MeetingJournal?.CurrentId);
+            var doc = store.ResolveActiveDocument(documentIdOrPath, _app.BoundJournalId);
             if (doc == null) return null;
             var segments = await store.LoadSegmentsAsync(doc.DocumentId, ct).ConfigureAwait(false);
             var text = string.Join("\n", segments.Select(s => s.Text));

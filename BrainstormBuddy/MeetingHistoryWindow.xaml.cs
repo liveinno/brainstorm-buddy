@@ -256,6 +256,9 @@ public partial class MeetingHistoryWindow : Window
 
     // ---- BB-083: Пространства и треды ----
 
+    internal void RefreshWorkBadge(string journalId) =>
+        _allMeetings.FirstOrDefault(m => m.Info.Id == journalId)?.NotifyWorkChanged();
+
     /// <summary>Подключить стор памяти (пространства/треды). Безопасен при
     /// null — фильтр по пространству выключается, все встречи остаются видимыми.
     /// Не ломает существующий конструктор: окно работает и без стора.</summary>
@@ -780,21 +783,14 @@ public partial class MeetingHistoryWindow : Window
         (System.Windows.Application.Current as App)?.Logger.Info("ChatImg", $"OnImageMenuSaveAs: tag={(sender as FrameworkElement)?.Tag?.GetType().Name}");
         if ((sender as FrameworkElement)?.Tag is not ChatImageTileVm tile) return;
         var flow = App.Current.ChatImages;
-        var bytes = flow == null ? null : await flow.LoadOriginalBytesAsync(tile.ImageId).ConfigureAwait(true);
-        if (bytes == null || bytes.Length == 0) return;
+        if (flow == null) return;
         // Повторный клик по пункту меню до конца первого сохранения не ставит
-        // второй диалог поверх (чтение оригинала и запись идут через await).
+        // второй диалог поверх.
         var key = "imgsave:" + tile.ImageId;
         if (!_attachOpsInFlight.Add(key)) return;
         try
         {
-            var dlg = new Microsoft.Win32.SaveFileDialog
-            {
-                Title = L("L_ImgSaveTitle"),
-                FileName = tile.FileName,
-            };
-            if (dlg.ShowDialog(this) != true) return;
-            try { await File.WriteAllBytesAsync(dlg.FileName, bytes).ConfigureAwait(true); }
+            try { await ChatImageCommands.SaveOriginalAsAsync(tile, flow, this).ConfigureAwait(true); }
             catch (Exception ex) { ShowError(ex.Message); }
         }
         finally { _attachOpsInFlight.Remove(key); }
@@ -806,11 +802,10 @@ public partial class MeetingHistoryWindow : Window
         (System.Windows.Application.Current as App)?.Logger.Info("ChatImg", $"OnImageMenuCopy: tag={(sender as FrameworkElement)?.Tag?.GetType().Name}");
         if ((sender as FrameworkElement)?.Tag is not ChatImageTileVm tile) return;
         var flow = App.Current.ChatImages;
-        var bytes = flow == null ? null : await flow.LoadOriginalBytesAsync(tile.ImageId).ConfigureAwait(true);
-        var bmp = bytes == null ? tile.Thumb : (ChatImageCodec.TryDecode(bytes)?.Bitmap ?? tile.Thumb);
-        if (bmp == null) return;
-        ChatImageCodec.PutImageToClipboard(ChatImageCodec.ToPngBytes(bmp), bmp);
-        App.Current.PushOverlayToast(ToastKind.Info, L("L_ImgCopied"), "");
+        if (flow == null) return;
+        // Оригинал недоступен → копируем превью тайла (то, что видно на экране).
+        if (await ChatImageCommands.CopyToClipboardAsync(tile, flow, tile.Thumb).ConfigureAwait(true))
+            App.Current.PushOverlayToast(ToastKind.Info, L("L_ImgCopied"), "");
     }
 
     /// <summary>Меню «Добавить к сообщению» — картинка из истории в черновик оверлея.</summary>
@@ -2261,6 +2256,8 @@ public sealed class MeetingHistoryItemVm : INotifyPropertyChanged
     public bool HasSpaceBadge => SpaceBadge.Length > 0;
 
     // Прокси шаблона строки (та же трёхуровневая карточка, что была на MeetingInfo).
+    public BrainstormBuddy.Transcription.ThreadWorkStatus WorkStatus => App.Current.ThreadWork.Status(Info.Id);
+    internal void NotifyWorkChanged() => PropertyChanged?.Invoke(this, new(nameof(WorkStatus)));
     public string DisplayTitle => Info.DisplayTitle;
     public string MetaLine => Info.MetaLine;
     public string PreviewLine => Info.PreviewLine;

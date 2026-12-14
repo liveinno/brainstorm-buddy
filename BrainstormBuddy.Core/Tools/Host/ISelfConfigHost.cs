@@ -1,3 +1,5 @@
+using BrainstormBuddy.Routines;
+
 namespace BrainstormBuddy.Tools.Host;
 
 /// <summary>
@@ -33,8 +35,18 @@ public interface ISelfConfigHost
     /// Отсутствующая рутина создаётся. Поля null в spec — «не менять» при обновлении
     /// / дефолт хоста при создании. <see cref="SelfConfigRoutineSpec.ToolIds"/> null —
     /// не менять/дефолт; пустой список — осознанное «без инструментов» (хост пишет
-    /// deny по всем группам). Возвращает актуальный снапшот.</summary>
-    Task<SelfConfigRoutineInfo> UpsertRoutineAsync(SelfConfigRoutineSpec spec, CancellationToken ct);
+    /// deny по всем группам). Only the host may accept paid search consent, using
+    /// the original dispatcher context, never tool arguments as proof of consent.</summary>
+    Task<SelfConfigRoutineInfo> UpsertRoutineAsync(SelfConfigRoutineSpec spec, BuddyToolContext context,
+        CancellationToken ct);
+
+    /// <summary>Фактическая готовность канала доставки рутин в Telegram:
+    /// Ready — конфиг включён (Enabled + BotToken + AdminUserIds) и бот запущен;
+    /// SenderTool — каноническое имя инструмента-отправителя из живого каталога
+    /// BackgroundJob (сейчас telegram_send_message), null — отправителя в каталоге
+    /// нет (рутина с delivery telegram обязана быть отклонена до сохранения).
+    /// Ничего не сохраняет и не отправляет — только честный ответ о пререквизитах.</summary>
+    Task<SelfConfigRoutineDeliveryStatus> RoutineDeliveryStatusAsync(CancellationToken ct);
 
     /// <summary>Удаление по числовому id или имени. Не найдена → SelfConfigException("not-found").</summary>
     Task DeleteRoutineAsync(string idOrName, CancellationToken ct);
@@ -75,15 +87,30 @@ public interface ISelfConfigHost
 
     // ---- безопасные настройки ----
 
-    /// <summary>Текущие значения ТОЛЬКО whitelisted пользовательских настроек
-    /// (SelfConfigSecurityPolicy.AllowedSettingKeys). Секреты/политики сюда не
-    /// попадают ни при каких условиях.</summary>
-    Task<IReadOnlyDictionary<string, string>> GetSafeSettingsAsync(CancellationToken ct);
+    /// <summary>Опт-ин владельца: разрешено ли ассистенту МЕНЯТЬ whitelisted
+    /// настройки (BuddyTools.AllowAssistantSettingsChanges, дефолт false).
+    /// Читается живым на каждый вызов — отражает чекбокс без рестарта.
+    /// При false вызовы UpdateSafeSettingsAsync отклоняются
+    /// SelfConfigException("settings_changes_disabled") — в сообщении/детали
+    /// обязана быть ссылка buddy://settings/permissions.assistantsettings.</summary>
+    bool AssistantSettingsChangesAllowed { get; }
+
+    /// <summary>Точечное чтение ОДНОЙ whitelisted настройки по каноническому
+    /// ключу реестра (SelfConfigSafeSettings). Возвращает актуальное значение +
+    /// локализованные метаданные + deeplink. Никакой выборки «всех настроек»
+    /// этот шов не отдаёт — модель получает только запрошенные ключи.
+    /// Неизвестный ключ → SelfConfigException("unknown_setting").</summary>
+    Task<SelfConfigSettingValue> ReadSafeSettingAsync(string key, CancellationToken ct);
 
     /// <summary>Применение обновлений whitelisted настроек. Ключи уже проверены
-    /// политикой ядра; хост обязан валидировать значения и игнорировать
-    /// всё вне белого списка (defense in depth).</summary>
+    /// политикой ядра; хост обязан (defense in depth): 1) отклонить вызов при
+    /// выключенном <see cref="AssistantSettingsChangesAllowed"/>; 2) заново
+    /// валидировать КАЖДОЕ значение через SelfConfigSafeSettings.TryNormalizeValue
+    /// ДО любой мутации — весь батч применяется атомарно, иначе отклоняется
+    /// целиком; 3) персистить честно: ошибка записи конфига — отказ вызова
+    /// ("settings-io-failed"), а не тихий warn.</summary>
     Task UpdateSafeSettingsAsync(IReadOnlyDictionary<string, string> updates, CancellationToken ct);
+
 
     // ---- навигация по настройкам (bb059) ----
 
@@ -121,7 +148,22 @@ public sealed record SelfConfigSettingLink(
     string Section,
     string Description,
     /// <summary>Deeplink вида "buddy://settings/&lt;id&gt;".</summary>
-    string Link);
+    string Link, string? SettingKey = null, string? ValueDomain = null);
+
+/// <summary>Точечно прочитанная безопасная настройка (BB-263, settings_read):
+/// канонический ключ реестра + актуальное значение + локализованные метаданные
+/// и deeplink на точный контрол. Массовых выборок через этот DTO нет — хост
+/// отдаёт значение только для явно запрошенного whitelisted ключа.</summary>
+public sealed record SelfConfigSettingValue(
+    /// <summary>Канонический snake_case ключ ("karaoke_font_size").</summary>
+    string Key,
+    /// <summary>Актуальное значение в канонической строковой форме.</summary>
+    string Value,
+    /// <summary>deeplink вида "buddy://settings/&lt;catalog-id&gt;".</summary>
+    string Link,
+    string Title,
+    string Section,
+    string Description);
 
 /// <summary>Доменный отказ шва самонастройки со стабильным машинным кодом.</summary>
 public sealed class SelfConfigException : Exception
@@ -165,7 +207,11 @@ public sealed record SelfConfigRoutineInfo(
     /// ToolsMode="none" — осознанное «без инструментов».</summary>
     IReadOnlyList<string>? ToolIds,
     /// <summary>"inherit" | "list" | "none" — фактический режим выбора инструментов.</summary>
-    string ToolsMode);
+    string ToolsMode)
+{
+    public RoutinePaidSearchSettings PaidSearch { get; init; } = RoutinePaidSearchSettings.Default;
+    public RoutinePaidSearchApproval? PaidSearchApproval { get; init; }
+}
 
 /// <summary>Параметры upsert-вызова. null-поле = «не передано моделью»
 /// (при update — не менять, при create — дефолт хоста).</summary>
@@ -185,6 +231,10 @@ public sealed class SelfConfigRoutineSpec
     public string? Date { get; set; }
     public string? SpaceIdOrName { get; set; }
     public bool? Enabled { get; set; }
+    /// <summary>Явный канал доставки из аргумента delivery: "buddy" | "telegram" | "both".
+    /// null — не передан (update — не менять канал; create — дефолт хоста "buddy").
+    /// Имеет приоритет над <see cref="SendToTelegram"/> (легаси-булево: true → both, false → buddy).</summary>
+    public string? Delivery { get; set; }
     public bool? SendToTelegram { get; set; }
     public bool? DedupEnabled { get; set; }
     public int? MaxTelegramMessages { get; set; }
@@ -196,6 +246,9 @@ public sealed class SelfConfigRoutineSpec
     /// (<see cref="ISelfConfigHost.ListRoutineToolsAsync"/>); хост канонизирует в Name
     /// (тот же идентификатор, что ставит UI-чекбокс и резолвит SpaceToolPolicy).</summary>
     public IReadOnlyList<string>? ToolIds { get; set; }
+    /// <summary>Requested decision only: true requires direct owner authorization; false revokes.</summary>
+    public bool? PaidSearch { get; set; }
+    public string? PaidSearchQuery { get; set; }
 }
 
 /// <summary>Исход немедленного запуска рутины.</summary>
@@ -223,6 +276,20 @@ public sealed record SelfConfigRoutineToolEntry(
     /// <summary>Короткое описание без переносов.</summary>
     string Description);
 
+/// <summary>Готовность канала доставки рутин в Telegram (2.63). Плоский статус
+/// канала результата (DeliveryChannel telegram/both — НЕ проверки AllowMediaSend
+/// инструментов отправки медиа: для краткого итога рутины медиа-гейт не нужен).
+/// Ready=false — итог в Telegram не уйдёт; модель обязана честно сказать
+/// «нужна настройка», а не «запланировано в Telegram».</summary>
+public sealed record SelfConfigRoutineDeliveryStatus(
+    /// <summary>Все пререквизиты канала выполнены.</summary>
+    bool Ready,
+    /// <summary>Каноническое Descriptor.Name отправителя (telegram_send_message)
+    /// из живого каталога BackgroundJob; null — отправителя нет/выключен.</summary>
+    string? SenderTool,
+    /// <summary>Причина неготовности для модели (null при Ready).</summary>
+    string? Reason);
+
 // ============================ DTO: пространства ============================
 
 /// <summary>Снапшот пространства для отдачи модели.</summary>
@@ -236,7 +303,9 @@ public sealed record SelfConfigSpaceInfo(
     string? Description,
     string RouterMode,
     /// <summary>Пространство активно в текущем чате прямо сейчас.</summary>
-    bool IsActive);
+    bool IsActive,
+    /// <summary>«project» | «life_area» (сфера жизни) | «general» (общий чат).</summary>
+    string Kind = "project");
 
 /// <summary>Параметры создания пространства. IsIsolated может только включать
 /// изоляцию при создании — обратной операции через шов нет.</summary>
@@ -245,7 +314,10 @@ public sealed record SelfConfigSpaceCreateSpec(
     string? Description,
     string? Playbook,
     string? WorkspacePath,
-    bool IsIsolated);
+    bool IsIsolated,
+    /// <summary>«project» (по умолчанию) или «life_area» — сфера жизни
+    /// (самокоучинг, здоровье, финансы и т.п.; группа «Сферы» в меню).</summary>
+    string? Kind = null);
 
 // ============================ DTO: диагностика ============================
 

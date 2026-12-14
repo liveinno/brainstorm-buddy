@@ -498,12 +498,10 @@ public sealed class BuddyEffectivePolicyRow
     /// <summary>"{decision} — {source}: {detail}" для одного актора; при
     /// decision=Ask и RequiresConfirmation дескриптора — явный маркер
     /// обязательного подтверждения (BB-081: маркер риска, не отдельный gate).</summary>
-    public static string Format(IBuddyToolPolicyProvider policy,
-        BuddyToolActor actor, BuddyToolDescriptor d)
+    public static string Format(IBuddyToolPolicyExplainer policy,
+        BuddyToolOrigin origin, BuddyToolDescriptor d)
     {
-        var exp = (policy as IBuddyToolPolicyExplainer)?.Explain(new BuddyToolOrigin(actor), d)
-            ?? new BuddyPolicyExplanation(policy.Resolve(new BuddyToolOrigin(actor), d),
-                BuddyPolicyMode.Deny, BuddyPolicySource.SafeDefault);
+        var exp = policy.Explain(origin, d);
         var text = $"{exp.Decision} — {UiText.Tr("источник", "source")}: {BuddyCapabilityPromptBuilder.SourceText(exp)}";
         if (exp.Decision == BuddyPolicyDecision.Ask && d.RequiresConfirmation)
             text += UiText.Tr(" · подтверждение обязательно", " · confirmation required");

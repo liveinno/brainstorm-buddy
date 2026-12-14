@@ -40,10 +40,15 @@ All recognition and all generation can run right on your computer, without the c
 - 🧩 **Any recognition engine with automatic switching.** Built-in GigaAM (fast, Russian, no Docker), Whisper large-v3 (accuracy and punctuation, better on a GPU), a local Docker server or your own external server. If one is unavailable, the app switches to another by itself.
 - 🌍 **Russian and English.** GigaAM is tuned for Russian speech. Need English or mixed language — pick Whisper and get English recognition. The interface is fully available in Russian and English.
 - 🎛️ **Smart speech segmentation.** Auto mode adapts the pause to the speaker's pace, does not cut a phrase mid-word and does not lag.
+- **Spaces and threads.** On a new profile the chat works in “Auto” mode. For example, when the topic moves from a cash-gap question to medication, the model can switch from “Finance” to “Health”. Close the lock if you want to stay in the chosen space. Previous conversations are available in the threads menu.
+- **Voice mode.** Discuss questions out loud. Full includes five Russian Silero 5.6 voices. Speech synthesis runs on CPU without Python and without internet.
+- **Schedules and one-time tasks.** Pick a date and time for a single run or set up a repeat. You can also simply ask the assistant to set a reminder, move it to the evening or cancel it. A task's result can be delivered to Telegram.
+- 🖼️ **Questions about an image.** `Ctrl+V` in the assistant chat — send a screenshot or a photo together with your question; the image viewer opens attachments from the chat and from meeting history.
+- 🔐 **Password vault and file storage.** A local encrypted vault for credentials and notes, plus managed file/attachment storage — all inside your profile, no cloud.
 
 ## What it looks like
 
-<p align="center"><img src="docs/images/overlay_hero.png" width="420"/></p>
+<p align="center"><img src="docs/manuals/screenshots/bb/02-overlay-answer.png" alt="Chat in the dark theme: the auto-router picked the Aurora project, questions and answers are visible in the feed" width="640"/></p>
 
 ## How it works
 
@@ -61,20 +66,15 @@ All recognition and all generation can run right on your computer, without the c
 
 > ### 👉 [Download from the releases page](https://github.com/liveinno/brainstorm-buddy/releases)
 
-There are two installer versions — pick one:
-
-| Version | What's inside | Size |
-|---|---|---|
-| **`BrainstormBuddy-Setup-Full.exe`** (recommended) | The app + offline **GigaAM and Whisper** models — everything works without internet right away, including file transcription and English | ~1 GB |
-| **`BrainstormBuddy-Setup-Lite.exe`** | The app + **GigaAM** (the live assistant offline). Whisper is downloaded on first use of file transcription | ~0.5 GB |
+Starting with 2.62.0 only **`BrainstormBuddy-Setup-Full.exe`** is released. The installer contains GigaAM and Whisper for offline speech recognition. No separate `.bin` file is needed. Answers from a cloud language model require internet.
 
 1. Open the releases page via the link above.
-2. Download **Full** (everything offline) or **Lite** (lighter, downloads Whisper when needed).
+2. Download **`BrainstormBuddy-Setup-Full.exe`**.
 3. Run the downloaded file. If Windows shows the blue SmartScreen window, click **“More info” → “Run anyway”** (this is normal for apps without a paid publisher signature).
 4. Go through the installation wizard (Next, Next, Install). A shortcut appears on the desktop and in the Start menu.
 5. Launch the app and go through the short built-in tutorial.
 
-📘 **User guide (Russian):** [PDF](https://github.com/liveinno/brainstorm-buddy/releases/download/v2.61.0/UserGuide_BB_2.61.0.pdf)
+📘 **User guides (2.77.5 edition):** [English PDF](https://github.com/liveinno/brainstorm-buddy/releases/download/v2.77.7/UserGuide_BB_2.77.5_EN.pdf) · [Russian PDF](https://github.com/liveinno/brainstorm-buddy/releases/download/v2.77.7/UserGuide_BB_2.77.5_RU.pdf)
 
 Uninstallation is standard: **Windows Settings → Apps → BrainstormBuddy → Uninstall**, or the “Uninstall” shortcut in the Start menu. Your settings and saved files are not touched during uninstallation.
 
@@ -84,18 +84,18 @@ Uninstallation is standard: **Windows Settings → Apps → BrainstormBuddy → 
 ```bash
 dotnet restore
 dotnet build -c Release
-dotnet publish BrainstormBuddy/BrainstormBuddy.csproj -c Release -r win-x64 --self-contained true -o publish/
+dotnet publish BrainstormBuddy/BrainstormBuddy.csproj -c Release -f net10.0-windows10.0.19041 -r win-x64 --self-contained true -o publish/
 ```
 
 The language model is any OpenAI-compatible service: local (LM Studio, LocalAI) or cloud. By default the app uses cloud OpenCode Go (`deepseek-v4.1-flash`) — only an API key is needed.
 
-Building the installers (Lite and Full, Inno Setup):
+Building the Full installer (Inno Setup):
 
 ```bash
-bash packaging/build-installer.sh   # → installer-inno/BrainstormBuddy-Setup-{Lite,Full}.exe
+bash packaging/build-installer.sh   # → installer-inno/BrainstormBuddy-Setup-Full.exe
 ```
 
-Before that, put the GigaAM v3 model into `artifacts/gigaam-v3/` (how to get it from the primary source — [`tools/gigaam_export`](tools/gigaam_export)): the `artifacts/` directory is not stored in git. Details and pitfalls — in [`docs/INSTALLER.md`](docs/INSTALLER.md).
+The build requires GigaAM, Whisper, the diarization model and libraries, and the OCR language files. The full list is checked by [`packaging/build-installer.sh`](packaging/build-installer.sh); the `artifacts/` directory is not stored in git.
 </details>
 
 ## 🔐 Where the models come from and how to verify
@@ -107,7 +107,7 @@ Both recognition models are taken from official open sources under the MIT licen
 | **GigaAM v3 (e2e CTC, int8)** — Russian recognition, the live assistant | [github.com/salute-developers/GigaAM](https://github.com/salute-developers/GigaAM) (SberDevices) | MIT |
 | **Whisper large-v3-turbo (ggml, q5_0)** — file transcription, English | [huggingface.co/ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3-turbo-q5_0.bin) | MIT |
 
-The app **never downloads anything in the background without your knowledge**: in the Full version both models are already bundled, in Lite Whisper is downloaded directly from HuggingFace only via a button in the settings (the address is visible in the app and in the source code).
+The Full installer contains both recognition models. Nothing extra needs to be downloaded to use them.
 
 How to verify yourself:
 
@@ -121,13 +121,13 @@ Everything is configured in **Settings** (`Ctrl+Shift+S`). Below are the section
 
 ### Speech recognition (STT)
 
-<img src="docs/images/settings_stt.png" width="640"/>
+<img src="docs/manuals/screenshots/bb/07-tab-stt.png" width="640"/>
 
 The main engine choice. **“Built-in GigaAM” works out of the box**: fast, Russian, no internet and no Docker, the model is already part of the installation. Whisper large-v3 is more accurate and adds punctuation and English, but is heavier (better on a GPU). There is also a local Docker server and your own external server. The **“Check the speed”** button shows how fast your exact hardware recognizes speech.
 
 ### LLM (language model)
 
-<img src="docs/images/settings_llm.png" width="640"/>
+<img src="docs/manuals/screenshots/bb/04b-tab-prompts.png" width="640"/>
 
 Here you choose the assistant's brain and the presets for scenarios (Interview, Meeting, Sales, Brainstorm, Translation and others).
 
@@ -135,25 +135,25 @@ Here you choose the assistant's brain and the presets for scenarios (Interview, 
 
 ### Resume
 
-<img src="docs/images/settings_resume.png" width="640"/>
+<img src="docs/manuals/screenshots/bb/11-tab-summary.png" width="640"/>
 
 Your profile: experience, projects, figures, plus what to avoid. The assistant takes facts strictly from here, so the more thoroughly you fill it in, the more accurate and honest the answers.
 
 ### Audio
 
-<img src="docs/images/settings_audio.png" width="640"/>
+<img src="docs/manuals/screenshots/bb/05-tab-audio.png" width="640"/>
 
 Speech segmentation mode (manual or auto, with smart gluing of cut-off thoughts), microphone and system audio selection, microphone test.
 
 ### Overlay
 
-<img src="docs/images/settings_overlay.png" width="640"/>
+<img src="docs/manuals/screenshots/bb/08-tab-overlay.png" width="640"/>
 
 Opacity, position, font size, theme (dark or light), interface language. Also here — **engineer mode**: off by default, so the main screen stays clean. Enable it if you want to see the fine sliders and the equalizer.
 
 ## Transcribing ready-made recordings
 
-<img src="docs/images/settings_filetrans.png" width="640"/>
+<img src="docs/manuals/screenshots/bb/14-file-transcription.png" width="640"/>
 
 Besides the live assistant there is a separate mode for already recorded meetings. The app recognizes ready-made audio and video (mp4, m4a, wav, webm and others) with the built-in GigaAM engine, locally and without internet. **Multi-file queue** — select several files at once, they are processed in turn, each gets its own record. A separate window holds the full transcript with time codes and speaker tags, an AI summary in the form of meeting minutes (the prompt is editable), the recognition history, export to `.txt` and the “Extract to memory” button. The recognition hardware is chosen there too: auto, CPU or a specific GPU. Opened from **Settings → “File transcription”**.
 
@@ -191,7 +191,7 @@ Windows 10 (build 18362 or newer) or Windows 11. A microphone and system audio. 
 
 ## License
 
-CC BY-NC-ND 4.0: free use and **verbatim** sharing with attribution for **non-commercial** purposes only. Commercial use and distribution of modified versions (forks, derivatives) are **not permitted** without separate permission. See [`LICENSE`](LICENSE).
+BrainstormBuddy — [CC BY-NC-ND 4.0](LICENSE): non-commercial use and distribution of unmodified copies with attribution are permitted. Commercial use or distribution of modified versions requires a separate permission. Third-party components keep [their own licenses](THIRD-PARTY-NOTICES.txt); in particular, the Silero 5.6 weights are CC BY-NC-SA 4.0.
 
 ## Stack
 

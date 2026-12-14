@@ -1,4 +1,5 @@
 using BrainstormBuddy.Ai;
+using BrainstormBuddy.Services;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 using Whisper.net;
@@ -120,6 +121,7 @@ public sealed class WhisperSttEngine : ISttEngine, IFileTranscriber
     // WAV (любой формат) → 16кГц mono float [-1..1]
     private static float[] WavTo16kMono(byte[] wav)
     {
+        using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Stt, wav.LongLength);
         using var ms = new MemoryStream(wav);
         using var reader = new WaveFileReader(ms);
         ISampleProvider sp = reader.ToSampleProvider();

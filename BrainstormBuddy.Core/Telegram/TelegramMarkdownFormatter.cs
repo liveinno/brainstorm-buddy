@@ -440,6 +440,23 @@ public static class TelegramMarkdownFormatter
         _ => ToTelegramHtml(markdown),
     };
 
+    /// <summary>Экранирует динамический фрагмент (имя, заголовок, путь) для
+    /// вставки в markdown-ввод команд/ответов: результат рендерится литералом
+    /// в любом parse_mode — '_'/'*'/скобки/углы не рвут разметку вокруг.</summary>
+    public static string EscapeInlineText(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        var sb = new StringBuilder(text.Length + 8);
+        foreach (var c in text)
+        {
+            if (c is '\\' or '*' or '_' or '`' or '[' or ']' or '~' or '|'
+                or '<' or '>' or '#')
+                sb.Append('\\');
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
     /// <summary>Признак валидного parse_mode-аргумента инструмента (null = дефолт из конфига).
     /// "Markdown" принимается, но апгрейдится до "MarkdownV2" — сырой legacy-режим не шлём.</summary>
     public static bool TryNormalizeParseModeArg(string? raw, out string? normalized, out string? error)
@@ -645,11 +662,48 @@ public static class TelegramMarkdownFormatter
             body = ReplaceTagToken(body, "br", "\n");
             body = StripTagToken(body, "p").Trim();
             if (summary.Length > 0) sb.Append("**> ").Append(summary).Append('\n');
-            foreach (var line in body.Split('\n'))
+            // Табличные строки и fenced-код внутри <details> НЕ укладываются в
+            // blockquote (blockquote — только инлайн-контент; <pre> внутрь нельзя).
+            // Выводим их сырыми строками: blockquote-цитата разрывается, а
+            // таблица/код отрендерятся обычными <pre>-блоками между цитатами.
+            var bodyLines = body.Replace("\r\n", "\n").Split('\n');
+            var inFence = false;
+            var inTable = false;
+            for (var bi = 0; bi < bodyLines.Length; bi++)
             {
-                var l = line.TrimEnd();
-                if (l.Length == 0) sb.Append('\n');
-                else sb.Append("> ").Append(l).Append('\n');
+                var rawLine = bodyLines[bi];
+                var t = rawLine.Trim();
+                var isFence = t.StartsWith("```") || t.StartsWith("~~~");
+                if (inFence)
+                {
+                    sb.Append(rawLine.TrimEnd()).Append('\n');
+                    if (isFence) inFence = false;
+                    continue;
+                }
+                if (isFence)
+                {
+                    inFence = true;
+                    inTable = false;
+                    sb.Append(rawLine.TrimEnd()).Append('\n');
+                    continue;
+                }
+                // Табличная строка: `|...|`, разделитель, GFM-строка перед
+                // разделителем либо продолжение уже открытого табличного ряда.
+                var isTableLine = t.Length > 0
+                    && (t.StartsWith('|') || IsTableSeparator(t)
+                        || (inTable && SplitTableRow(t).Length >= 2)
+                        || (!inTable && bi + 1 < bodyLines.Length
+                            && IsTableSeparator(bodyLines[bi + 1].Trim())
+                            && SplitTableRow(t).Length >= 2));
+                if (isTableLine)
+                {
+                    inTable = true;
+                    sb.Append(rawLine.TrimEnd()).Append('\n');
+                    continue;
+                }
+                inTable = false;
+                if (t.Length == 0) sb.Append('\n');
+                else sb.Append("> ").Append(rawLine.TrimEnd()).Append('\n');
             }
             sb.Append('\n');
             var closeEnd = markdown.IndexOf('>', close);

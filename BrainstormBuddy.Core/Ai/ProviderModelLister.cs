@@ -28,12 +28,18 @@ public static class ProviderModelLister
         string? apiKey,
         IEnumerable<string>? paths = null,
         CancellationToken ct = default,
-        string? model = null)
+        string? model = null,
+        HttpMessageHandler? handler = null,
+        TimeSpan? timeout = null)
     {
         var candidates = (paths ?? DefaultPaths(profile)).Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
         if (candidates.Count == 0) candidates.Add("/models");
 
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+        // handler — для юнит-тестов (сеть не используется); disposeHandler:false —
+        // чужой экземпляр не наш.
+        using var http = handler == null
+            ? new HttpClient { Timeout = timeout ?? TimeSpan.FromSeconds(20) }
+            : new HttpClient(handler, disposeHandler: false) { Timeout = timeout ?? TimeSpan.FromSeconds(20) };
         string? lastError = null;
         foreach (var path in candidates)
         {

@@ -48,6 +48,12 @@ internal sealed class GptLiveProtocol : IVoiceSessionProtocol
     private readonly VoiceProtocolContext _ctx;
     private readonly StringBuilder _assistantTurn = new();
     private readonly StringBuilder _userTurn = new();
+    // GPT-Live has no wire ID or cancel acknowledgement; track only caption boundaries.
+    private const int CaptionRestartGapMs = 1800;
+    private volatile string _captionResponseId = Guid.NewGuid().ToString("N");
+    private int _captionInterrupted;
+    private long _lastCaptionAudioAt;
+    private bool _discardCaptionFinal;
 
     /// <summary>session.started получен — до него аудио-кадры дропаются
     /// (AIMLAPI: «wait for session.started before sending audio»).</summary>
@@ -218,6 +224,8 @@ internal sealed class GptLiveProtocol : IVoiceSessionProtocol
     {
         if (!OutputProbablyActive)
             return Array.Empty<string>();
+        Interlocked.Exchange(ref _captionInterrupted, 1);
+        _ctx.EmitCaptionBoundary?.Invoke(new(_captionResponseId, Cancelled: true));
 
         var msg = new JsonObject
         {
@@ -418,6 +426,13 @@ internal sealed class GptLiveProtocol : IVoiceSessionProtocol
         catch (FormatException) { return; }
 
         Interlocked.Exchange(ref _lastOutputAudioUtcTicks, DateTime.UtcNow.Ticks);
+        var now = Environment.TickCount64;
+        if (now - _lastCaptionAudioAt >= CaptionRestartGapMs && Interlocked.Exchange(ref _captionInterrupted, 0) != 0)
+        {
+            _captionResponseId = Guid.NewGuid().ToString("N");
+            _discardCaptionFinal = true; // the journal still owns the pre-interrupt transcript
+        }
+        _lastCaptionAudioAt = now;
         // Состояние Speaking НЕ ставим: границы «реплика закончилась» на
         // проводе нет; если шлюз не пришлёт ни input_transcript, ни closed,
         // застрявшее Speaking держало бы визуал бесконечно (exit-декая у
@@ -425,7 +440,7 @@ internal sealed class GptLiveProtocol : IVoiceSessionProtocol
         // по буферу пайплайна, а границу хода даёт TranscriptCompleted при
         // смене говорящего — оба канала наблюдаемы без риска застревания.
         _ctx.EmitAudio(new VoiceAudioOutputChunk(
-            pcm, SessionRateHz, VoicePcm16.ComputeRms(pcm)));
+            pcm, SessionRateHz, VoicePcm16.ComputeRms(pcm)) { CaptionResponseId = _captionResponseId });
     }
 
     /// <summary>
@@ -447,6 +462,14 @@ internal sealed class GptLiveProtocol : IVoiceSessionProtocol
         if (other.Length > 0)
             FlushTranscript(role == VoiceTurnRole.User ? VoiceTurnRole.Assistant : VoiceTurnRole.User);
 
+        if (role == VoiceTurnRole.User && (other.Length > 0 || _lastCaptionAudioAt != 0))
+        {
+            _ctx.EmitCaptionBoundary?.Invoke(new(_captionResponseId, Cancelled: Volatile.Read(ref _captionInterrupted) != 0));
+            _captionResponseId = Guid.NewGuid().ToString("N");
+            _lastCaptionAudioAt = 0;
+            Interlocked.Exchange(ref _captionInterrupted, 0);
+        }
+
         if (role == VoiceTurnRole.User
             && _ctx.GetState() is VoiceTransportState.Speaking or VoiceTransportState.Thinking)
         {
@@ -455,7 +478,11 @@ internal sealed class GptLiveProtocol : IVoiceSessionProtocol
         }
 
         sb.Append(text);
-        _ctx.EmitTranscriptDelta(new VoiceTranscriptEvent(role, text, false));
+        _ctx.EmitTranscriptDelta(new VoiceTranscriptEvent(role, text, false)
+        {
+            AudioTranscript = role == VoiceTurnRole.Assistant && Volatile.Read(ref _captionInterrupted) == 0
+                ? new(_captionResponseId, TryString(root, "event_id")) : null,
+        });
     }
 
     private void FlushTranscript(VoiceTurnRole role)
@@ -464,7 +491,12 @@ internal sealed class GptLiveProtocol : IVoiceSessionProtocol
         if (sb.Length == 0) return;
         var text = sb.ToString();
         sb.Clear();
-        _ctx.EmitTranscriptCompleted(new VoiceTranscriptEvent(role, text, true));
+        _ctx.EmitTranscriptCompleted(new VoiceTranscriptEvent(role, text, true)
+        {
+            AudioTranscript = role == VoiceTurnRole.Assistant && !_discardCaptionFinal && Volatile.Read(ref _captionInterrupted) == 0
+                ? new(_captionResponseId, IsSnapshot: true) : null,
+        });
+        if (role == VoiceTurnRole.Assistant) _discardCaptionFinal = false;
     }
 
     private void FlushPendingTranscripts()

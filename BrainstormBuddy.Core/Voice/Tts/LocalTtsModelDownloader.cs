@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using BrainstormBuddy.Config;
 using ElBruno.QwenTTS.Pipeline;
 using ElBruno.QwenTTS.VoiceCloning.Pipeline;
@@ -15,15 +16,15 @@ namespace BrainstormBuddy.Voice.Tts;
 /// в Program Files без администратора. Явный config.ModelsDirectory уважается
 /// как приоритетный корень (приоритет 1 резолвера).
 ///
-/// Silero v4 — один файл ~39 МБ с models.silero.ai (официальный URL движка).
+/// Silero 5.6 — официальный пакет с закреплённым размером и SHA-256, включён в Full.
 /// Qwen3-TTS 0.6B ONNX (~5.6 ГБ) — VoiceCloningDownloader из пакета
 /// ElBruno.QwenTTS.VoiceCloning: докачивает недостающие файлы (resume), репозиторий
 /// elbruno/Qwen3-TTS-12Hz-0.6B-Base-ONNX даёт ту же раскладку, что artifacts\tts.
 /// </summary>
 public sealed class LocalTtsModelDownloader : ILocalTtsModelDownloader
 {
-    /// <summary>Официальный URL Silero v4 RU (models.silero.ai, тот же host у snakers4/silero-models).</summary>
-    public const string SileroModelUrl = "https://models.silero.ai/models/tts/ru/v4_ru.pt";
+    /// <summary>Официальный пакет русских голосов Silero 5.6.</summary>
+    public const string SileroModelUrl = "https://models.silero.ai/models/tts/ru/v5_6_ru.pt";
 
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
@@ -55,7 +56,7 @@ public sealed class LocalTtsModelDownloader : ILocalTtsModelDownloader
     {
         switch (kind)
         {
-            case LocalTtsEngineKind.SileroV4:
+            case LocalTtsEngineKind.SileroV56:
                 await EnsureSileroAsync(modelsRoot, progress, ct).ConfigureAwait(false);
                 break;
             case LocalTtsEngineKind.Qwen3Tts:
@@ -96,53 +97,51 @@ public sealed class LocalTtsModelDownloader : ILocalTtsModelDownloader
 
     private async Task EnsureSileroAsync(string modelsRoot, IProgress<string>? progress, CancellationToken ct)
     {
-        var dir = Path.Combine(modelsRoot, "silero-v4");
-        var target = Path.Combine(dir, LocalTtsModelResolver.SileroModelFileName);
-        if (File.Exists(target)) return;
+        var dir = Path.Combine(modelsRoot, SileroV56Assets.DirectoryName);
+        var target = Path.Combine(dir, SileroV56Assets.ModelFileName);
+        if (File.Exists(target))
+        {
+            await using var existing = File.OpenRead(target);
+            if (existing.Length == SileroV56Assets.ModelBytes && Matches(await SHA256.HashDataAsync(existing, ct).ConfigureAwait(false))) return;
+        }
 
         Directory.CreateDirectory(dir);
-        var tmp = target + ".part";
-        progress?.Report("Silero v4: скачивание v4_ru.pt (~39 МБ)…");
+        var tmp = target + "." + Guid.NewGuid().ToString("N") + ".part";
+        progress?.Report("Silero 5.6: скачивание русских голосов (141 МиБ)…");
         try
         {
-            // ResponseHeadersRead: поток стартует сразу, файл пишется инкрементально
-            // с процентом по Content-Length (не ждём весь ответ в памяти).
-            using var response = await _http.GetAsync(
-                SileroModelUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            using var response = await _http.GetAsync(SileroModelUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
-            var total = response.Content.Headers.ContentLength ?? 0;
+            if (response.Content.Headers.ContentLength is long len && len != SileroV56Assets.ModelBytes)
+                throw new InvalidDataException("Размер пакета не совпадает с официальной моделью Silero 5.6.");
+
             await using var input = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            await using var output = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None,
-                1 << 16, useAsync: true);
-            var buffer = new byte[1 << 16];
-            long readTotal = 0;
-            var lastPct = -1;
-            while (true)
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            long total = 0;
+            int previous = -1;
+            await using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
             {
-                var read = await input.ReadAsync(buffer, ct).ConfigureAwait(false);
-                if (read == 0) break;
-                await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                readTotal += read;
-                if (total > 0)
+                var buffer = new byte[65536];
+                int n;
+                while ((n = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) != 0)
                 {
-                    var pct = (int)(readTotal * 100 / total);
-                    if (pct != lastPct && pct % 5 == 0)
-                    {
-                        lastPct = pct;
-                        progress?.Report($"Silero v4: скачивание v4_ru.pt — {pct}%");
-                    }
+                    total += n;
+                    if (total > SileroV56Assets.ModelBytes) throw new InvalidDataException("Скачанный пакет Silero 5.6 слишком большой.");
+                    hash.AppendData(buffer, 0, n);
+                    await output.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
+                    var step = (int)(total * 20 / SileroV56Assets.ModelBytes);
+                    if (step != previous) { previous = step; progress?.Report($"Silero 5.6: скачано {step * 5}%"); }
                 }
             }
-            await output.FlushAsync(ct).ConfigureAwait(false);
+            if (total != SileroV56Assets.ModelBytes || !Matches(hash.GetHashAndReset()))
+                throw new InvalidDataException("Проверка Silero 5.6 не пройдена: размер или SHA-256 не совпал. Файл не установлен.");
+            ct.ThrowIfCancellationRequested();
+            File.Move(tmp, target, overwrite: true);
+            progress?.Report("Silero 5.6: модель загружена и проверена");
         }
-        catch
-        {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* частичка удалится при следующей попытке */ }
-            throw;
-        }
-        // Атомарная подстановка: полуфайл никогда не попадает под резолвер как «модель».
-        File.Move(tmp, target, overwrite: true);
-        progress?.Report("Silero v4: модель загружена");
+        finally { File.Delete(tmp); }
+
+        static bool Matches(byte[] digest) => Convert.ToHexStringLower(digest) == SileroV56Assets.Sha256;
     }
 
     private async Task EnsureQwenAsync(string modelsRoot, IProgress<string>? progress, CancellationToken ct)

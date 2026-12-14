@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         ResizeMode="CanResize" ShowInTaskbar="False" Topmost="True"
-        MinWidth="360" MinHeight="280"
+        MinWidth="540" MinHeight="280"
         Title="BrainstormBuddy Image Viewer" Opacity="0"
         AutomationProperties.AutomationId="ImageViewerWindow"
         Loaded="OnLoaded" KeyDown="OnKeyDown">
@@ -141,36 +141,48 @@
                 </StackPanel>
             </Grid>
 
-            <!-- Нижняя панель: вписать / 100% / - / % / + -->
+            <!-- Нижняя панель: слева действия с оригиналом (копировать/сохранить —
+                 байты оригинала, не экранный кадр), по центру вписать / 100% / - / % / + -->
             <Border Grid.Row="2" Background="{DynamicResource BgMediumBrush}"
                     BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0">
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center"
-                            VerticalAlignment="Center">
-                    <Button x:Name="FitBtn" Style="{StaticResource ViewerTextBtn}"
-                            AutomationProperties.AutomationId="FitBtn"
-                            Content="{DynamicResource L_ImgFit}" Click="OnFitClick"/>
-                    <Button x:Name="OneToOneBtn" Style="{StaticResource ViewerTextBtn}"
-                            AutomationProperties.AutomationId="OneToOneBtn"
-                            Content="100%" Click="OnOneToOneClick" Margin="6,0,0,0"/>
-                    <Button x:Name="ZoomOutBtn" Style="{StaticResource ViewerIconBtn}"
-                            Width="32" Height="32"
-                            AutomationProperties.AutomationId="ZoomOutBtn"
-                            Click="OnZoomOutClick" Margin="14,0,0,0">
-                        <Path Data="{DynamicResource GeoImgMinus}" Stroke="{DynamicResource TextBrightBrush}"
-                              StrokeThickness="2" Width="14" Height="14" Stretch="Uniform"/>
-                    </Button>
-                    <TextBlock x:Name="ZoomText" VerticalAlignment="Center" Width="52"
-                               TextAlignment="Center" FontSize="13"
-                               AutomationProperties.AutomationId="ZoomText"
-                               Foreground="{DynamicResource TextMutedBrush}" Text="100%"/>
-                    <Button x:Name="ZoomInBtn" Style="{StaticResource ViewerIconBtn}"
-                            Width="32" Height="32"
-                            AutomationProperties.AutomationId="ZoomInBtn"
-                            Click="OnZoomInClick">
-                        <Path Data="{DynamicResource GeoImgPlus}" Stroke="{DynamicResource TextBrightBrush}"
-                              StrokeThickness="2" Width="14" Height="14" Stretch="Uniform"/>
-                    </Button>
-                </StackPanel>
+                <DockPanel Margin="10,0,10,0" LastChildFill="False">
+                    <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="CopyBtn" Style="{StaticResource ViewerTextBtn}"
+                                AutomationProperties.AutomationId="CopyBtn"
+                                Content="{DynamicResource L_ImgViewerCopy}" Click="OnCopyClick"
+                                ToolTip="{DynamicResource L_ImgMenu_Copy}"/>
+                        <Button x:Name="SaveBtn" Style="{StaticResource ViewerTextBtn}"
+                                AutomationProperties.AutomationId="SaveBtn"
+                                Content="{DynamicResource L_ImgViewerSave}" Click="OnSaveAsClick" Margin="6,0,0,0"
+                                ToolTip="{DynamicResource L_ImgMenu_SaveAs}"/>
+                    </StackPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="FitBtn" Style="{StaticResource ViewerTextBtn}"
+                                AutomationProperties.AutomationId="FitBtn"
+                                Content="{DynamicResource L_ImgFit}" Click="OnFitClick"/>
+                        <Button x:Name="OneToOneBtn" Style="{StaticResource ViewerTextBtn}"
+                                AutomationProperties.AutomationId="OneToOneBtn"
+                                Content="100%" Click="OnOneToOneClick" Margin="6,0,0,0"/>
+                        <Button x:Name="ZoomOutBtn" Style="{StaticResource ViewerIconBtn}"
+                                Width="32" Height="32"
+                                AutomationProperties.AutomationId="ZoomOutBtn"
+                                Click="OnZoomOutClick" Margin="10,0,0,0">
+                            <Path Data="{DynamicResource GeoImgMinus}" Stroke="{DynamicResource TextBrightBrush}"
+                                  StrokeThickness="2" Width="14" Height="14" Stretch="Uniform"/>
+                        </Button>
+                        <TextBlock x:Name="ZoomText" VerticalAlignment="Center" Width="52"
+                                   TextAlignment="Center" FontSize="13"
+                                   AutomationProperties.AutomationId="ZoomText"
+                                   Foreground="{DynamicResource TextMutedBrush}" Text="100%"/>
+                        <Button x:Name="ZoomInBtn" Style="{StaticResource ViewerIconBtn}"
+                                Width="32" Height="32"
+                                AutomationProperties.AutomationId="ZoomInBtn"
+                                Click="OnZoomInClick">
+                            <Path Data="{DynamicResource GeoImgPlus}" Stroke="{DynamicResource TextBrightBrush}"
+                                  StrokeThickness="2" Width="14" Height="14" Stretch="Uniform"/>
+                        </Button>
+                    </StackPanel>
+                </DockPanel>
             </Border>
         </Grid>
     </Border>

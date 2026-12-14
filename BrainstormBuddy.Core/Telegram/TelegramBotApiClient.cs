@@ -462,7 +462,6 @@ public sealed class TelegramBotApiClient : IDisposable
 
         Directory.CreateDirectory(destDir);
         var name = SafeFileName(preferredFileName) ?? SafeFileName(Path.GetFileName(filePath)) ?? "telegram.bin";
-        var dest = UniquePath(Path.Combine(destDir, name));
 
         using var resp = await _http.GetAsync($"{_fileBase}/{filePath}",
             HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
@@ -471,24 +470,33 @@ public sealed class TelegramBotApiClient : IDisposable
         if (resp.Content.Headers.ContentLength is { } len && len > MaxDownloadBytes)
             throw new TelegramApiException("download", null, $"file too large ({len} bytes)");
 
-        await using (var input = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
-        await using (var output = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None))
+        await using var input = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var output = CreateDownloadFile(Path.Combine(destDir, name));
+        var dest = output.Name;
+        try
         {
-            var buffer = new byte[64 * 1024];
-            long total = 0;
-            int read;
-            while ((read = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+            await using (output)
             {
-                total += read;
-                if (total > MaxDownloadBytes)
+                var buffer = new byte[64 * 1024];
+                long total = 0;
+                int read;
+                while ((read = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
                 {
-                    try { output.Close(); File.Delete(dest); } catch { /* best effort */ }
-                    throw new TelegramApiException("download", null, "file too large (stream)");
+                    total += read;
+                    if (total > MaxDownloadBytes)
+                        throw new TelegramApiException("download", null, "file too large (stream)");
+                    await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
                 }
-                await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
             }
+            return dest;
         }
-        return dest;
+        catch
+        {
+            try { File.Delete(dest); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            throw;
+        }
     }
 
     public void Dispose()
@@ -751,18 +759,19 @@ public sealed class TelegramBotApiClient : IDisposable
         return string.IsNullOrEmpty(clean) ? null : clean;
     }
 
-    private static string UniquePath(string path)
+    private static FileStream CreateDownloadFile(string path)
     {
-        if (!File.Exists(path)) return path;
-        var dir = Path.GetDirectoryName(path) ?? "";
-        var stem = Path.GetFileNameWithoutExtension(path);
-        var ext = Path.GetExtension(path);
-        for (var i = 1; i < 1000; i++)
+        try
         {
-            var candidate = Path.Combine(dir, $"{stem}_{i}{ext}");
-            if (!File.Exists(candidate)) return candidate;
+            return new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         }
-        return Path.Combine(dir, $"{stem}_{Guid.NewGuid():N}{ext}");
+        catch (IOException) when (File.Exists(path))
+        {
+            var suffix = Guid.NewGuid().ToString("N");
+            var name = $"{Path.GetFileNameWithoutExtension(path)}_{suffix}{Path.GetExtension(path)}";
+            var unique = Path.Combine(Path.GetDirectoryName(path)!, name);
+            return new FileStream(unique, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        }
     }
 
     /// <summary>
@@ -908,6 +917,7 @@ public sealed class TelegramMessage
     [JsonPropertyName("from")] public TelegramUser? From { get; set; }
     [JsonPropertyName("chat")] public TelegramChat? Chat { get; set; }
     [JsonPropertyName("date")] public long Date { get; set; }
+    [JsonPropertyName("media_group_id")] public string? MediaGroupId { get; set; }
     [JsonPropertyName("text")] public string? Text { get; set; }
     [JsonPropertyName("caption")] public string? Caption { get; set; }
     [JsonPropertyName("photo")] public List<TelegramPhotoSize>? Photo { get; set; }

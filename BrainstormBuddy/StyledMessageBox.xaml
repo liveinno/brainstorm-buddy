@@ -19,28 +19,44 @@
         </Style>
     </Window.Resources>
 
-    <Grid Margin="14">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
+    <Border x:Name="DialogFrame" BorderBrush="{DynamicResource BorderBrush}">
+        <Grid Margin="14">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
 
-        <Grid Grid.Row="0">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
-            <!-- Глиф иконки (⚠/ℹ/?/✕), цвет — тематическая кисть; без иконки скрыт -->
-            <TextBlock x:Name="IconGlyph" Grid.Column="0" FontSize="22" Margin="0,0,12,0"
-                       VerticalAlignment="Top" Visibility="Collapsed"/>
-            <ScrollViewer Grid.Column="1" MaxHeight="380" VerticalScrollBarVisibility="Auto"
-                          HorizontalScrollBarVisibility="Disabled">
-                <TextBlock x:Name="MessageText" TextWrapping="Wrap" Style="{StaticResource BodyText}"
-                           Foreground="{DynamicResource TextBrush}"/>
-            </ScrollViewer>
+            <DockPanel x:Name="ConfirmHeader" Visibility="Collapsed" Margin="0,0,0,12">
+                <Button x:Name="CloseButton" DockPanel.Dock="Right" Style="{StaticResource IconButton}"
+                        ToolTip="{DynamicResource L_CloseBtn}" AutomationProperties.Name="{DynamicResource L_CloseBtn}"
+                        Click="OnCloseClick">
+                    <ContentControl Content="{DynamicResource IconClose}" Width="16" Height="16"/>
+                </Button>
+                <Border Background="Transparent" MouseLeftButtonDown="OnHeaderMouseDown">
+                    <TextBlock Text="{Binding Title, RelativeSource={RelativeSource AncestorType=Window}}"
+                               Style="{StaticResource DialogTitleText}" Foreground="{DynamicResource TextBrightBrush}"
+                               VerticalAlignment="Center" TextWrapping="Wrap"/>
+                </Border>
+            </DockPanel>
+
+            <Grid Grid.Row="1">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <!-- Глиф иконки (⚠/ℹ/?/✕), цвет — тематическая кисть; без иконки скрыт -->
+                <TextBlock x:Name="IconGlyph" Grid.Column="0" FontSize="22" Margin="0,0,12,0"
+                           VerticalAlignment="Top" Visibility="Collapsed"/>
+                <ScrollViewer Grid.Column="1" MaxHeight="380" VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled">
+                    <TextBlock x:Name="MessageText" TextWrapping="Wrap" Style="{StaticResource BodyText}"
+                               Foreground="{DynamicResource TextBrush}"/>
+                </ScrollViewer>
+            </Grid>
+
+            <StackPanel x:Name="ButtonsPanel" Grid.Row="2" Orientation="Horizontal"
+                        HorizontalAlignment="Right" Margin="0,16,0,0"/>
         </Grid>
-
-        <StackPanel x:Name="ButtonsPanel" Grid.Row="1" Orientation="Horizontal"
-                    HorizontalAlignment="Right" Margin="0,16,0,0"/>
-    </Grid>
+    </Border>
 </Window>

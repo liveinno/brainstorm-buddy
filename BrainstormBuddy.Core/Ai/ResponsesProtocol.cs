@@ -40,6 +40,7 @@ public static class ResponsesProtocol
     public static string BuildRequest(string model, string? instructions, string userText,
         IEnumerable<ChatMessage>? history, string? reasoningEffort, bool stream, int? maxOutputTokens = null)
     {
+        using var work = Services.BuddyModuleMeter.Measure(Services.BuddyWorkModule.Chat);
         var input = new JsonArray();
         // История идёт в хронологическом порядке, текущий вопрос — последним:
         // так же, как messages[] в чат-протоколе (контекст совпадает).

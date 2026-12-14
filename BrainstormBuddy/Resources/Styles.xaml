@@ -223,10 +223,10 @@
                                 Background="{TemplateBinding Background}"
                                 BorderBrush="{TemplateBinding BorderBrush}"
                                 BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="8"/>
+                                CornerRadius="8" SnapsToDevicePixels="False"/>
                         <Border x:Name="FocusRing" Grid.ColumnSpan="2"
                                 BorderBrush="{DynamicResource AccentSoftBrush}"
-                                BorderThickness="2" CornerRadius="8" IsHitTestVisible="False"
+                                BorderThickness="2" CornerRadius="8" IsHitTestVisible="False" SnapsToDevicePixels="False"
                                 Visibility="Collapsed"/>
                         <ToggleButton x:Name="ToggleButton" Grid.Column="0" Grid.ColumnSpan="2"
                                       IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"

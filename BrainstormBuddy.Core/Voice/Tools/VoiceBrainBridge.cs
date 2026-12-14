@@ -164,9 +164,11 @@ public static partial class VoiceSpeechSanitizer
 /// </summary>
 public sealed class VoiceBrainBridge : IVoiceBrainBridge, IDisposable
 {
+    private sealed record JobEntry(CancellationTokenSource Cts, VoiceDelegatedJobInfo Info);
+
     private readonly IVoiceMainLlmHost _host;
     private readonly LoggingService? _logger;
-    private readonly ConcurrentDictionary<string, CancellationTokenSource> _jobs = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, JobEntry> _jobs = new(StringComparer.Ordinal);
     private int _activeJobCount;
     private int _jobSeq;
     private int _disposed;
@@ -182,6 +184,10 @@ public sealed class VoiceBrainBridge : IVoiceBrainBridge, IDisposable
     public int ActiveJobCount => Volatile.Read(ref _activeJobCount);
 
     /// <inheritdoc />
+    public IReadOnlyList<VoiceDelegatedJobInfo> ActiveJobs
+        => _jobs.Values.Select(j => j.Info).ToList();
+
+    /// <inheritdoc />
     public event Action<int>? ActiveJobCountChanged;
 
     /// <inheritdoc />
@@ -195,7 +201,8 @@ public sealed class VoiceBrainBridge : IVoiceBrainBridge, IDisposable
         string? meetingKey,
         Func<VoiceDelegationCompleted, Task>? onCompletedAsync = null,
         string? originCallId = null,
-        BuddyToolScope? toolScope = null)
+        BuddyToolScope? toolScope = null,
+        BuddyToolTurnState? turnState = null)
     {
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(VoiceBrainBridge));
@@ -205,7 +212,10 @@ public sealed class VoiceBrainBridge : IVoiceBrainBridge, IDisposable
         var seq = Interlocked.Increment(ref _jobSeq);
         var jobId = $"vjob-{seq}-{Guid.NewGuid():N}"[..17]; // 5+4+8: компактно, уникально в рамках сессии
         var cts = new CancellationTokenSource();
-        _jobs[jobId] = cts;
+        var preview = taskPrompt.Trim();
+        if (preview.Length > 140) preview = preview[..139].TrimEnd() + "…";
+        _jobs[jobId] = new JobEntry(cts, new VoiceDelegatedJobInfo(
+            jobId, preview, scope, outputMode, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
 
         var count = Interlocked.Increment(ref _activeJobCount);
         RaiseCountChanged(count);
@@ -215,13 +225,24 @@ public sealed class VoiceBrainBridge : IVoiceBrainBridge, IDisposable
         // из них BuddyToolContext{Actor=Delegation,ParentActor=Voice} и
         // intersection-scope для дочерних tool-вызовов (никакого разбора текста).
         var request = new VoiceDelegationRequest(
-            jobId, taskPrompt, scope, outputMode, meetingKey, originCallId, toolScope);
+            jobId, taskPrompt, scope, outputMode, meetingKey, originCallId, toolScope, turnState);
         _ = Task.Run(() => RunJobAsync(request, cts, onCompletedAsync), CancellationToken.None);
         return jobId;
     }
     /// <inheritdoc />
     public VoiceMeetingSnapshot PeekMeetingState(int maxRecentTurns = 8)
         => _host.GetMeetingSnapshot(Math.Clamp(maxRecentTurns, 1, 20));
+
+    /// <inheritdoc />
+    public bool CancelJob(string jobId)
+    {
+        if (string.IsNullOrWhiteSpace(jobId)) return false;
+        if (!_jobs.TryGetValue(jobId, out var entry)) return false;
+        try { entry.Cts.Cancel(); }
+        catch (ObjectDisposedException) { return false; }
+        _logger?.Info($"Voice delegation {jobId} cancel requested", "VoiceBridge");
+        return true;
+    }
 
     /// <summary>
     /// Отменяет все летящие делегирования (завершение голосовой сессии / выход
@@ -230,9 +251,9 @@ public sealed class VoiceBrainBridge : IVoiceBrainBridge, IDisposable
     /// </summary>
     public void CancelAll()
     {
-        foreach (var cts in _jobs.Values)
+        foreach (var entry in _jobs.Values)
         {
-            try { cts.Cancel(); }
+            try { entry.Cts.Cancel(); }
             catch (ObjectDisposedException) { /* гонка с finally-диспозом токена */ }
         }
     }

@@ -5,13 +5,14 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using BrainstormBuddy.Services;
 
 namespace BrainstormBuddy.Tools.Host;
 
 /// <summary>
 /// Поиск локального Chromium-браузера для встроенного фолбэка browser_*.
 /// Порядок фиксированный и тестируемый: BUDDY_BROWSER_EXE (явный override) →
-/// Edge (Win10/11, почти всегда есть) → Chrome → Chromium. Env и FS инжектируются
+/// Chrome → Edge → Chromium. Firefox does not implement the CDP backend.
 /// делегатами — юнит-тесты не зависят от машины.
 /// </summary>
 public static class BuddyBrowserLocator
@@ -19,8 +20,8 @@ public static class BuddyBrowserLocator
     /// <summary>Env-override пути к exe — приоритет выше автопоиска.</summary>
     public const string ExeEnvVar = "BUDDY_BROWSER_EXE";
 
-    /// <summary>Имена exe в приоритетном порядке: Edge → Chrome → Chromium.</summary>
-    public static readonly string[] ExeNames = { "msedge.exe", "chrome.exe", "chromium.exe" };
+    /// <summary>Поддерживаемые CDP-браузеры в порядке предпочтения.</summary>
+    public static readonly string[] ExeNames = { "chrome.exe", "msedge.exe", "chromium.exe" };
 
     /// <summary>Корневые каталоги установки браузеров (Program Files + LocalAppData).</summary>
     public static IReadOnlyList<string> CandidateRoots(
@@ -50,12 +51,13 @@ public static class BuddyBrowserLocator
 
         var rels = new[]
         {
-            Path.Combine("Microsoft", "Edge", "Application", "msedge.exe"),
             Path.Combine("Google", "Chrome", "Application", "chrome.exe"),
+            Path.Combine("Microsoft", "Edge", "Application", "msedge.exe"),
             Path.Combine("Chromium", "Application", "chrome.exe"),
         };
-        foreach (var root in CandidateRoots(getEnv))
-            foreach (var rel in rels)
+        var roots = CandidateRoots(getEnv);
+        foreach (var rel in rels)
+            foreach (var root in roots)
             {
                 var path = Path.Combine(root, rel);
                 if (fileExists(path)) return path;
@@ -86,6 +88,7 @@ public sealed class CdpBrowserRelayClient : IBrowserRelayClient, IBrowserRelayDi
     private readonly Func<string?> _findExe;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private Process? _proc;
+    private OwnedWindowsProcessSource? _ownedRootForMetrics;
     private int _port;
     private string? _wsUrl;
     private string? _targetId;
@@ -137,9 +140,12 @@ public sealed class CdpBrowserRelayClient : IBrowserRelayClient, IBrowserRelayDi
                 {
                     "open" => await CmdOpenAsync(args, cts.Token).ConfigureAwait(false),
                     "tabs" => await CmdTabsAsync(cts.Token).ConfigureAwait(false),
+                    "snapshot" when string.Equals((string?)args["view"], "links", StringComparison.OrdinalIgnoreCase) => await PageLinksAsync(Math.Max(0, (int?)args["offset"] ?? 0), (string?)args["href_contains"], cts.Token).ConfigureAwait(false),
+                    "snapshot" when string.Equals((string?)args["view"], "text", StringComparison.OrdinalIgnoreCase) => await PageTextAsync(Math.Max(0, (int?)args["offset"] ?? 0), (string?)args["match"], cts.Token).ConfigureAwait(false),
                     "snapshot" => await CmdSnapshotAsync(cts.Token).ConfigureAwait(false),
                     "screenshot" => await CmdScreenshotAsync(cts.Token).ConfigureAwait(false),
                     "act" => await CmdActAsync(args, cts.Token).ConfigureAwait(false),
+                    "type_search" => await CmdActAsync(args, cts.Token, searchOnly: true).ConfigureAwait(false),
                     "close" => await CmdCloseAsync(args, cts.Token).ConfigureAwait(false),
                     "vault_fill" => await CmdVaultFillAsync(args, cts.Token).ConfigureAwait(false),
                     _ => new JsonObject { ["ok"] = false, ["error"] = "unknown command: " + command },
@@ -165,8 +171,13 @@ public sealed class CdpBrowserRelayClient : IBrowserRelayClient, IBrowserRelayDi
     /// <summary>PID запущенного нами браузера (для логов/диагностики), null если нет.</summary>
     internal int? OwnPid => OwnProcessAlive ? _proc!.Id : null;
 
+    /// <summary>Only the root started by this client. Never starts or searches for a browser.</summary>
+    public WindowsProcessResourceSample? SampleOwnedBrowserRoot() =>
+        Volatile.Read(ref _ownedRootForMetrics)?.Sample();
+
     public void Dispose()
     {
+        Volatile.Write(ref _ownedRootForMetrics, null);
         try { _ws?.Dispose(); } catch { }
         try
         {
@@ -209,6 +220,7 @@ public sealed class CdpBrowserRelayClient : IBrowserRelayClient, IBrowserRelayDi
                     " --new-window about:blank",
             };
             _proc = Process.Start(psi) ?? throw new InvalidOperationException("browser process not started");
+            Volatile.Write(ref _ownedRootForMetrics, OwnedWindowsProcessSource.FromStartedProcess(_proc));
 
             // Ждём, пока CDP-endpoint поднимется (холодный старт профиля ~2-5с).
             var deadline = DateTime.UtcNow + StartTimeout;
@@ -489,6 +501,15 @@ public sealed class CdpBrowserRelayClient : IBrowserRelayClient, IBrowserRelayDi
         {
             await NavigateAsync(url!, ct).ConfigureAwait(false);
         }
+        // include_text=false — только навигация: title/url без чтения текста.
+        if (args["include_text"] is JsonValue it && it.TryGetValue<bool>(out var inc) && !inc)
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["mode"] = "embedded-chromium",
+                ["title"] = (string?)await EvalAsync("document.title", ct).ConfigureAwait(false),
+                ["url"] = (string?)await EvalAsync("location.href", ct).ConfigureAwait(false),
+            };
         return await PageInfoAsync(ct).ConfigureAwait(false);
     }
 
@@ -504,6 +525,34 @@ public sealed class CdpBrowserRelayClient : IBrowserRelayClient, IBrowserRelayDi
                     ["title"] = (string?)o["title"],
                 });
         return new JsonObject { ["ok"] = true, ["tabs"] = arr };
+    }
+
+    private static readonly Lazy<string> PageLinksScript = new(() =>
+    {
+        using var script = typeof(CdpBrowserRelayClient).Assembly.GetManifestResourceStream("Buddy.PageLinks.js")!;
+        using var reader = new StreamReader(script);
+        return reader.ReadToEnd();
+    });
+
+    // Зеркало view=links из расширения (та же buddyPageLinks): href_contains —
+    // литеральная подстрока по полному href, offset/next_offset — по совпавшим.
+    private async Task<JsonObject> PageLinksAsync(int offset, string? needle, CancellationToken ct)
+    {
+        var result = await EvalAsync($"(function(){{{PageLinksScript.Value}\nreturn buddyPageLinks({offset},{Js(needle ?? "")});}})()", ct).ConfigureAwait(false);
+        var obj = result as JsonObject ?? new JsonObject { ["unreadable"] = true, ["reason"] = "no page result" };
+        obj["ok"] = true; obj["mode"] = "embedded-chromium";
+        return obj;
+    }
+
+    // Зеркало view=text: bounded-окна текста страницы, match — литеральное
+    // ключевое слово; offset/next_offset — индекс вхождения (без match —
+    // char-позиция одного окна).
+    private async Task<JsonObject> PageTextAsync(int offset, string? match, CancellationToken ct)
+    {
+        var result = await EvalAsync($"(function(){{{PageLinksScript.Value}\nreturn buddyPageText({offset},{Js(match ?? "")});}})()", ct).ConfigureAwait(false);
+        var obj = result as JsonObject ?? new JsonObject { ["unreadable"] = true, ["reason"] = "no page result" };
+        obj["ok"] = true; obj["mode"] = "embedded-chromium";
+        return obj;
     }
 
     /// <summary>
@@ -524,10 +573,15 @@ public sealed class CdpBrowserRelayClient : IBrowserRelayClient, IBrowserRelayDi
         var inputs = await EvalAsync(
             "(function(){return [].slice.call(document.querySelectorAll('input,textarea')).slice(0,60).map(function(el){" +
             "var t=String(el.type||'text').toLowerCase();var isPw=t==='password';" +
+            "var searchable=el instanceof HTMLInputElement&&['text','search'].includes(t)&&!el.disabled&&!el.readOnly&&" +
+            "el.getClientRects().length>0&&(!el.autocomplete||['on','off'].includes(el.autocomplete))&&" +
+            "!(el.form&&el.form.querySelector('input[type=password]'))&&" +
+            "(t==='search'||el.getAttribute('role')==='searchbox'||!!el.closest('[role=search]')||" +
+            "/search|поиск|искать|найти/i.test([el.name,el.id,el.getAttribute('placeholder'),el.getAttribute('aria-label')].join(' ')));" +
             "return {ref:el.id?'#'+el.id:(el.name?'[name=\"'+el.name+'\"]':el.tagName.toLowerCase())," +
             "type:t,name:el.name||null,id:el.id||null," +
             "placeholder:(el.getAttribute('placeholder')||'').slice(0,120)||null," +
-            "autocomplete:el.getAttribute('autocomplete')||null," +
+            "autocomplete:el.getAttribute('autocomplete')||null,search:searchable," +
             "value:isPw?(el.value?'[REDACTED_PASSWORD]':''):String(el.value||'').slice(0,300)}})})()",
             ct).ConfigureAwait(false);
         if (inputs is JsonArray ia) info["inputs"] = ia;
@@ -540,16 +594,17 @@ public sealed class CdpBrowserRelayClient : IBrowserRelayClient, IBrowserRelayDi
             new JsonObject { ["format"] = "png" }, ct).ConfigureAwait(false);
         var data = (string?)res?["data"]
             ?? throw new InvalidOperationException("captureScreenshot returned no data");
-        var dir = Path.Combine(_dataDir(), "shots");
-        Directory.CreateDirectory(dir);
-        var path = Path.Combine(dir, $"browser-{DateTime.Now:yyyyMMdd-HHmmss-fff}.png");
-        await File.WriteAllBytesAsync(path, Convert.FromBase64String(data), ct).ConfigureAwait(false);
-        return new JsonObject { ["ok"] = true, ["screenshot"] = path };
+        return await BrowserCaptureReceipt.SaveAsync(Convert.FromBase64String(data), _dataDir(), ct).ConfigureAwait(false);
     }
 
-    private async Task<JsonObject> CmdActAsync(JsonObject args, CancellationToken ct)
+    // Same field checks as the extension, in the DOM operation that performs the write.
+    private const string SearchFieldGuard = "if(!(e instanceof HTMLInputElement)||!['text','search'].includes(e.type)||e.disabled||e.readOnly||!e.getClientRects().length||" +
+        "(e.autocomplete&&!['on','off'].includes(e.autocomplete))||e.form?.querySelector('input[type=password]')||" +
+        "!(e.type==='search'||e.getAttribute('role')==='searchbox'||e.closest('[role=search]')||/search|поиск|искать|найти/i.test([e.name,e.id,e.placeholder,e.getAttribute('aria-label')].join(' '))))return 'notsearch';";
+
+    private async Task<JsonObject> CmdActAsync(JsonObject args, CancellationToken ct, bool searchOnly = false)
     {
-        var action = ((string?)args["action"] ?? "").Trim().ToLowerInvariant();
+        var action = searchOnly ? "type" : ((string?)args["action"] ?? "").Trim().ToLowerInvariant();
         var selector = (string?)args["selector"];
         switch (action)
         {
@@ -645,12 +700,13 @@ public sealed class CdpBrowserRelayClient : IBrowserRelayClient, IBrowserRelayDi
                     return new JsonObject { ["ok"] = false, ["error"] = "selector is required for type" };
                 var r = (string?)await EvalAsync(
                     "(function(){var e=document.querySelector(" + Js(selector!) + ");" +
-                    "if(!e)return 'notfound';e.focus();e.value=" + Js(text) + ";" +
+                    "if(!e)return 'notfound';" + (searchOnly ? SearchFieldGuard : "") + "e.focus();e.value=" + Js(text) + ";" +
                     "e.dispatchEvent(new Event('input',{bubbles:true}));" +
                     "e.dispatchEvent(new Event('change',{bubbles:true}));return 'ok'})()",
                     ct).ConfigureAwait(false);
                 if (r == "notfound")
                     return new JsonObject { ["ok"] = false, ["error"] = "element not found: " + selector };
+                if (r != "ok") return new JsonObject { ["ok"] = false, ["error"] = "Select a visible search field from browser_snapshot. Other fields require approval." };
                 break;
             }
             case "scroll":
@@ -772,6 +828,14 @@ public sealed class FallbackBrowserRelayClient : IBrowserRelayClient, IBrowserRe
 
     public string? LastUnavailableReason { get; private set; }
 
+    /// <summary>Passively observes the launched root, even if a different relay now serves requests.</summary>
+    public WindowsProcessResourceSample? SampleOwnedBrowserRoot() => _embedded switch
+    {
+        CdpBrowserRelayClient own => own.SampleOwnedBrowserRoot(),
+        FallbackBrowserRelayClient nested => nested.SampleOwnedBrowserRoot(),
+        _ => null
+    };
+
     /// <summary>Текущий бэкенд исполнения: true — внешний релей, false — встроенный браузер.</summary>
     internal bool UsingEmbedded => !_relayReachable;
 
@@ -827,6 +891,9 @@ public sealed class FallbackBrowserRelayClient : IBrowserRelayClient, IBrowserRe
         => (_primary as IBrowserRelayDiagnostics)?.ExtensionConnected
             ?? (_embedded as IBrowserRelayDiagnostics)?.ExtensionConnected
             ?? false;
+    // Personal profile operations never fail over to a fresh managed CDP session.
+    internal IBrowserRelayClient? PersonalRelay => _primary is BrowserExtensionRelayHost ? _primary :
+        (_primary as FallbackBrowserRelayClient)?.PersonalRelay ?? (_embedded as FallbackBrowserRelayClient)?.PersonalRelay;
 
 
     // После первой выполненной embedded-команды у встроенного браузера есть

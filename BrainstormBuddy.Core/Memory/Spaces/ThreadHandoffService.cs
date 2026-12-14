@@ -23,6 +23,9 @@ public sealed record ThreadHandoffResult(
 /// и просмотра. При недоступной/пустой LLM — детерминированная заготовка
 /// выжимки (сжатие не отменяется, пользователь не теряет ход).
 /// </summary>
+/// <summary>Этапы Compact Handoff для прогресс-индикатора UI.</summary>
+public enum ThreadHandoffStage { Collecting, Summarizing, CreatingThread }
+
 public static class ThreadHandoffService
 {
     /// <summary>Лимит текста транскрипта в промпте (хвост важнее начала).</summary>
@@ -40,7 +43,8 @@ public static class ThreadHandoffService
         Func<string, CancellationToken, Task<string>> summarizeAsync,
         MemoryMeeting source,
         IReadOnlyList<MeetingJournalLine>? transcript,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Action<ThreadHandoffStage>? onStage = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(summarizeAsync);
@@ -51,6 +55,7 @@ public static class ThreadHandoffService
         var goal = source.PinnedGoalMarkdown?.Trim() ?? "";
         var prompt = BuildSummaryPrompt(transcript, goal);
 
+        onStage?.Invoke(ThreadHandoffStage.Summarizing);
         string? summary = null;
         try
         {
@@ -63,6 +68,7 @@ public static class ThreadHandoffService
             ? BuildFallbackSummary(transcript, goal)
             : summary.Trim();
 
+        onStage?.Invoke(ThreadHandoffStage.CreatingThread);
         var child = new MemoryMeeting
         {
             Title = NewThreadTitle(source, goal),

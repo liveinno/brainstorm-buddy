@@ -178,6 +178,11 @@ public interface IImageCapabilityService
     /// Неточный ответ → «не удалось подтвердить» (Unknown), НЕ Unsupported.</summary>
     Task<ImageSupportInfo> ProbeAsync(ImageCapabilityKey key, CancellationToken ct);
 
+    /// <summary>Проба по конкретному снапшоту настроек (поля окна настроек,
+    /// которые могут отличаться от сохранённых). Ключ кэша выводится из ЭТОГО
+    /// конфига — вердикт и запрос гарантированно об одном endpoint/модели.</summary>
+    Task<ImageSupportInfo> ProbeAsync(BrainstormBuddy.Config.ApiConfig api, CancellationToken ct);
+
     /// <summary>Зафиксировать вердикт реального запроса (вызывает транспорт после
     /// ответа API). ExplicitImageRejection → Unsupported на 7 дней.</summary>
     void RecordApiResult(ImageCapabilityKey key, ImageApiVerdict verdict, string? note);

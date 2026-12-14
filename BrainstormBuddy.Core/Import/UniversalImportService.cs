@@ -167,18 +167,34 @@ public sealed class UniversalImportService
 
         foreach (var src in conversations)
         {
-            ct.ThrowIfCancellationRequested();
-            await WaitIfPausedAsync(ct).ConfigureAwait(false);
+            // Отмена/пауза между диалогами: частичный итог сохраняется, без item-отчёта
+            // (диалог ещё не начат).
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                await WaitIfPausedAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { result.Canceled = true; break; }
+
             pos++;
             var conv = src;
-            progress?.Report(new ImportProgress("import", pos, total,
-                $"Импорт «{Short(conv.Title)}»…", conv.ExternalId));
+            // Детерминированный отчёт: Current — завершённые диалоги (без текущего).
+            progress?.Report(new ImportProgress("import", pos - 1, total,
+                UiText.Tr($"Диалог {pos} из {total}: «{Short(conv.Title)}»",
+                          $"Dialog {pos} of {total}: \"{Short(conv.Title)}\""),
+                conv.ExternalId));
+            ImportItemReport? item = null;
 
             try
             {
-                // Ленивая загрузка реплик (браузерные цели).
+                // Ленивая загрузка реплик (браузерные цели): длительность неизвестна
+                // → индетерминированная стадия.
                 if (conv.Messages.Count == 0 && options.ConversationLoader != null)
                 {
+                    progress?.Report(new ImportProgress("import", pos - 1, total,
+                        UiText.Tr($"Загрузка реплик «{Short(conv.Title)}»…",
+                                  $"Loading messages of \"{Short(conv.Title)}\"…"),
+                        conv.ExternalId, Indeterminate: true));
                     var loaded = await options.ConversationLoader(conv, ct).ConfigureAwait(false);
                     if (loaded != null) conv = loaded;
                 }
@@ -186,61 +202,110 @@ public sealed class UniversalImportService
                 if (_dedup.Contains(conv.Provider, conv.ExternalId) && !options.ReimportExisting)
                 {
                     result.SkippedDuplicates++;
-                    continue;
+                    item = new ImportItemReport(conv.ExternalId, conv.Title,
+                        ImportItemStatus.Duplicate);
                 }
-
-                var messages = Tail(conv.Messages, options.MaxMessagesPerConversation);
-                if (messages.Count == 0)
+                else
                 {
-                    // Пустой диалог: помечаем, чтобы превью следующего прогона
-                    // не предлагало его снова без толка? Нет — не импортирован,
-                    // оставляем видимым. Просто пропуск.
-                    result.SkippedEmpty++;
-                    continue;
-                }
-
-                switch (options.Mode)
-                {
-                    case ImportMode.ThreadArchive:
+                    var messages = Tail(conv.Messages, options.MaxMessagesPerConversation);
+                    if (messages.Count == 0)
                     {
-                        var meetingId = ImportThread(conv, messages, options);
-                        _dedup.Mark(conv.Provider, conv.ExternalId, meetingId);
-                        result.Imported++;
-                        break;
+                        // Пустой диалог не помечаем в дедупе — превью следующего
+                        // прогона покажет его снова. Просто пропуск.
+                        result.SkippedEmpty++;
+                        item = new ImportItemReport(conv.ExternalId, conv.Title,
+                            ImportItemStatus.Empty);
                     }
-                    case ImportMode.MemoryFacts:
+                    else
                     {
-                        var meetingId = ImportThread(conv, messages, options);
-                        await WaitIfPausedAsync(ct).ConfigureAwait(false);
-                        progress?.Report(new ImportProgress("facts", pos, total,
-                            $"Извлечение фактов «{Short(conv.Title)}»…", conv.ExternalId));
-                        var candidates = await ExtractFactsAsync(conv, messages, options, result, ct)
-                            .ConfigureAwait(false);
-                        var (saved, dups) = SaveFacts(candidates, options, meetingId, conv);
-                        result.FactsSaved += saved;
-                        result.FactsDuplicates += dups;
-                        _dedup.Mark(conv.Provider, conv.ExternalId, meetingId);
-                        result.Imported++;
-                        break;
-                    }
-                    case ImportMode.PlaybookStyle:
-                    {
-                        playbookSamples.AppendLine($"=== Диалог: {conv.Title} ({conv.Provider}) ===");
-                        AppendBudgeted(playbookSamples, messages,
-                            options.MaxPlaybookSampleChars);
-                        result.Imported++;
-                        break;
+                        switch (options.Mode)
+                        {
+                            case ImportMode.ThreadArchive:
+                            {
+                                var meetingId = ImportThread(conv, messages, options);
+                                _dedup.Mark(conv.Provider, conv.ExternalId, meetingId);
+                                result.Imported++;
+                                item = new ImportItemReport(conv.ExternalId, conv.Title,
+                                    ImportItemStatus.Imported);
+                                break;
+                            }
+                            case ImportMode.MemoryFacts:
+                            {
+                                var meetingId = ImportThread(conv, messages, options);
+                                await WaitIfPausedAsync(ct).ConfigureAwait(false);
+                                // Один LLM-вызов на диалог — длительность неизвестна.
+                                progress?.Report(new ImportProgress("facts", pos - 1, total,
+                                    UiText.Tr($"Извлечение фактов «{Short(conv.Title)}» — запрос к модели…",
+                                              $"Extracting facts from \"{Short(conv.Title)}\" — model request…"),
+                                    conv.ExternalId, Indeterminate: true));
+                                var (candidates, extError) = await ExtractFactsAsync(
+                                    conv, messages, options, result, ct).ConfigureAwait(false);
+                                if (extError != null)
+                                {
+                                    result.Errors++;
+                                    result.ErrorDetails.Add($"{conv.ExternalId}: {extError}");
+                                }
+                                var (saved, dups, invalid, storageErrors, factReports) =
+                                    SaveFacts(candidates, options, meetingId, conv);
+                                result.FactsSaved += saved;
+                                result.FactsDuplicates += dups;
+                                result.FactsInvalid += invalid;
+                                result.FactsStorageErrors += storageErrors;
+                                if (storageErrors > 0)
+                                {
+                                    result.Errors++;
+                                    result.ErrorDetails.Add($"{conv.ExternalId}: " + UiText.Tr(
+                                        $"хранилище: не сохранено фактов — {storageErrors}",
+                                        $"storage: facts not saved — {storageErrors}"));
+                                }
+                                _dedup.Mark(conv.Provider, conv.ExternalId, meetingId);
+                                result.Imported++;
+                                item = new ImportItemReport(conv.ExternalId, conv.Title,
+                                    ImportItemStatus.Imported,
+                                    FactsSaved: saved, FactsDuplicates: dups,
+                                    FactsInvalid: invalid, FactsStorageErrors: storageErrors,
+                                    Facts: factReports, Error: extError);
+                                break;
+                            }
+                            case ImportMode.PlaybookStyle:
+                            {
+                                playbookSamples.AppendLine($"=== Диалог: {conv.Title} ({conv.Provider}) ===");
+                                AppendBudgeted(playbookSamples, messages,
+                                    options.MaxPlaybookSampleChars);
+                                result.Imported++;
+                                item = new ImportItemReport(conv.ExternalId, conv.Title,
+                                    ImportItemStatus.Imported, PlaybookSampled: true);
+                                break;
+                            }
+                        }
                     }
                 }
             }
-            catch (OperationCanceledException) { result.Canceled = true; break; }
+            catch (OperationCanceledException)
+            {
+                result.Canceled = true;
+                item = new ImportItemReport(conv.ExternalId, conv.Title,
+                    ImportItemStatus.Canceled);
+            }
             catch (Exception ex)
             {
                 result.Errors++;
                 result.ErrorDetails.Add($"{conv.ExternalId}: {ex.Message}");
-                progress?.Report(new ImportProgress("error", pos, total,
-                    $"Ошибка «{Short(conv.Title)}»: {ex.Message}", conv.ExternalId));
+                item = new ImportItemReport(conv.ExternalId, conv.Title,
+                    ImportItemStatus.Error, Error: ex.Message);
+                progress?.Report(new ImportProgress("error", pos - 1, total,
+                    UiText.Tr($"Ошибка «{Short(conv.Title)}»: {ex.Message}",
+                              $"Error \"{Short(conv.Title)}\": {ex.Message}"),
+                    conv.ExternalId));
             }
+
+            if (item != null)
+            {
+                result.ItemReports.Add(item);
+                progress?.Report(new ImportProgress("item", pos, total,
+                    DescribeItem(item), conv.ExternalId, Item: item));
+            }
+            if (result.Canceled) break;
         }
 
         if (options.Mode == ImportMode.PlaybookStyle && !result.Canceled
@@ -275,7 +340,9 @@ public sealed class UniversalImportService
         }
 
         progress?.Report(new ImportProgress("done", total, total,
-            result.Canceled ? "Импорт остановлен" : "Импорт завершён"));
+            result.Canceled
+                ? UiText.Tr("Импорт остановлен", "Import stopped")
+                : UiText.Tr("Импорт завершён", "Import finished")));
         return result;
     }
 
@@ -412,17 +479,27 @@ public sealed class UniversalImportService
 
     // ─────────────────────── Режим 2: выжимка фактов ───────────────────────
 
-    private async Task<IReadOnlyList<ImportFactCandidate>> ExtractFactsAsync(
+    /// <summary>Экстракция фактов одного диалога. Возвращает кандидатов и текст
+    /// ошибки (null — успех). Ошибка укорачивается: провайдер может вернуть
+    /// фрагмент запроса — длинные тела не уходят в отчёты.</summary>
+    private async Task<(IReadOnlyList<ImportFactCandidate> Facts, string? Error)>
+        ExtractFactsAsync(
         ImportedConversation conv, List<ImportedMessage> messages,
         ImportOptions options, ImportResult result, CancellationToken ct)
     {
         if (options.FactExtractor != null)
-            return await options.FactExtractor(conv, ct).ConfigureAwait(false);
-        if (_api == null)
         {
-            result.ErrorDetails.Add($"{conv.ExternalId}: LLM-клиент не настроен");
-            return Array.Empty<ImportFactCandidate>();
+            try
+            {
+                var r = await options.FactExtractor(conv, ct).ConfigureAwait(false);
+                return (r ?? Array.Empty<ImportFactCandidate>(), null);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { return (Array.Empty<ImportFactCandidate>(), TrimError(ex.Message)); }
         }
+        if (_api == null)
+            return (Array.Empty<ImportFactCandidate>(),
+                UiText.Tr("LLM-клиент не настроен", "LLM client is not configured"));
 
         var transcript = Flatten(messages, options.MaxExtractionChars);
         var prompt =
@@ -440,10 +517,20 @@ public sealed class UniversalImportService
             new List<ChatMessage>(), ct, background: true).ConfigureAwait(false);
         result.PromptTokens += ask.PromptTokens;
         result.CompletionTokens += ask.CompletionTokens;
-        if (ask.Error != null || ask.Content == null)
-            return Array.Empty<ImportFactCandidate>();
-        return ParseFactCandidates(ask.Content, options.MaxFactsPerConversation);
+        if (ask.Error != null)
+            return (Array.Empty<ImportFactCandidate>(), TrimError(ask.Error));
+        if (ask.Content == null)
+            return (Array.Empty<ImportFactCandidate>(),
+                UiText.Tr("модель вернула пустой ответ", "model returned an empty response"));
+        return (ParseFactCandidates(ask.Content, options.MaxFactsPerConversation), null);
     }
+
+    private static string TrimError(string? err)
+    {
+        var e = (err ?? "").Replace('\n', ' ').Replace('\r', ' ').Trim();
+        return e.Length > 200 ? e[..200] + "…" : e;
+    }
+
 
     /// <summary>JSON-массив ответа → кандидаты (терпим к markdown-ограждениям).</summary>
     internal static List<ImportFactCandidate> ParseFactCandidates(string? content, int max)
@@ -490,8 +577,12 @@ public sealed class UniversalImportService
     /// <summary>Сохранить кандидатов с дедупликацией по (сфера + нормализованный
     /// текст). Сфера: явный space-атрибут LLM → выбранная пользователем сфера
     /// (FactsToProjectScope) → Global. PersonId и Status ставятся по атрибутам
-    /// (#17/#19/#20); после записи — people_sync и embed джобы. (saved, dups).</summary>
-    private (int saved, int dups) SaveFacts(IReadOnlyList<ImportFactCandidate> candidates,
+    /// (#17/#19/#20); после записи — people_sync и embed джобы.
+    /// По каждому кандидату — <see cref="ImportFactReport"/> со статусом
+    /// Saved/Duplicate/Invalid/StorageError для поэлементного отчёта мастера.</summary>
+    private (int saved, int dups, int invalid, int storageErrors,
+        List<ImportFactReport> reports) SaveFacts(
+        IReadOnlyList<ImportFactCandidate> candidates,
         ImportOptions options, long meetingId, ImportedConversation conv)
     {
         var chosenScope = options.FactsToProjectScope && options.ProjectId != null
@@ -502,15 +593,32 @@ public sealed class UniversalImportService
         foreach (var it in _store.ListItems(status: MemoryItemStatus.Active, limit: 20000))
             existing.Add($"{it.ScopeType}:{it.ScopeId?.ToString() ?? "-"}:{NormalizeFact(it.Content)}");
 
-        var saved = 0; var dups = 0;
+        var saved = 0; var dups = 0; var invalid = 0; var storageErrors = 0;
+        var reports = new List<ImportFactReport>(candidates.Count);
         foreach (var c in candidates)
         {
+            var content = (c?.Content ?? "").Trim();
+            var norm = NormalizeFact(content);
+            if (c == null || norm.Length < 4)
+            {
+                invalid++;
+                reports.Add(new ImportFactReport(content, c?.Type ?? "",
+                    ImportFactStatus.Invalid));
+                continue;
+            }
+
             var itemSpace = MemoryScopeResolver.ResolveSpace(_store, c.Space);
             var scope = itemSpace != null ? MemoryScopeType.Project : chosenScope;
             var scopeId = itemSpace ?? (scope == MemoryScopeType.Project ? chosenScopeId : null);
 
-            var key = $"{scope}:{scopeId?.ToString() ?? "-"}:{NormalizeFact(c.Content)}";
-            if (NormalizeFact(c.Content).Length < 4 || !existing.Add(key)) { dups++; continue; }
+            var key = $"{scope}:{scopeId?.ToString() ?? "-"}:{norm}";
+            if (!existing.Add(key))
+            {
+                dups++;
+                reports.Add(new ImportFactReport(content, c.Type,
+                    ImportFactStatus.Duplicate));
+                continue;
+            }
 
             var status = MemoryExtractor.MapStatus(c.Status);
             var item = new MemoryItem
@@ -519,7 +627,7 @@ public sealed class UniversalImportService
                 ScopeId = scopeId,
                 PersonId = MemoryScopeResolver.ResolvePerson(_store, c.Person),
                 Type = MapFactType(c.Type),
-                Content = c.Content,
+                Content = content,
                 Importance = c.Importance,
                 Confidence = c.Confidence,
                 // pending уважаем; superseded/invalidated из LLM описывают старую
@@ -531,8 +639,21 @@ public sealed class UniversalImportService
                     + $"external_id: {conv.ExternalId}",
                 Source = "import",
             };
-            _store.InsertItem(item);
-            saved++;
+            try
+            {
+                _store.InsertItem(item);
+                saved++;
+                reports.Add(new ImportFactReport(content, c.Type, ImportFactStatus.Saved));
+            }
+            catch (Exception ex)
+            {
+                // Хранилище отказало по одному факту — диалог продолжается,
+                // отказ фиксируется в отчёте и счётчике. В отчёт уходит только
+                // текст ошибки, без содержимого факта.
+                storageErrors++;
+                reports.Add(new ImportFactReport(content, c.Type,
+                    ImportFactStatus.StorageError, TrimError(ex.Message)));
+            }
         }
         // #17/#14: импорт — тот же контур памяти: people_sync (debounced) и
         // embed (векторный реколл без ожидания следующей встречи).
@@ -543,8 +664,9 @@ public sealed class UniversalImportService
             try { _store.EnqueueJob("embed"); }
             catch { /* без embed-джоб — лексический recall работает */ }
         }
-        return (saved, dups);
+        return (saved, dups, invalid, storageErrors, reports);
     }
+
 
     internal static string NormalizeFact(string s)
     {
@@ -609,6 +731,54 @@ public sealed class UniversalImportService
     }
 
     // ─────────────────────────── Утилиты ───────────────────────────
+
+
+    /// <summary>Однострочная локализованная сводка по диалогу — для этапа
+    /// "item" прогресса и строки лога мастера. Содержимое фактов не входит.</summary>
+    public static string DescribeItem(ImportItemReport item)
+    {
+        var title = $"«{Short(item.Title)}»";
+        switch (item.Status)
+        {
+            case ImportItemStatus.Duplicate:
+                return UiText.Tr($"— {title}: пропущен, уже импортирован",
+                                 $"— {title}: skipped, already imported");
+            case ImportItemStatus.Empty:
+                return UiText.Tr($"— {title}: пропущен, пустой диалог",
+                                 $"— {title}: skipped, empty conversation");
+            case ImportItemStatus.Error:
+                return UiText.Tr($"✗ {title}: {item.Error}",
+                                 $"✗ {title}: {item.Error}");
+            case ImportItemStatus.Canceled:
+                return UiText.Tr($"■ {title}: остановлен",
+                                 $"■ {title}: stopped");
+            default:
+                if (item.PlaybookSampled)
+                    return UiText.Tr($"✓ {title} — учтён в образце стиля",
+                                     $"✓ {title} — included in the style sample");
+                if (item.Error != null)
+                    return UiText.Tr(
+                        $"⚠ {title} — тред сохранён, факты не извлечены: {item.Error}",
+                        $"⚠ {title} — thread saved, facts not extracted: {item.Error}");
+                if (item.Facts != null)
+                {
+                    var s = UiText.Tr($"✓ {title} — фактов: {item.FactsSaved}",
+                                      $"✓ {title} — facts: {item.FactsSaved}");
+                    if (item.FactsDuplicates > 0)
+                        s += UiText.Tr($" · дубликаты: {item.FactsDuplicates}",
+                                       $" · duplicates: {item.FactsDuplicates}");
+                    if (item.FactsInvalid > 0)
+                        s += UiText.Tr($" · отклонено: {item.FactsInvalid}",
+                                       $" · rejected: {item.FactsInvalid}");
+                    if (item.FactsStorageErrors > 0)
+                        s += UiText.Tr($" · не сохранено: {item.FactsStorageErrors}",
+                                       $" · not saved: {item.FactsStorageErrors}");
+                    return s;
+                }
+                return UiText.Tr($"✓ {title} — сохранён",
+                                 $"✓ {title} — saved");
+        }
+    }
 
     private static List<ImportedMessage> Tail(List<ImportedMessage> messages, int max)
     {

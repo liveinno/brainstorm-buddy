@@ -60,6 +60,10 @@ public sealed class MemoryRecallService : IMemoryRecallService
     private string? _cachedTag;
     private Dictionary<long, MemoryItem>? _cachedItems;
     private List<(long ItemId, float[] Vec)>? _cachedVecs;
+    private long _vectorPayloadBytes;
+
+    /// <summary>Live float arrays in the recall index; excludes the model, SQLite and object overhead.</summary>
+    public long VectorPayloadBytes => Volatile.Read(ref _vectorPayloadBytes);
 
     public MemoryRecallService(IMemoryStore store, IMemoryEmbeddingProvider? embeddings,
         MemoryConfig config, LoggingService? log = null, IMemoryRanker? ranker = null,
@@ -110,32 +114,17 @@ public sealed class MemoryRecallService : IMemoryRecallService
         long? activeProjectId = null, Action<MemoryRecallTrace>? trace = null)
     {
         ArgumentNullException.ThrowIfNull(q);
-        var projects = _store.ListProjects();
-        var isolatedIds = projects.Where(p => p.IsIsolated).Select(p => p.Id).ToHashSet();
-        // Фильтр multi: только неизолированные id из списка роутера (даже если
-        // LLM вернул NDA-id — его отсекаем здесь жёстко).
-        var allowedIds = additionalProjectIds == null ? null
-            : additionalProjectIds.Where(id => !isolatedIds.Contains(id)).ToHashSet();
-        var activeIsolated = activeProjectId.HasValue
-            && isolatedIds.Contains(activeProjectId.Value);
-        var activePid = activeProjectId;
-
-        bool ExtraVisible(MemoryItem it)
-        {
-            if (it.ScopeType != MemoryScopeType.Project || it.ScopeId is not { } pid)
-                return true; // Global/Person/Meeting-факты не привязаны к NDA-проекту
-            var isolated = isolatedIds.Contains(pid);
-            if (isolated)
-                // NDA-факт виден только внутри своего же изолированного пространства.
-                return activeIsolated && activePid == pid;
-            return allowedIds == null || allowedIds.Contains(pid);
-        }
+        var canRead = MemoryFactVisibility.ForTurn(_store, activeProjectId);
+        var allowedIds = additionalProjectIds?.ToHashSet();
+        bool ExtraVisible(MemoryItem it) => canRead(it) &&
+            (allowedIds == null || it.ScopeType != MemoryScopeType.Project ||
+             it.ScopeId is not long pid || pid == activeProjectId || allowedIds.Contains(pid));
 
         // scope=Project явного пространства (пользователь внутри конкретного
         // пространства) сохраняет своё жёсткое ограничение, дополнительно
         // отсекая чужие NDA-факты. Null-scope запрос тоже прогоняем через
         // фильтр — иначе q.Scope=null «всё видно» утёк бы NDA-факты.
-        var cross = q.Scope == MemoryScopeType.Project
+        var cross = q.Scope is MemoryScopeType.Project or MemoryScopeType.Global
             ? q
             : q with { Scope = null, ScopeId = null };
         return await RecallCoreAsync(cross, ct, trace, ExtraVisible).ConfigureAwait(false);
@@ -294,7 +283,7 @@ public sealed class MemoryRecallService : IMemoryRecallService
         }
 
         var hits = _ranker.Rank(query, fts, vec ?? new List<(MemoryItem, double)>());
-        _log?.Debug($"Memory recall: '{query.Text}' → {hits.Count} hits " +
+        _log?.Debug($"Memory recall: queryChars={query.Text.Length} → {hits.Count} hits " +
                     $"(fts={fts.Count}, vec={vec?.Count ?? 0})", LogCategory);
         trace?.Invoke(new MemoryRecallTrace(ftsCandidates, vectorCandidates, hits.Count,
             embeddingsAvailable, embeddingsFailed));
@@ -493,6 +482,7 @@ public sealed class MemoryRecallService : IMemoryRecallService
             if (_cachedItems == null || _cachedVecs == null ||
                 _cachedRevision != _store.DataRevision || _cachedTag != tag)
             {
+                using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Memory);
                 // Ревизию берём ДО чтений: запись посреди загрузки даст лишний
                 // rebuild (безопасно), а не «новая ревизия на старых данных».
                 var rev = _store.DataRevision;
@@ -501,6 +491,7 @@ public sealed class MemoryRecallService : IMemoryRecallService
                                     .Where(e => string.IsNullOrEmpty(tag) || e.Model == tag)
                                     .Select(e => (e.ItemId, e.Vec))
                                     .ToList();
+                Volatile.Write(ref _vectorPayloadBytes, _cachedVecs.Sum(e => e.Vec.LongLength * sizeof(float)));
                 _cachedRevision = rev;
                 _cachedTag = tag;
                 _log?.Debug($"Memory recall: vector index rebuilt, {_cachedVecs.Count} embeddings " +

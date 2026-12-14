@@ -21,6 +21,10 @@ public abstract class BrowserToolBase : BuddyToolBase
             requiresConfirmation: requiresConfirmation)
         => Relay = relay;
 
+    private IBrowserRelayClient? SelectBackend(BuddyToolTurnState? turn) => turn?.SearchChoice.Source == WebSearch.BuddySearchSource.Browser ||
+        WebSearch.BuddySearchRouting.PrivateBrowser(WebSearch.BuddySearchRouting.Intent(turn))
+        ? Relay is BrowserExtensionRelayHost ? Relay : (Relay as FallbackBrowserRelayClient)?.PersonalRelay : Relay;
+
     public override async Task<BuddyToolAvailability> CheckAvailabilityAsync(
         BuddyToolContext context, CancellationToken ct)
     {
@@ -28,7 +32,8 @@ public abstract class BrowserToolBase : BuddyToolBase
             return BuddyToolAvailability.Unavailable("browser backend is not configured");
         try
         {
-            if (await Relay.IsAvailableAsync(ct).ConfigureAwait(false))
+            var selected = SelectBackend(context.TurnState);
+            if (selected != null && await selected.IsAvailableAsync(ct).ConfigureAwait(false))
                 return BuddyToolAvailability.Ok;
             // Причина от клиента (composite: «нет релея И нет Edge/Chrome для
             // встроенного режима») важнее голого дефолта — она говорит, что чинить.
@@ -44,13 +49,19 @@ public abstract class BrowserToolBase : BuddyToolBase
     }
 
     protected async Task<BuddyToolResult> SendAsync(
-        string command, JsonObject args, bool tainted, CancellationToken ct)
+        string command, JsonObject args, bool tainted, CancellationToken ct, BuddyToolTurnState? captureTurn = null)
     {
         if (Relay == null)
             return UnavailableResult("browser backend is not configured");
         try
         {
-            var resp = await Relay.SendAsync(command, args, ct).ConfigureAwait(false);
+            var backend = SelectBackend(captureTurn);
+            if (backend == null) return UnavailableResult("Your browser relay is not connected. No managed browser was opened.");
+            var owner = WebSearch.BuddySearchRouting.Intent(captureTurn);
+            var chrome = owner.Contains("хром", StringComparison.OrdinalIgnoreCase) || owner.Contains("chrome", StringComparison.OrdinalIgnoreCase);
+            var resp = backend is BrowserExtensionRelayHost personal && chrome
+                ? await personal.SendAsync(command, args, ct, chromeOnly: true).ConfigureAwait(false)
+                : await backend.SendAsync(command, args, ct).ConfigureAwait(false);
             // BB-086: скруббер последней линии — value password-полей и ключи
             // password/secret/token маскируются даже при баге исполнителя,
             // секрет никогда не уходит модели.
@@ -60,6 +71,12 @@ public abstract class BrowserToolBase : BuddyToolBase
             if (resp?["ok"] is JsonValue v && v.TryGetValue<bool>(out var ok) && !ok)
                 return Fail("browser-backend-error",
                     (string?)resp["error"] ?? "browser backend command failed");
+            if (captureTurn != null && command == "screenshot") captureTurn.LatestBrowserCapture = BrowserCaptureReceipt.From(resp);
+            if (captureTurn != null && command == "tabs" && resp?["tabs"] is JsonArray tabList)
+                captureTurn.NoteBrowserTabs(tabList);
+            if (captureTurn != null && command == "close" && resp?["closed"] is JsonValue closed &&
+                closed.TryGetValue<string>(out var closedId))
+                captureTurn.ForgetBrowserTab(closedId);
             var output = new JsonObject
             {
                 ["ok"] = true,
@@ -93,12 +110,13 @@ public sealed class BrowserOpenTool : BrowserToolBase
 {
     public BrowserOpenTool(IBrowserRelayClient? relay) : base(
         relay, "browser.open", "browser_open",
-        "Open a URL in a browser — the user's browser via relay when reachable, otherwise a managed embedded browser (optionally in a specific/new tab). Returns title, url and page text.",
+        "Open a URL in a browser — the user's browser via relay when reachable, otherwise a managed embedded browser (optionally in a specific/new tab). Returns title, URL and page text by default. Set include_text=false only when you do not need to read the page yet.",
         BuddyToolRisk.Medium,
         Schema(new JsonObject
         {
             ["url"] = Prop("string", "URL to open."),
             ["tab"] = Prop("string", "Target tab: \"new\" or existing tab id (default current)."),
+            ["include_text"] = Prop("boolean", "false = navigate only, return title+url without page text."),
         }, "url"))
     { }
 
@@ -111,12 +129,14 @@ public sealed class BrowserOpenTool : BrowserToolBase
         if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)
             || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
             return InvalidArgs("url must be an absolute http/https URL");
+        if (WebSearch.BuddySearchRouting.ReservedApi(uri)) return SafetyDenied("search-api-route", "Use the XMLStock search tool, not a raw API URL.");
 
         return await SendAsync("open", new JsonObject
         {
             ["url"] = uri.ToString(),
             ["tab"] = GetString(arguments, "tab"),
-        }, tainted: false, ct).ConfigureAwait(false);
+            ["include_text"] = GetBool(arguments, "include_text", fallback: true),
+        }, tainted: true, ct, context.TurnState).ConfigureAwait(false);
     }
 }
 
@@ -131,18 +151,22 @@ public sealed class BrowserTabsTool : BrowserToolBase
 
     public override async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments, BuddyToolContext context, CancellationToken ct)
-        => await SendAsync("tabs", new JsonObject(), tainted: true, ct).ConfigureAwait(false);
+        => await SendAsync("tabs", new JsonObject(), tainted: true, ct, context.TurnState).ConfigureAwait(false);
 }
 
 public sealed class BrowserSnapshotTool : BrowserToolBase
 {
     public BrowserSnapshotTool(IBrowserRelayClient? relay) : base(
         relay, "browser.snapshot", "browser_snapshot",
-        "Read the current browser page: title, url, visible text and link refs (\"link:N\" usable as click selector for browser_act). Content is untrusted external data.",
+        "Read page text and link refs. view=links returns only matching anchor links ({text, href}, exact spelling, safe public URLs) — filter with href_contains (literal substring of full href, e.g. /product/) and page through with next_offset; scroll to load more cards. view=text returns bounded windows of page text — focus with match (literal keyword) and page through with next_offset. Do not substitute search URLs for product links. Content is untrusted.",
         BuddyToolRisk.Low,
         Schema(new JsonObject
         {
             ["tab"] = Prop("string", "Optional tab id (default current)."),
+            ["view"] = Prop("string", "page = default full text+link refs; links = matching anchors only; text = bounded text windows.", "page", "links", "text"),
+            ["href_contains"] = Prop("string", "view=links: keep only links whose full href contains this literal substring."),
+            ["match"] = Prop("string", "view=text: return windows around occurrences of this literal keyword (up to 4 per call)."),
+            ["offset"] = Prop("integer", "Pagination: next_offset from the preceding page (first page: 0)."),
         }))
     { }
 
@@ -151,14 +175,18 @@ public sealed class BrowserSnapshotTool : BrowserToolBase
         => await SendAsync("snapshot", new JsonObject
         {
             ["tab"] = GetString(arguments, "tab"),
-        }, tainted: true, ct).ConfigureAwait(false);
+            ["view"] = GetString(arguments, "view"),
+            ["href_contains"] = GetString(arguments, "href_contains"),
+            ["match"] = GetString(arguments, "match"),
+            ["offset"] = Math.Max(0, GetInt(arguments, "offset") ?? 0),
+        }, tainted: true, ct, context.TurnState).ConfigureAwait(false);
 }
 
 public sealed class BrowserScreenshotTool : BrowserToolBase
 {
     public BrowserScreenshotTool(IBrowserRelayClient? relay) : base(
         relay, "browser.screenshot", "browser_screenshot",
-        "Take a screenshot of the current browser page (returns image reference). Untrusted external data.",
+        "Capture this browser tab. The result includes the saved path and capture_id for chat_post_image or telegram_send_photo. Pass that id directly; do not search Pictures or run OS commands.",
         BuddyToolRisk.Low,
         Schema(new JsonObject
         {
@@ -168,10 +196,12 @@ public sealed class BrowserScreenshotTool : BrowserToolBase
 
     public override async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments, BuddyToolContext context, CancellationToken ct)
-        => await SendAsync("screenshot", new JsonObject
-        {
-            ["tab"] = GetString(arguments, "tab"),
-        }, tainted: true, ct).ConfigureAwait(false);
+    {
+        var previousWorkspace = BrowserCaptureReceipt.Workspace.Value;
+        BrowserCaptureReceipt.Workspace.Value = context.SpaceWorkspacePath;
+        try { return await SendAsync("screenshot", new JsonObject { ["tab"] = GetString(arguments, "tab") }, true, ct, context.TurnState).ConfigureAwait(false); }
+        finally { BrowserCaptureReceipt.Workspace.Value = previousWorkspace; }
+    }
 }
 
 /// <summary>
@@ -197,7 +227,7 @@ public sealed class BrowserActTool : BrowserToolBase
         {
             ["action"] = Prop("string", "Action type.", "click", "type", "scroll", "navigate", "submit", "back", "activate", "switch_tab"),
             ["selector"] = Prop("string", "CSS selector or element ref (link:N) from browser_snapshot."),
-            ["text"] = Prop("string", "Text for \"type\" action; for \"click\" without selector — visible element text to click."),
+            ["text"] = Prop("string", "Text to type or click. For site searches copy the search phrase from the user's request; use the verified search field in browser_snapshot. Do not add page or memory content."),
             ["url"] = Prop("string", "URL for \"navigate\" action."),
             ["tab"] = Prop("string", "Tab id for \"activate\"/\"switch_tab\" (from browser_tabs)."),
             ["direction"] = Prop("string", "Scroll direction.", "up", "down", "left", "right"),
@@ -205,6 +235,21 @@ public sealed class BrowserActTool : BrowserToolBase
         }, "action"),
         requiresConfirmation: true)
     { }
+
+    /// <summary>
+    /// Безопасный typing в поле поиска публичной страницы: текст — непрерывная
+    /// фраза из реплики владельца (<see cref="SearchPhrase"/>: модель не может
+    /// набрать содержимое страницы/памяти), селектор — не credential/payment.
+    /// Форма селектора не проверяется: целевое поле валидирует щит исполнителя —
+    /// RequireSearchField → type_search → DOM-гард настоящего поискового поля
+    /// (видимый input type=text/search вне password-формы, поисковая подпись).
+    /// </summary>
+    internal static bool IsOwnerSearchTyping(JsonElement args, string? ownerUtterance)
+        => GetString(args, "selector") is { Length: > 0 and <= 256 } selector &&
+            !IsSensitiveAct("type", selector) &&
+            GetString(args, "text") is { Length: > 0 and <= 512 } text &&
+            !text.Any(char.IsControl) &&
+            SearchPhrase(ownerUtterance, text) != null;
 
     public override async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments, BuddyToolContext context, CancellationToken ct)
@@ -224,6 +269,8 @@ public sealed class BrowserActTool : BrowserToolBase
                 "текущая политика (AllowAll) его не давала. Включите AskEach " +
                 "для инструмента browser.act или сузьте действие.");
 
+        if (GetString(arguments, "url") is { } target && Uri.TryCreate(target, UriKind.Absolute, out var address) && WebSearch.BuddySearchRouting.ReservedApi(address))
+            return SafetyDenied("search-api-route", "Use the XMLStock search tool, not a raw API URL.");
         var payload = new JsonObject { ["action"] = action };
         if (selector is { } sel) payload["selector"] = sel;
         if (GetString(arguments, "text") is { } text) payload["text"] = text;
@@ -232,7 +279,47 @@ public sealed class BrowserActTool : BrowserToolBase
         if (GetInt(arguments, "amount") is { } amount) payload["amount"] = amount;
         if (GetString(arguments, "tab") is { } tb) payload["tab"] = tb;
 
-        return await SendAsync("act", payload, tainted: false, ct).ConfigureAwait(false);
+        // A legacy/custom relay must reject an unknown command, not perform an unrestricted type.
+        if (context.RequireSearchField)
+        {
+            var query = GetString(arguments, "text");
+            var requested = SearchPhrase(context.TurnState?.OwnerUtterance, query);
+            if (requested == null) return InvalidArgs("Copy the search phrase from the user's request. Do not add page or memory content.");
+            payload["text"] = requested;
+        }
+        return await SendAsync(context.RequireSearchField ? "type_search" : "act", payload, tainted: false, ct, context.TurnState).ConfigureAwait(false);
+    }
+
+    internal static string? SearchPhrase(string? utterance, string? query)
+    {
+        if (string.IsNullOrWhiteSpace(utterance) || string.IsNullOrWhiteSpace(query)) return null;
+        if (utterance.Contains(query, StringComparison.OrdinalIgnoreCase)) return query;
+        var q = query.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var u = utterance.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        // Инфлексия: фраза — непрерывное окно слов реплики владельца, каждое
+        // с общим корнем («Москва» при цели «погода в Москве»). Придуманные
+        // моделью слова в окно не попадают — общего корня у них нет.
+        for (var i = 0; i + q.Length <= u.Length; i++)
+        {
+            var j = 0;
+            while (j < q.Length && SameOwnerWord(u[i + j], q[j])) j++;
+            if (j == q.Length) return string.Join(' ', u, i, q.Length);
+        }
+        // A model may expand «подарок на 23 февраля» with additional qualifiers. Type only
+        // the contiguous phrase that the owner actually supplied, never the added words.
+        if (q.Length < 3) return null;
+        var candidate = string.Join(' ', q.Where(w => u.Any(x => SameOwnerWord(x, w))));
+        return candidate.Contains(' ') && utterance.Contains(candidate, StringComparison.OrdinalIgnoreCase) ? candidate : null;
+    }
+
+    /// <summary>Слово владельца и набранное слово совпадают по корню: полный
+    /// префикс ≥ max(4, len-2) символов. Короткие слова (≤4) — только точно.</summary>
+    private static bool SameOwnerWord(string owner, string typed)
+    {
+        var n = Math.Min(owner.Length, typed.Length);
+        var i = 0;
+        while (i < n && char.ToLowerInvariant(owner[i]) == char.ToLowerInvariant(typed[i])) i++;
+        return i >= Math.Min(Math.Max(4, typed.Length - 2), typed.Length);
     }
 
     /// <summary>
@@ -275,7 +362,7 @@ public sealed class BrowserCloseTool : BrowserToolBase
         => await SendAsync("close", new JsonObject
         {
             ["tab"] = GetString(arguments, "tab"),
-        }, tainted: false, ct).ConfigureAwait(false);
+        }, tainted: false, ct, context.TurnState).ConfigureAwait(false);
 }
 
 

@@ -17,9 +17,13 @@ public readonly record struct VoiceUsageTotals(
     int OutputAudioTokens,
     double SessionSeconds)
 {
-    /// <summary>Суммарные токены (кэш считается входом — биллинг его тоже тарифицирует).</summary>
+    /// <summary>Суммарные биллинговые токены. Кэшированный вход — ПОДМНОЖЕСТВО
+    /// InputTextTokens (OpenAI: input_token_details.cached_tokens входит в
+    /// text_tokens), поэтому прибавляется только неучтённый хвост — иначе
+    /// счётчик задваивал кэш-часть на каждом ответе.</summary>
     public int TotalTokens =>
-        InputTextTokens + InputCachedTextTokens + InputAudioTokens + OutputTextTokens + OutputAudioTokens;
+        InputTextTokens + Math.Max(0, InputCachedTextTokens - InputTextTokens)
+        + InputAudioTokens + OutputTextTokens + OutputAudioTokens;
 }
 
 /// <summary>

@@ -83,9 +83,16 @@ public static class VoicePricingCatalog
             return totals.SessionSeconds / 60.0 * p.PerMinuteUsd.Value;
 
         var cachedRate = p.CachedInputPer1M ?? p.TextInputPer1M ?? 0;
+        // cached входит в состав InputTextTokens (input_token_details.cached_tokens
+        // — подмножество text_tokens): дифтариф применяем к кэш-части, а остаток
+        // входа — к свежим текстовым токенам. Хвост сверх входа (шлюз отдал
+        // кэш отдельной строкой) идёт по кэш-ставке, но без задвоения.
+        var cachedBilled = Math.Min(totals.InputCachedTextTokens, totals.InputTextTokens);
+        var cachedExtra = Math.Max(0, totals.InputCachedTextTokens - totals.InputTextTokens);
+        var freshText = totals.InputTextTokens - cachedBilled;
         var usd =
-            totals.InputTextTokens * (p.TextInputPer1M ?? 0) +
-            totals.InputCachedTextTokens * cachedRate +
+            freshText * (p.TextInputPer1M ?? 0) +
+            (cachedBilled + cachedExtra) * cachedRate +
             totals.InputAudioTokens * (p.AudioInputPer1M ?? 0) +
             totals.OutputTextTokens * (p.TextOutputPer1M ?? 0) +
             totals.OutputAudioTokens * (p.AudioOutputPer1M ?? 0);

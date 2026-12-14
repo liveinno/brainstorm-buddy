@@ -57,6 +57,7 @@ internal sealed class GeminiLiveProtocol : IVoiceSessionProtocol
     private readonly bool _isAimlapi;
     private readonly StringBuilder _assistantTurn = new();
     private readonly StringBuilder _userTurn = new();
+    private string _captionResponseId = Guid.NewGuid().ToString("N");
 
     /// <summary>
     /// Граница локального среза: пока взведена, аудио и output-субтитры текущей
@@ -570,7 +571,7 @@ internal sealed class GeminiLiveProtocol : IVoiceSessionProtocol
                             : null);
                     _ctx.SetState(VoiceTransportState.Speaking);
                     _ctx.EmitAudio(new VoiceAudioOutputChunk(
-                        pcm, rate, VoicePcm16.ComputeRms(pcm)));
+                        pcm, rate, VoicePcm16.ComputeRms(pcm)) { CaptionResponseId = _captionResponseId });
                 }
             }
         }
@@ -585,7 +586,7 @@ internal sealed class GeminiLiveProtocol : IVoiceSessionProtocol
             {
                 _assistantTurn.Append(text);
                 _ctx.EmitTranscriptDelta(new VoiceTranscriptEvent(
-                    VoiceTurnRole.Assistant, text, false));
+                    VoiceTurnRole.Assistant, text, false) { AudioTranscript = new(_captionResponseId) });
             }
         }
 
@@ -618,6 +619,8 @@ internal sealed class GeminiLiveProtocol : IVoiceSessionProtocol
                 FlushAssistantTranscript();
             }
             _ctx.EmitRemoteInterrupted();
+            _ctx.EmitCaptionBoundary?.Invoke(new(_captionResponseId, Cancelled: true));
+            _captionResponseId = Guid.NewGuid().ToString("N");
             if (_ctx.GetState() is VoiceTransportState.Speaking or VoiceTransportState.Thinking)
                 _ctx.SetState(VoiceTransportState.Listening);
         }
@@ -629,11 +632,14 @@ internal sealed class GeminiLiveProtocol : IVoiceSessionProtocol
             if (Interlocked.Exchange(ref _suppressModelOutput, false))
             {
                 DiscardAssistantTranscript();
+                _ctx.EmitCaptionBoundary?.Invoke(new(_captionResponseId, Cancelled: true));
             }
             else
             {
                 FlushAssistantTranscript();
+                _ctx.EmitCaptionBoundary?.Invoke(new(_captionResponseId));
             }
+            _captionResponseId = Guid.NewGuid().ToString("N");
             if (_ctx.GetState() is VoiceTransportState.Speaking or VoiceTransportState.Thinking)
                 _ctx.SetState(VoiceTransportState.Listening);
         }
@@ -665,14 +671,29 @@ internal sealed class GeminiLiveProtocol : IVoiceSessionProtocol
         // с фолбэком на верхнеуровневые счётчики и snake_case.
         var inputText = DetailTokenCount(usage, "promptTokenDetails", "TEXT");
         var inputAudio = DetailTokenCount(usage, "promptTokenDetails", "AUDIO");
-        var outputText = DetailTokenCount(usage, "responseTokenDetails", "TEXT")
-            + DetailTokenCount(usage, "candidatesTokenDetails", "TEXT");
-        var outputAudio = DetailTokenCount(usage, "responseTokenDetails", "AUDIO")
-            + DetailTokenCount(usage, "candidatesTokenDetails", "AUDIO");
+        // responseTokenDetails и candidatesTokenDetails — ДВА имени одной
+        // разбивки ответа (generationConfig.candidates ↔ response): суммировать
+        // нельзя — шлюз шлёт обе с одинаковым содержимым, и выход задваивался.
+        var outTextDetail = DetailTokenCount(usage, "responseTokenDetails", "TEXT");
+        var outAudioDetail = DetailTokenCount(usage, "responseTokenDetails", "AUDIO");
+        var outputText = outTextDetail > 0 ? outTextDetail
+            : DetailTokenCount(usage, "candidatesTokenDetails", "TEXT");
+        var outputAudio = outAudioDetail > 0 ? outAudioDetail
+            : DetailTokenCount(usage, "candidatesTokenDetails", "AUDIO");
         if (inputText == 0 && inputAudio == 0)
+        {
+            // camelCase/snake_case — два написания одного поля, сумма
+            // задваивала вход при шлюзе, шлющем обе формы.
             inputText = TryInt(usage, "promptTokenCount") + TryInt(usage, "prompt_token_count");
+        }
         if (outputText == 0 && outputAudio == 0)
-            outputText = TryInt(usage, "responseTokenCount") + TryInt(usage, "candidatesTokenCount");
+        {
+            // responseTokenCount и candidatesTokenCount — тоже алиасы (один
+            // кандидат): берём первый ненулевой, сумма задваивала выход.
+            outputText = Math.Max(TryInt(usage, "responseTokenCount"), TryInt(usage, "response_token_count"));
+            if (outputText == 0)
+                outputText = Math.Max(TryInt(usage, "candidatesTokenCount"), TryInt(usage, "candidates_token_count"));
+        }
         // Несбрасывающий свод: AIMLAPI тарифицирует Gemini Live по ходам и
         // usageMetadata нового хода может быть меньше накопленной за сессию.
         var inText = Math.Max(_usageInText, inputText);
@@ -738,7 +759,10 @@ internal sealed class GeminiLiveProtocol : IVoiceSessionProtocol
         if (_assistantTurn.Length == 0) return;
         var text = _assistantTurn.ToString();
         _assistantTurn.Clear();
-        _ctx.EmitTranscriptCompleted(new VoiceTranscriptEvent(VoiceTurnRole.Assistant, text, true));
+        _ctx.EmitTranscriptCompleted(new VoiceTranscriptEvent(VoiceTurnRole.Assistant, text, true)
+        {
+            AudioTranscript = new(_captionResponseId, IsSnapshot: true),
+        });
     }
 
     /// <summary>Отбрасывает накопленный буфер субтитров обрезанной генерации без эмита.</summary>

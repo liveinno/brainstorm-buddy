@@ -8,6 +8,7 @@ using BrainstormBuddy.Ai;
 using BrainstormBuddy.Config;
 using BrainstormBuddy.Services;
 using BrainstormBuddy.Voice.Audio;
+using BrainstormBuddy.Voice.Tools;
 using BrainstormBuddy.Voice.Tts;
 
 using BrainstormBuddy.Voice.Transport;
@@ -47,10 +48,12 @@ namespace BrainstormBuddy.Voice.Local;
 /// </summary>
 public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUserTurnGate
 {
-    /// <summary>Фолбэк-ожидание результата инструмента от контроллера (registry свой — 15 с).
-    /// internal static (не const/readonly): offline-тестам нужен короткий таймаут
-    /// диспетча — иначе ветка «dispatch_timeout» проверяется только 20-с прогоном.</summary>
+    /// <summary>Ожидание результата обычного инструмента. Реестр даёт исполнителю 15 с.
+    /// Офлайн-тесты сокращают ожидание для проверки ошибки dispatch_timeout.</summary>
     internal static TimeSpan ToolResultWaitTimeout = TimeSpan.FromSeconds(20);
+
+    // Leave time for a terminal receipt to reach the transport after the registry deadline.
+    private static readonly TimeSpan SearchResultWaitTimeout = VoiceToolRegistry.SearchToolTimeout + TimeSpan.FromSeconds(5);
 
     /// <summary>Внутренний дедлайн join-ожиданий разборки сессии: зависший
     /// STT-consumer/TTS-прогрев/процессор ходов (или TTS/LLM внутри них,
@@ -139,6 +142,14 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
     private readonly record struct ChunkInfoRef(double SpeechDurationSec, double EndpointLatencySec, string Reason);
 
     private sealed record FollowUpItem(string Text, string TurnId);
+
+    /// <summary>Отложенный итог фонового поручения с готовым текстом озвучки
+    /// (<see cref="VoiceToolCallResult.DirectSpeech"/>): TTS-насос
+    /// синтезирует его напрямую — БЕЗ второго хода в LLM (результат звучит
+    /// немедленно, без двойной речи «ack + пересказ» и без обращения к
+    /// устаревшему ходу). <paramref name="ContextNote"/> всё равно пишется в
+    /// историю system-заметкой — следующие ходы модели знают исход джобы.</summary>
+    private sealed record DirectSpeechItem(string Text, string ContextNote, string TurnId);
 
     private readonly VoiceConfig _config;
     private readonly LocalVoiceSttResolver _sttResolver;
@@ -713,7 +724,7 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
             if (_turnQueue?.Reader.TryRead(out var dropped) == true)
             {
                 EmitDiagnostic(VoiceDiagnosticSeverity.Warning, "transport",
-                    dropped is FollowUpItem
+                    dropped is FollowUpItem or DirectSpeechItem
                         ? "turn queue full: dropped stale follow-up"
                         : "turn queue full: dropped oldest user utterance");
                 // Вытесненная user-реплика: её дельта уже показана, а процессор
@@ -845,8 +856,15 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
             return Task.CompletedTask;
         }
 
+        // DirectSpeech: готовый бриф озвучивается напрямую TTS-насосом —
+        // второй LLM-ход не нужен (немедленный слышимый итог, без дубля
+        // «модель пересказывает свой же ack»). Контекст-заметка идёт с
+        // элементом и попадёт в историю при обработке.
         var text = BuildFollowUpContext(result);
-        if (_turnQueue?.Writer.TryWrite(new FollowUpItem(text, NextTurnId())) != true)
+        object item = !string.IsNullOrWhiteSpace(result.DirectSpeech)
+            ? new DirectSpeechItem(result.DirectSpeech, text, NextTurnId())
+            : new FollowUpItem(text, NextTurnId());
+        if (_turnQueue?.Writer.TryWrite(item) != true)
             EmitDiagnostic(VoiceDiagnosticSeverity.Warning, "transport",
                 $"turn queue full: follow-up '{result.ToolName}' dropped");
         return Task.CompletedTask;
@@ -959,6 +977,9 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
                         case FollowUpItem f:
                             await ProcessFollowUpAsync(f, sessionCt).ConfigureAwait(false);
                             break;
+                        case DirectSpeechItem d:
+                            await ProcessDirectSpeechAsync(d, sessionCt).ConfigureAwait(false);
+                            break;
                     }
                 }
             }
@@ -1040,6 +1061,82 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
     }
 
     /// <summary>
+    /// Мини-ход «озвучить готовый итог напрямую»: НИКАКОГО LLM-запроса — текст
+    /// (<see cref="VoiceToolCallResult.DirectSpeech"/>, уже зачищен
+    /// VoiceSpeechSanitizer на стороне инструмента) идёт в TTS-насос как есть.
+    /// Итог поручения звучит немедленно и РОВНО один раз: ни второго вызова
+    /// модели, ни пересказа ack'а, ни обращения к старому ходу. Barge-in
+    /// сохранён — InterruptOutputAsync отменяет _turnCts, как у обычного хода.
+    /// ContextNote пишется в историю до озвучки: модель знает исход джобы
+    /// для следующих реплик, не переспрашивая итог.
+    /// </summary>
+    private async Task ProcessDirectSpeechAsync(DirectSpeechItem item, CancellationToken sessionCt)
+    {
+        lock (_historyLock)
+        {
+            _activeTurnStartIndex = _history.Count;
+            _history.Add(new LocalVoiceChatMessage("system", item.ContextNote));
+            TrimHistoryLocked();
+        }
+
+        var turnCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCt);
+        Interlocked.Exchange(ref _turnCts, turnCts);
+        var ct = turnCts.Token;
+
+        var phrases = Channel.CreateBounded<SpeechPhrase>(new BoundedChannelOptions(TtsPhraseBufferSize)
+        {
+            SingleReader = true,
+            SingleWriter = true,
+            FullMode = BoundedChannelFullMode.Wait,
+        });
+        var ttsPump = Task.Run(() => TtsPumpAsync(phrases, item.TurnId, ct), CancellationToken.None);
+        try
+        {
+            SetState(VoiceTransportState.Thinking);
+            // Последний рубеж санитарии тот же, что у ответа модели: срезаем
+            // протечку служебной разметки и страж вывода — озвучивается
+            // только чистый текст.
+            var answer = LlmAnswerSanitizer.Sanitize(item.Text)?.Trim() ?? "";
+            answer = _voiceOutputGuard.Scrub(answer)?.Trim() ?? "";
+            if (answer.Length == 0) answer = EmptyAnswerFallback;
+            await EnqueuePhraseAsync(phrases.Writer, answer, ct).ConfigureAwait(false);
+            phrases.Writer.TryComplete();
+            await ttsPump.ConfigureAwait(false);
+            // История + транскрипт — ровно одна assistant-реплика, как у
+            // обычного ответа: субтитры показывают произнесённую строку, а
+            // следующий ход модели видит, ЧТО было сказано.
+            CommitAssistantAnswer(answer, item.TurnId, new List<string>());
+        }
+        catch (OperationCanceledException)
+        {
+            // barge-in/стоп сессии — штатно, повторного озвучивания нет.
+        }
+        catch (ChannelClosedException ex)
+        {
+            var reason = ex.InnerException?.Message ?? ex.Message;
+            _logger?.Warn($"LocalCascade direct speech: phrases channel closed — {reason}", "Voice");
+            EmitDiagnostic(VoiceDiagnosticSeverity.Warning, "tts", $"TTS interrupted direct speech: {reason}");
+        }
+        catch (Exception ex)
+        {
+            _logger?.Warn($"LocalCascade direct speech failed: {ex.Message}", "Voice");
+            EmitDiagnostic(VoiceDiagnosticSeverity.Error, "tts", $"Direct speech failed: {ex.Message}");
+        }
+        finally
+        {
+            phrases.Writer.TryComplete();
+            try { await ttsPump.ConfigureAwait(false); } catch { /* насос уже отчитался */ }
+            Interlocked.Exchange(ref _turnCts, null);
+            turnCts.Dispose();
+            _chunker.Reset();
+            _assistantSpeaking = false;
+            lock (_historyLock) _activeTurnStartIndex = -1;
+            if (_state is VoiceTransportState.Thinking or VoiceTransportState.Speaking)
+                SetState(VoiceTransportState.Listening);
+        }
+    }
+
+    /// <summary>
     /// Один ассистентский ход: цикл «LLM-стрим → tool_calls → повтор» до
     /// чистого текстового завершения. Озвучка идёт по ходу — фразы из
     /// чанкера улетают в TTS-насос, работающий параллельно со стримом.
@@ -1050,7 +1147,7 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
         Interlocked.Exchange(ref _turnCts, turnCts);
         var ct = turnCts.Token;
 
-        var phrases = Channel.CreateBounded<string>(new BoundedChannelOptions(TtsPhraseBufferSize)
+        var phrases = Channel.CreateBounded<SpeechPhrase>(new BoundedChannelOptions(TtsPhraseBufferSize)
         {
             SingleReader = true,
             SingleWriter = true,
@@ -1114,6 +1211,11 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
                 if (toolLessSynthesisRequested)
                     messages.Add(new LocalVoiceChatMessage("system", ToolExhaustedNudge));
                 var toolCalls = new List<VoiceToolCallRequest>();
+                // Usage одного LLM-запроса: провайдер шлёт его ОДИН раз, но
+                // SSE-шлюзы могут дублировать usage-блок в нескольких чанках —
+                // оставляем ПОСЛЕДНИЙ (внутри запроса это один счёт, суммировать
+                // = задвоить токены). Сумма — только между раундами хода.
+                VoiceUsageReport? roundUsage = null;
                 string? finishReason = null;
                 // Страховка головы ответа: если клиентский фильтр пропустил
                 // служебный <think>/<|DSML-заголовок (сторонний SSE-шлюз с
@@ -1136,9 +1238,13 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
                         }
                     }
                     if (ev.ToolCall != null) toolCalls.Add(ev.ToolCall);
-                    if (ev.Usage != null) totalUsage = AddUsage(totalUsage, ev.Usage);
+                    if (ev.Usage != null) roundUsage = ev.Usage;
                     if (ev.FinishReason != null) finishReason = ev.FinishReason;
                 }
+
+                // Запрос завершён — его usage (последний блок) идёт в общую
+                // сумму хода; дубли внутри одного запроса уже сколлапсированы.
+                if (roundUsage != null) totalUsage = AddUsage(totalUsage, roundUsage);
 
                 // Финальный хвост ответа — в озвучку до закрытия канала фраз.
                 var tail = _chunker.Flush();
@@ -1265,7 +1371,11 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
                     {
                         EmitDiagnostic(VoiceDiagnosticSeverity.Info, "tool",
                             $"tool call: {call.ToolName} (call_id={call.CallId})");
-                        ToolCallRequested?.Invoke(call);
+                        // Unlike accepted background jobs, a public search belongs to this turn.
+                        // An interrupt must stop unused query variants and settle an in-flight send.
+                        ToolCallRequested?.Invoke(VoiceToolRegistry.UsesSearchTimeout(call.ToolName)
+                            ? call with { TurnCancellation = ct }
+                            : call);
                     }
 
                     for (int i = 0; i < calls.Length; i++)
@@ -1274,7 +1384,9 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
                         VoiceToolCallResult result;
                         try
                         {
-                            result = await waiters[i]!.WaitAsync(ToolResultWaitTimeout, ct).ConfigureAwait(false);
+                            var waitTimeout = VoiceToolRegistry.UsesSearchTimeout(calls[i].ToolName)
+                                ? SearchResultWaitTimeout : ToolResultWaitTimeout;
+                            result = await waiters[i]!.WaitAsync(waitTimeout, ct).ConfigureAwait(false);
                         }
                         catch (TimeoutException)
                         {
@@ -1746,7 +1858,9 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
             "\n…[truncated для голосовой истории]";
     }
 
-    private async Task EnqueuePhraseAsync(ChannelWriter<string> writer, string phrase, CancellationToken ct)
+    private readonly record struct SpeechPhrase(string Plain, string? Prosody);
+
+    private async Task EnqueuePhraseAsync(ChannelWriter<SpeechPhrase> writer, string phrase, CancellationToken ct)
     {
         var clean = _speechSanitizer.SanitizeForTts(phrase);
         if (string.IsNullOrWhiteSpace(clean)) return;
@@ -1755,7 +1869,14 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
         // прошло мимо SSE-фильтра и ServiceHeadFilter.
         clean = _voiceOutputGuard.ScrubForSpeech(clean) ?? "";
         if (clean.Length == 0) return;
-        await writer.WriteAsync(clean, ct).ConfigureAwait(false);
+        string? prosody = null;
+        if (SileroV56Text.HasProsodyMarkup(phrase))
+        {
+            var marked = VoiceSpeechSanitizer.Sanitize(phrase, preserveStress: true);
+            // Markup may annotate only the exact text that survived both output guards.
+            if (marked != clean && SileroV56Text.UnmarkProsody(marked) == clean) prosody = marked;
+        }
+        await writer.WriteAsync(new SpeechPhrase(clean, prosody), ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1766,7 +1887,7 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
     /// завершить writer — иначе EnqueuePhraseAsync повис бы на полном буфере
     /// навсегда и уронил бы весь turn processor.
     /// </summary>
-    private async Task TtsPumpAsync(Channel<string> phrases, string turnId, CancellationToken ct)
+    private async Task TtsPumpAsync(Channel<SpeechPhrase> phrases, string turnId, CancellationToken ct)
     {
         try
         {
@@ -1787,7 +1908,7 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
                     }
 
                     var first = true;
-                    await foreach (var chunk in _tts.SynthesizeStreamingAsync(phrase, cfg, ct).ConfigureAwait(false))
+                    await foreach (var chunk in _tts.SynthesizeStreamingAsync(phrase.Plain, cfg, phrase.Prosody, ct).ConfigureAwait(false))
                     {
                         ct.ThrowIfCancellationRequested();
                         if (!_assistantSpeaking)
@@ -1800,7 +1921,12 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
                             chunk.Pcm16Mono,
                             chunk.SampleRateHz,
                             VoicePcmResampler.RmsPcm16(chunk.Pcm16Mono.Span),
-                            ResponseId: turnId));
+                            ResponseId: turnId)
+                        {
+                            SpokenText = chunk.SpokenText,
+                            TrailingSilenceMs = chunk.TrailingSilenceMs,
+                            SpeechCancellation = ct,
+                        });
                         // Серийная модель выходного буфера: чанк доиграет не
                         // раньше, чем кончится очередь перед ним. Дедлайн идёт
                         // на ClearStaleOutputTail — speech onset после конца
@@ -1817,7 +1943,7 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
                     }
                     if (first)
                         EmitDiagnostic(VoiceDiagnosticSeverity.Warning, "tts",
-                            $"TTS produced no audio for phrase \"{Truncate(phrase, 40)}\"");
+                            "TTS produced no audio for a nonempty phrase");
                 }
             }
         }
@@ -1878,7 +2004,8 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
                 acc.InputAudioTokens + next.InputAudioTokens,
                 acc.OutputAudioTokens + next.OutputAudioTokens,
                 Math.Max(acc.SessionSeconds, next.SessionSeconds),
-                acc.UsageReported && next.UsageReported);
+                acc.UsageReported && next.UsageReported,
+                acc.InputCachedTextTokens + next.InputCachedTextTokens);
 
     private int EstimateHistoryTokens()
     {
@@ -2098,7 +2225,7 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
         var delivered = false;
         try
         {
-            var synth = _tts.SynthesizeStreamingAsync("Голос готов.", cfg, ct);
+            var synth = _tts.SynthesizeStreamingAsync("Голос готов.", cfg, ct: ct);
             await foreach (var chunk in synth.ConfigureAwait(false))
             {
                 ct.ThrowIfCancellationRequested();
@@ -2107,7 +2234,11 @@ public sealed class LocalCascadeVoiceTransport : IVoiceTransport, IVoiceFinalUse
                 AudioOutputReceived?.Invoke(new VoiceAudioOutputChunk(
                     chunk.Pcm16Mono,
                     chunk.SampleRateHz,
-                    VoicePcmResampler.RmsPcm16(chunk.Pcm16Mono.Span)));
+                    VoicePcmResampler.RmsPcm16(chunk.Pcm16Mono.Span))
+                {
+                    SpokenText = chunk.SpokenText,
+                    SpeechCancellation = ct,
+                });
             }
         }
         catch (OperationCanceledException) { return; }

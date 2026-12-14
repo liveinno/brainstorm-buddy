@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Unicode;
 using BrainstormBuddy.Config;
 using BrainstormBuddy.Core.Mcp;
 using BrainstormBuddy.Core.Mcp.Outgoing;
@@ -72,13 +74,8 @@ public sealed class BuiltinCatalogTools : IMcpToolTransport
         var skipMemory = _memoryBuiltinActive();
         var used = new HashSet<string>(StringComparer.Ordinal);
         var specs = new List<McpToolSpec>();
-        foreach (var tool in _catalog.All)
+        foreach (var tool in _catalog.VisibleFor(BuddyToolActor.MainLlm, BuddyToolScope.Full))
         {
-            // Выключенные переключаемые инструменты не объявляются модели
-            // (BB-082 desktop-control): gate и так отрежет вызов с
-            // desktop-control-disabled, но декларация должна быть честной.
-            if (tool is IBuddySwitchableTool sw && !sw.IsEnabledNow)
-                continue;
             var d = tool.Descriptor;
             if (skipMemory && MemoryBuiltinNames.Contains(d.Name))
                 continue;
@@ -117,6 +114,13 @@ public sealed class BuiltinCatalogTools : IMcpToolTransport
         return _catalog.TryGet(spec.OriginalName, out var tool) ? tool : null;
     }
 
+    // Tool results are JSON nested in the model request, not HTML. Avoid emitting six ASCII
+    // characters per Cyrillic letter and truncating usable source text mid-page.
+    private static readonly JsonSerializerOptions WebOutputJson = new()
+    {
+        Encoder = JavaScriptEncoder.Create(UnicodeRanges.BasicLatin, UnicodeRanges.Cyrillic),
+    };
+
     /// <summary>
     /// Вызов инструмента каталога. Gate tool-loop (при сконфигурированном
     /// PolicyProvider) передаёт свой исход через <see cref="CallToolGatedAsync"/>:
@@ -146,7 +150,7 @@ public sealed class BuiltinCatalogTools : IMcpToolTransport
         McpOutgoingServer server, McpToolSpec tool, string argsJson,
         IProgress<McpToolProgress>? progress,
         BuddyToolContext? gateContext, BuddyToolOrigin? gateOrigin,
-        bool gateApproved, CancellationToken ct)
+        bool gateApproved, CancellationToken ct, bool plannedBeforeExternalRead = false)
     {
         if (server.Id != ServerId)
             return await (_fallback?.CallToolAsync(server, tool, argsJson, progress, ct)
@@ -177,27 +181,44 @@ public sealed class BuiltinCatalogTools : IMcpToolTransport
             Scope = gateContext?.Scope ?? BuddyToolScope.Full,
             ApprovalHandler = gateContext?.ApprovalHandler,
             OuterApproval = gateApproved ? BuddyOuterApproval.Granted : null,
+            PlannedBeforeExternalRead = plannedBeforeExternalRead,
             ApprovalConfirmed = gateApproved || gateContext?.ApprovalConfirmed == true,
             // BB-083: вложенный вызов живёт в том же пространстве и том же ходе —
             // workspace/allowlist/untrusted-флаг наследуются от внешнего контекста.
             SpaceWorkspacePath = gateContext?.SpaceWorkspacePath,
+            MeetingKey = gateContext?.MeetingKey,
+            MemoryMeetingId = gateContext?.MemoryMeetingId,
+            IsCurrentChat = gateContext?.IsCurrentChat,
             SpaceToolAllowlistJson = gateContext?.SpaceToolAllowlistJson,
+            PolicySpaceId = gateContext?.PolicySpaceId,
+            // BB-2.62: карточка согласия file.* — тот же host-контур, что и у
+            // внешнего вызова (per-call grant, без кэша между вызовами).
+            FileConsentHandler = gateContext?.FileConsentHandler,
             BackupRootDir = gateContext?.BackupRootDir,
+            // Also inherit the per-context flag when no shared turn was supplied.
+            HasUntrustedInputInTurn = gateContext?.HasUntrustedInputInTurn == true,
             TurnState = gateContext?.TurnState,
         };
 
         var result = await _dispatcher.DispatchAsync(tool.OriginalName, args, context, timeout: null, ct)
             .ConfigureAwait(false);
+        if (gateContext is { TurnState: null } && context.HasUntrustedInputInTurn)
+            gateContext.HasUntrustedInputInTurn = true;
 
         if (result.IsSuccess)
         {
-            var content = result.Output?.ToJsonString() ?? "{}";
+            // Браузерные чтения тоже несут живой текст страницы (links/text/
+            // open) — та же причина держать кириллицу без \uXXXX-эскейпа.
+            var content = result.Output?.ToJsonString(
+                (tool.OriginalName is "web_fetch" or "web_search" or "keyword_stats")
+                || tool.OriginalName.StartsWith("browser_", StringComparison.Ordinal)
+                    ? WebOutputJson : null) ?? "{}";
             return new McpToolCallResult(content, false, sw.ElapsedMilliseconds, result.Images);
         }
         var error = $"ERROR ({result.ErrorCode ?? result.Kind.ToString()}): {result.UserMessage ?? "вызов не выполнен"}";
         if (!string.IsNullOrWhiteSpace(result.SettingsTarget))
             error += $"\n[Настройка / Setting](buddy://settings/{Uri.EscapeDataString(result.SettingsTarget)})";
-        return new McpToolCallResult(error, true, sw.ElapsedMilliseconds);
+        return new McpToolCallResult(error, true, sw.ElapsedMilliseconds) { SettingsTarget = result.SettingsTarget };
     }
 
     private static McpActionRisk MapRisk(BuddyToolRisk risk) => risk switch

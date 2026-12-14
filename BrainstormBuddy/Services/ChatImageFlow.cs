@@ -272,7 +272,7 @@ public sealed class ChatImageFlow
     /// no-op. Только картинки без текста — легальный запрос (LLM просят описать).
     /// Проверки до очистки поля: готовность файлов, поддержка адаптера, LLM.
     /// </summary>
-    public async Task SendChatAsync(string text)
+    public async Task SendChatAsync(string text, WebSearch.BuddySearchChoice? searchChoice = null)
     {
         text = text?.Trim() ?? "";
         var ready = _draft.Where(t => t.State == ChatImageTileState.Ready).ToList();
@@ -304,12 +304,8 @@ public sealed class ChatImageFlow
                 DraftChanged?.Invoke();
                 return;
             }
-            if (support.State == ImageSupportState.Unknown)
-                DraftNotice = App.TT("L_ImgDraftUnknown",
-                    "Поддержка изображений не подтверждена. Проверим при отправке");
-            else
-                DraftNotice = null;
-            DraftChanged?.Invoke();
+            // Unknown is not an error. The actual send records the provider verdict.
+            DraftNotice = null;
         }
 
         // Снимаем отправленные из черновика ДО async-части (ошибочные тайлы остаются).
@@ -318,7 +314,7 @@ public sealed class ChatImageFlow
         if (CurrentMeetingId != null) PersistDraft(CurrentMeetingId);
         DraftChanged?.Invoke();
 
-        await _app.SendChatWithImagesAsync(text, sentSet);
+        await _app.SendChatWithImagesAsync(text, sentSet, searchChoice, fromComposer: true);
     }
 
     // ── Поддержка изображений (ТЗ §8) ───────────────────────────────────────
@@ -337,12 +333,21 @@ public sealed class ChatImageFlow
            ?? new ImageSupportInfo(ImageSupportState.Unknown, ImageSupportSource.None, default, null);
 
     /// <summary>Кнопка «Проверить изображения» в настройках (синтетическая картинка).</summary>
-    public async Task<ImageSupportInfo> ProbeImageSupportAsync(CancellationToken ct = default)
+    public Task<ImageSupportInfo> ProbeImageSupportAsync(CancellationToken ct = default)
+        => ProbeImageSupportAsync(null, ct);
+
+    /// <summary>Проба по снапшоту настроек окна (или сохранённым — api=null):
+    /// запрос и ключ кэша считаются по одному конфигу — «stale»-вердикт чужой
+    /// модели/endpoint не показываем и не пишем.</summary>
+    public async Task<ImageSupportInfo> ProbeImageSupportAsync(
+        BrainstormBuddy.Config.ApiConfig? api, CancellationToken ct = default)
     {
         if (_capabilities == null)
             return new ImageSupportInfo(ImageSupportState.Unknown, ImageSupportSource.None, DateTime.UtcNow,
                 App.TT("L_ImgProbeNoService", "Проверка недоступна без хранилища"));
-        return await _capabilities.ProbeAsync(CurrentKey(), ct);
+        return api == null
+            ? await _capabilities.ProbeAsync(CurrentKey(), ct)
+            : await _capabilities.ProbeAsync(api, ct);
     }
 
     // ── Доступ к сохранённым файлам (просмотрщик/история/сохранение) ────────

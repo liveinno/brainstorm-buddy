@@ -4,13 +4,13 @@ namespace BrainstormBuddy.Voice.Tts;
 
 /// <summary>
 /// Снимок разрешённых путей локальных TTS-артефактов Buddy (каталоги ONNX-модели
-/// Qwen3-TTS, веса Silero v4 и референсы голосов).
+/// Qwen3-TTS, веса Silero 5.6 и референсы голосов).
 /// Все пути абсолютные; null/пусто = артефакт не найден.
 /// </summary>
 public sealed record LocalTtsModelLayout(
     /// <summary>Каталог ONNX-экспорта Qwen3-TTS 0.6B (talker_*/code_predictor/vocoder/speaker_encoder + embeddings/ + tokenizer/).</summary>
     string? QwenModelDir,
-    /// <summary>Файл весов Silero v4 (v4_ru.pt TorchScript-пакет).</summary>
+    /// <summary>Официальный пакет весов Silero 5.6 (v5_6_ru.pt).</summary>
     string? SileroModelPath,
     /// <summary>Корень, из которого разрешён Qwen-комплект (для диагностики).</summary>
     string? QwenResolvedFromRoot,
@@ -41,8 +41,8 @@ public static class LocalTtsModelResolver
     /// <summary>Каноническое имя подкаталога ONNX-экспорта Qwen3-TTS 0.6B.</summary>
     public const string QwenModelDirName = "qwen3-tts-0.6b-onnx";
 
-    /// <summary>Канонический файл Silero v4 RU.</summary>
-    public const string SileroModelFileName = "v4_ru.pt";
+    /// <summary>Канонический файл весов Silero 5.6 RU.</summary>
+    public const string SileroModelFileName = SileroV56Assets.ModelFileName;
 
     /// <summary>Файлы ONNX-экспорта Qwen3-TTS, обязательные для запуска движка.</summary>
     public static readonly string[] QwenRequiredOnnxFiles =
@@ -208,7 +208,7 @@ public static class LocalTtsModelResolver
             && Directory.Exists(Path.Combine(dir, "tokenizer"));
     }
 
-    /// <summary>Файл v4_ru.pt: {root}/v4_ru.pt | {root}/silero-v4/v4_ru.pt | {root}/silero/v4_ru.pt.</summary>
+    /// <summary>Разрешает только v5_6_ru.pt: пакет v4 не является совместимой моделью.</summary>
     public static bool TryResolveSileroPath(string root, out string? sileroPath)
     {
         sileroPath = null;
@@ -217,9 +217,9 @@ public static class LocalTtsModelResolver
         string[] candidates =
         {
             Path.Combine(root, SileroModelFileName),
-            Path.Combine(root, "silero-v4", SileroModelFileName),
+            Path.Combine(root, SileroV56Assets.DirectoryName, SileroModelFileName),
             Path.Combine(root, "silero", SileroModelFileName),
-            Path.Combine(root, "tts", "silero-v4", SileroModelFileName),
+            Path.Combine(root, "tts", SileroV56Assets.DirectoryName, SileroModelFileName),
         };
         if (File.Exists(root) && string.Equals(
                 Path.GetFileName(root), SileroModelFileName, StringComparison.OrdinalIgnoreCase))

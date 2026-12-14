@@ -391,7 +391,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
         ApplyAuth(); // стартовая LLM-авторизация; профильные заголовки надеваются перед каждым запросом
         if (!string.IsNullOrEmpty(config.ApiKey))
         {
-            _logger.Debug($"OpenAiClient: BaseUrl={config.BaseUrl}, Chat={config.ChatModel}, Stt={config.SttModel}, Key=***{(config.ApiKey.Length > 4 ? config.ApiKey[^4..] : "<short>")}, SttKey={(string.IsNullOrEmpty(config.SttApiKey) ? "<empty>" : "***set")}", "Ai");
+            _logger.Debug($"OpenAiClient: Chat={config.ChatModel}, Stt={config.SttModel}, Key=set, SttKey={(string.IsNullOrEmpty(config.SttApiKey) ? "<empty>" : "set")}", "Ai");
         }
         else if (Profile.AuthKind != "none")
         {
@@ -717,7 +717,6 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
 
                     // Для reasoning-моделей (gpt-oss, o1, etc.) минимизируем reasoning,
                     // чтобы получить быстрый прямой ответ. По умолчанию для не-reasoning — отключаем.
-                    var isReasoning = IsReasoningModel(modelLower);
                     // Whisper-промпт: temperature 0.1 для строгости (без галлюцинаций и вопросов)
                     var isWhisperPrompt = systemPrompt.Contains("шепот", StringComparison.OrdinalIgnoreCase) ||
                                           systemPrompt.Contains("whisper", StringComparison.OrdinalIgnoreCase);
@@ -729,22 +728,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                         { "temperature", temperature },
                         { "max_tokens", maxTokens }
                     };
-                    if (isReasoning && !string.IsNullOrEmpty(reasoningEffort))
-                    {
-                        // OpenCode Go deepseek-v4.* (openai-chat): шлюз игнорирует
-                        // reasoning.effort='none' — CoT всё равно съедает бюджет
-                        // (живой факт bb061: effort:'none' → finish=length, content='').
-                        // Рабочий способ выключить мышление на этом шлюзе —
-                        // thinking:{type:'disabled'} (факт: → finish=stop за 1.8с,
-                        // 'space:3', 4 токена). Несовместимое поле другим моделям
-                        // не шлём: только пару (провайдер, deepseek-v).
-                        if (reasoningEffort == "none"
-                            && Profile.Id == "opencode-go"
-                            && modelLower.Contains("deepseek-v"))
-                            req["thinking"] = new { type = "disabled" };
-                        else
-                            req["reasoning"] = new { effort = reasoningEffort };
-                    }
+                    ApplyChatEffort(req, Profile, modelLower, reasoningEffort);
                     if (streaming)
                     {
                         req["stream"] = true;
@@ -1350,11 +1334,31 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
     // Признак reasoning-модели (тратит токены на «размышления»; при малом max_tokens content
     // может прийти пустым). tencent/hy3 в старом allowlist не было — из-за этого «Проверить
     // подключение» говорило ОК, а боевые ответы приходили пустыми (живой тест).
-    private static bool IsReasoningModel(string modelLower) =>
+    internal static bool IsReasoningModel(string modelLower) =>
         modelLower.Contains("gpt-oss") || modelLower.Contains("o1") || modelLower.Contains("o3") ||
         modelLower.Contains("reasoning") || modelLower.Contains("hy3") || modelLower.Contains("hunyuan") ||
         modelLower.Contains("deepseek-r") || modelLower.Contains("deepseek-v") ||
         modelLower.Contains("qwq") || modelLower.Contains("think");
+
+    internal static void ApplyChatEffort(Dictionary<string, object> request, LlmProviderProfile profile,
+        string modelLower, string? effort)
+    {
+        if (string.IsNullOrWhiteSpace(effort) || !IsReasoningModel(modelLower)) return;
+        if (profile.Id == "groq" || IsGroqEndpoint(profile.BaseUrl))
+        {
+            // Groq GPT-OSS accepts low/medium/high, not nested reasoning or 'none'.
+            if (modelLower.Contains("gpt-oss"))
+                request["reasoning_effort"] = effort is "medium" or "high" ? effort : "low";
+        }
+        else if (effort == "none" && profile.Id == "opencode-go" && modelLower.Contains("deepseek-v"))
+            request["thinking"] = new { type = "disabled" };
+        else
+            request["reasoning"] = new { effort };
+    }
+
+    private static bool IsGroqEndpoint(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var endpoint) &&
+        endpoint.Host.Equals("api.groq.com", StringComparison.OrdinalIgnoreCase);
 
     // Подтверждённые контракты «ФИНАЛЬНЫЙ ответ приходит в reasoning_content/reasoning при
     // пустом content» (аудит 2026-10-16 R1): допуск дан ТОЛЬКО паре (провайдер, подстрока
@@ -1370,7 +1374,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
         ("groq", "gpt-oss"),
     };
 
-    private static bool AnswersInReasoningContent(string providerId, string modelLower) =>
+    internal static bool AnswersInReasoningContent(string providerId, string modelLower) =>
         s_reasoningAnswerContracts.Any(p =>
             string.Equals(p.ProviderId, providerId, StringComparison.OrdinalIgnoreCase) &&
             modelLower.Contains(p.ModelSubstring, StringComparison.Ordinal));
@@ -1428,6 +1432,15 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
         var bad = steps.FirstOrDefault(s => !s.Ok && s.Name != "Models");
         return (ok, bad?.Detail ?? (ok ? $"OK — модель отвечает" : "Проверка не пройдена"));
     }
+    /// <summary>
+    /// Скрытый бенчмарк скорости генерации (кнопка «Замерить скорость» в настройках):
+    /// детерминированный синтетический запрос ~1500 симв., без истории чата и без
+    /// записи в TokenLedger/журнал обмена. Токены и тайминги — только реальные
+    /// (usage провайдера; буферный ответ → только общая скорость).
+    /// </summary>
+    public Task<LlmSpeedResult> MeasureSpeedAsync(CancellationToken ct = default)
+        => LlmSpeedProbe.MeasureAsync(_config, () => _http, _sessionId, ct);
+
 
     /// <summary>
     /// Пошаговая проверка LLM для кнопки «Проверить подключение»: URL → заголовки →
@@ -1556,8 +1569,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                         { "messages", messages },
                         { "max_tokens", maxTokens }
                     };
-                    if (IsReasoningModel(chatModel.ToLowerInvariant()) && !string.IsNullOrEmpty(checkEffort))
-                        req["reasoning"] = new { effort = checkEffort };
+                    ApplyChatEffort(req, profile, chatModel.ToLowerInvariant(), checkEffort);
                 }
 
                 using var r2 = isResponses
@@ -2004,7 +2016,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
         int maxTokens,
         CancellationToken ct = default,
         bool stream = true,
-        IReadOnlyList<ChatImagePayload>? images = null)
+        IReadOnlyList<ChatImagePayload>? images = null, IAnswerPreview? preview = null)
     {
         // Картинки вопроса крепятся к последнему user-сообщению цикла
         // (там живёт актуальный вопрос; ТЗ §7/§9).
@@ -2062,7 +2074,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
             },
         }).ToArray();
 
-        var req = new Dictionary<string, object?>
+        var req = new Dictionary<string, object>
         {
             ["model"] = chatModel,
             ["messages"] = SerializeToolLoopMessages(messages),
@@ -2075,8 +2087,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
             req["tool_choice"] = "auto";
         }
         var reasoningEffort = _config.ReasoningEffortOverride ?? Profile.ReasoningEffort;
-        if (IsReasoningModel(chatModel.ToLowerInvariant()) && !string.IsNullOrEmpty(reasoningEffort))
-            req["reasoning"] = new { effort = reasoningEffort };
+        ApplyChatEffort(req, Profile, chatModel.ToLowerInvariant(), reasoningEffort);
 
         var streaming = stream && Profile.Protocol == "openai-chat" && !_streamDisabled;
         if (streaming)
@@ -2087,6 +2098,20 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
 
         RaiseExchange(isRequest: true, LastUserText(messages));
 
+        // A rejected generation executed no tool. Repair only this round, never replay the turn.
+        var repairAvailable = toolsArr != null && Uri.TryCreate(url, UriKind.Absolute, out var endpoint) &&
+            endpoint.Host.Equals("api.groq.com", StringComparison.OrdinalIgnoreCase) &&
+            chatModel.StartsWith("openai/gpt-oss-", StringComparison.OrdinalIgnoreCase);
+        bool RepairGeneration()
+        {
+            if (!repairAvailable || ct.IsCancellationRequested) return false;
+            repairAvailable = false;
+            ((List<object>)req["messages"]).Add(new { role = "user", content = "The provider rejected the last tool call; it did not run. Select one exact name from the supplied tools and use its JSON argument schema. Do not repeat completed actions." });
+            req["parallel_tool_calls"] = false;
+            preview?.Reset();
+            _logger.Info("AskTools: provider rejected a generation; requesting one corrected call", "Ai");
+            return true;
+        }
         for (var attempt = 0; attempt <= _config.MaxRetries; attempt++)
         {
             using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -2120,6 +2145,12 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                 {
                     if (!response.IsSuccessStatusCode)
                     {
+                        if (response.StatusCode == System.Net.HttpStatusCode.BadRequest &&
+                            ImageCapabilityService.ParseApiError(body).Code == "tool_use_failed")
+                        {
+                            if (RepairGeneration()) { attempt--; continue; }
+                            return ToolAskResult.Failed(new McpError("tool_use_failed", "Провайдер отклонил вызов инструмента. Действие не выполнено."));
+                        }
                         var apiErr = ShortApiError(response.StatusCode, body ?? "");
                         // Тело ответа провайдера — единственный источник причины
                         // (например 400 с текстом про tool_call_id). Логируем
@@ -2143,8 +2174,26 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                     }
 
                     ToolAskResult result;
-                    if (isSse) result = await ReadToolSseStreamAsync(response, rct);
+                    if (isSse)
+                    {
+                        preview?.Reset();
+                        try { result = await ReadToolSseStreamAsync(response, rct, preview); }
+                        catch (IOException) when (!rct.IsCancellationRequested)
+                        { result = ToolAskResult.Failed(new McpError("STREAM_ABORTED", "Поток ответа оборвался")); }
+                        // Only retry this model round. Previous tool actions are already in messages.
+                        if (result.Error?.Code == "STREAM_ABORTED" && !Profile.RequiresStreaming && !rct.IsCancellationRequested)
+                        {
+                            _logger.Warn("AskTools: incomplete stream; repeating the current model round without SSE", "Ai");
+                            streaming = false;
+                            req.Remove("stream");
+                            req.Remove("stream_options");
+                            preview?.Reset();
+                            attempt--;
+                            continue;
+                        }
+                    }
                     else result = ParseToolResponse(body ?? "");
+                    if (result.Error?.Code == "tool_use_failed" && RepairGeneration()) { attempt--; continue; }
                     _logger.Debug($"AskTools usage: prompt={result.PromptTokens} completion={result.CompletionTokens} total={result.TotalTokens} reported={result.UsageReported}", "Ai");
                     if (result.Error == null)
                     {
@@ -2180,13 +2229,12 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
         return ToolAskResult.Failed(new McpError("HTTP", "Исчерпаны повторы запроса"));
     }
 
-    /// <summary>Шов IMcpToolLlm → боевой AskWithToolsAsync (stream выключен: tool-loop
-    /// читает финальные tool_calls, потоковая дельта ему не нужна).</summary>
+    /// <summary>Only interactive requests with an attached preview opt into streaming.</summary>
     Task<ToolAskResult> IMcpToolLlm.AskAsync(
         IReadOnlyList<ToolLoopMessage> messages,
         IReadOnlyList<ToolSpecDto> tools,
-        int maxTokens, CancellationToken ct)
-        => AskWithToolsAsync(messages, tools, maxTokens, ct, stream: false);
+        int maxTokens, CancellationToken ct, IAnswerPreview? preview)
+        => AskWithToolsAsync(messages, tools, maxTokens, ct, stream: preview != null, preview: preview);
 
     /// <summary>Последний текст пользователя — для сессионного LLM-лога.</summary>
     private static string LastUserText(IReadOnlyList<ToolLoopMessage> messages)
@@ -2218,6 +2266,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
     /// <summary>Сериализация сообщений tool-цикла в формат OpenAI (assistant tool_calls / tool results).</summary>
     private List<object> SerializeToolLoopMessages(IReadOnlyList<ToolLoopMessage> messages)
     {
+        using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Chat);
         var list = new List<object>(messages.Count);
         foreach (var m in messages)
         {
@@ -2278,6 +2327,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
     /// <summary>Буферный парсинг ответа с tool_calls.</summary>
     private ToolAskResult ParseToolResponse(string body)
     {
+        using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Chat);
         try
         {
             using var doc = JsonDocument.Parse(body);
@@ -2366,7 +2416,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
     /// SSE-парсинг tool-ответа: content-дельты склеиваются, tool_calls собираются по
     /// полю index (дельты id/name/arguments приходят кусками в разных чанках).
     /// </summary>
-    private async Task<ToolAskResult> ReadToolSseStreamAsync(HttpResponseMessage response, CancellationToken ct)
+    private async Task<ToolAskResult> ReadToolSseStreamAsync(HttpResponseMessage response, CancellationToken ct, IAnswerPreview? preview)
     {
         var content = new StringBuilder();
         // Блок 1.6: reasoning-дельты отдельно — пустой content при наличии
@@ -2397,9 +2447,28 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
                 root = UnwrapDataEnvelope(doc.RootElement).Clone();
             }
             catch (JsonException) { continue; }
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("error", out var error))
+            {
+                var code = error.ValueKind == JsonValueKind.Object && error.TryGetProperty("code", out var c)
+                    && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
+                // Do not echo failed_generation (may contain private tool arguments).
+                var message = code switch
+                {
+                    "tool_use_failed" => "Модель вернула некорректный вызов инструмента.",
+                    "rate_limit_exceeded" => "Провайдер ограничил частоту запросов. Повторите позже.",
+                    _ => "Провайдер сообщил об ошибке во время ответа."
+                };
+                return ToolAskResult.Failed(new McpError(code is { Length: > 0 and <= 64 } && code.All(ch => char.IsAsciiLetterOrDigit(ch) || ch == '_') ? code : "STREAM_ERROR", message));
+            }
 
             if (TryGetByPath(root, deltaPath) is JsonElement d && d.ValueKind == JsonValueKind.String)
-                content.Append(d.GetString());
+            {
+                var delta = d.GetString();
+                content.Append(delta);
+                if (preview != null && delta is { Length: > 0 } && acc.Count == 0 &&
+                    !deltaPath.Contains("reason", StringComparison.OrdinalIgnoreCase) &&
+                    !deltaPath.Contains("think", StringComparison.OrdinalIgnoreCase)) preview.Append(delta);
+            }
 
             // Дельты tool_calls внутри choices[0].delta.tool_calls[].
             if (TryGetByPath(root, deltaPrefix + "tool_calls") is JsonElement tcs &&
@@ -2473,7 +2542,7 @@ public class OpenAiClient : IApiClient, IMcpToolLlm, IDetailedSttEngine
             result.ToolCalls.Add(new ToolCallRequest(
                 kv.Value.Id, kv.Value.Name.ToString(),
                 kv.Value.Args.Length > 0 ? kv.Value.Args.ToString() : "{}"));
-        if (!done && result.ToolCalls.Count == 0 && result.AssistantContent == null)
+        if (!done && finishReason == null)
         {
             result.Error = new McpError("STREAM_ABORTED", "Поток ответа оборвался");
             result.EmptyReply = BrainstormBuddy.Core.Ai.LlmEmptyReplyDiagnostics.ClassifyFromError(result.Error);

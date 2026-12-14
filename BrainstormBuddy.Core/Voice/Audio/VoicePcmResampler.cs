@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using BrainstormBuddy.Services;
 
 namespace BrainstormBuddy.Voice.Audio;
 
@@ -40,6 +41,7 @@ public static class VoicePcmResampler
         int outputRate,
         Span<byte> dst)
     {
+        using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Voice, src.Length);
         var pool = ArrayPool<float>.Shared;
         if (inputChannels <= 0) inputChannels = 1;
         // Быстрый путь: уже PCM16 mono нужной частоты — копия без потерь и без математики.
@@ -85,6 +87,7 @@ public static class VoicePcmResampler
         int outputRate,
         Span<byte> dst)
     {
+        using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Voice, src.Length);
         var pool = ArrayPool<float>.Shared;
         if (inputChannels <= 0) inputChannels = 1;
         var inputFrames = src.Length / (4 * inputChannels);

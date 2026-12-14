@@ -57,6 +57,7 @@ public sealed record McpToolCallSummary(
     /// null у успешного вызова. Даёт различие «нет разрешения» vs «инструмент
     /// не найден» vs «ошибка транспорта» без разбора текста.</summary>
     public string? Code { get; init; }
+    public string? SettingsTarget { get; init; }
     /// <summary>Длина ответа инструмента в символах; -1 — вызов не выполнялся.
     /// Пустой успешный ответ → 0 (см. <see cref="EmptyResult"/>).</summary>
     public int ResultChars { get; init; } = -1;
@@ -92,7 +93,11 @@ public sealed record McpToolProgressEvent(
     int? Total,
     string? InvocationId = null,
     McpLoopStopReason? Reason = null,
-    string? ErrorCode = null);
+    string? ErrorCode = null,
+    /// <summary>Скорость генерации шага LLM (completion-токены/с), null — не
+    /// сообщалось (например, шаг без ответа). Этап Stage со Stage=null —
+    /// несёт только скорость, текстовый статус UI не меняет.</summary>
+    double? TokensPerSecond = null);
 
 /// <summary>Шов к LLM для tool-цикла (OpenAiClient.AskWithToolsAsync / фейк в тестах).</summary>
 public interface IMcpToolLlm
@@ -100,7 +105,7 @@ public interface IMcpToolLlm
     Task<ToolAskResult> AskAsync(
         IReadOnlyList<ToolLoopMessage> messages,
         IReadOnlyList<ToolSpecDto> tools,
-        int maxTokens, CancellationToken ct);
+        int maxTokens, CancellationToken ct, IAnswerPreview? preview = null);
 }
 
 /// <summary>Параметры одной итерации цикла.</summary>
@@ -109,6 +114,7 @@ public sealed class McpToolLoopRequest
     /// <summary>Полная история сообщений (system/user/…). Loop дописывает assistant/tool.</summary>
     public required List<ToolLoopMessage> Messages { get; init; }
     public required IReadOnlyList<McpToolSpec> Tools { get; init; }
+    public IAnswerPreview? Preview { get; init; }
     /// <summary>Серверы по ServerId (для trust/approval/cost-mode).</summary>
     public required IReadOnlyDictionary<string, McpOutgoingServer> Servers { get; init; }
     /// <summary>Явный лимит шагов (ТЗ §6.5): null = безлимит, режим определяет бюджеты.</summary>
@@ -164,6 +170,31 @@ public sealed class McpToolLoopRequest
     public PauseToken Pause { get; init; } = PauseToken.None;
     /// <summary>true → при паузе ждать Resume() (чат); false → прерывать цикл (job).</summary>
     public bool WaitWhilePaused { get; init; }
+    /// <summary>Инструменты, доступные, но НЕ объявленные модели при старте
+    /// (компактный начальный набор схем). Вызываются двумя путями: явный импорт
+    /// через <see cref="ImportToolName"/> либо прямой вызов по имени — тогда
+    /// спека авто-импортируется и вызов выполняется тем же gate'ом. Схема
+    /// импортированной функции доезжает провайдеру со следующего раунда в
+    /// параметре tools; права/approval/taint не отличаются от объявленных.</summary>
+    public IReadOnlyList<McpToolSpec>? DeferredTools { get; init; }
+    /// <summary>Очередь подмешиваемых реплик активного треда (steering): цикл
+    /// сливает её ОДНИМ user-сообщением перед каждым следующим запросом к модели
+    /// и на границе последнего ответа. null → фича выключена. Владелец очереди —
+    /// вызывающий: регистрация маршрута и закрытие на его стороне; недоставленный
+    /// остаток умирает вместе с запросом (отмена/смена треда — без перетекания).</summary>
+    public TurnSteeringQueue? Steering { get; init; }
+    /// <summary>Живой учёт токенов по шагам (BB-2.77): вызывается сразу после
+    /// каждого ответа LLM — (promptTokens, completionTokens, usageReported) этого
+    /// шага (usage из провайдера либо оценка, как в счётчике цикла). Шаги с
+    /// ошибкой без usage дают нули.</summary>
+    public Action<int, int, bool>? OnStepUsage { get; init; }
+    // Goal milestones share their queue; an ordinary tool turn owns it until terminal.
+    public bool SealSteeringAtTerminal { get; init; }
+    public GoalTableRequirement? GoalTable { get; init; }
+    /// <summary>Имя синтетического инструмента импорта (объявляется модели,
+    /// когда <see cref="DeferredTools"/> непуст; перехватывается циклом, в
+    /// gate/транспорт не уходит).</summary>
+    public const string ImportToolName = "buddy_import_tools";
 }
 
 /// <summary>Состояние для ResumeToken: сообщения + выполненные вызовы + накопленная стоимость.</summary>
@@ -183,7 +214,7 @@ public sealed class McpLoopSnapshot
     /// <summary>Ключ выполненного вызова: Risk=-1 → legacy-снимок (считаем изменяющим);
     /// ResultHash — хэш ответа чтения (детект «без новых данных»).</summary>
     public sealed record ExecutedKey(string AdapterName, string ArgsJson,
-        int Risk = -1, string? ResultHash = null);
+        int Risk = -1, string? ResultHash = null, string? CaptureDigest = null);
 }
 
 /// <summary>Результат прогона цикла.</summary>
@@ -211,6 +242,12 @@ public sealed class McpToolLoopResult
     public string? BudgetReason { get; set; }
     /// <summary>true → job можно продолжить тем же checkpoint'ом (новый бюджет).</summary>
     public bool CanContinue { get; set; }
+    /// <summary>Реплики, принятые очередью steering, но не доехавшие до запроса
+    /// к модели (конец цикла/отмена/смена треда). Вызывающий направляет их
+    /// обычным путём — принятое уточнение не теряется молча.</summary>
+    public IReadOnlyList<string> PendingSteering { get; set; } = Array.Empty<string>();
+    internal Queue<string>? AppliedSteering { get; set; }
+
 
     /// <summary>Выполненные вызовы (adapter+args) — точные ключи no-progress для ResumeToken.</summary>
     internal List<McpLoopSnapshot.ExecutedKey> ExecutedKeys { get; set; } = new();
@@ -238,10 +275,23 @@ public sealed class McpToolLoopResult
 public sealed class McpToolLoop
 {
     // Бюджет одного tool-result в контексте (блок 1.6): read-инструментам чуть
-    // больше, остальным — 12k. Полный вывод уходит в McpToolResultStore
-    // (buddy_read_tool_result) и в overflow-файл под {appData}\tmp\tool-overflow.
+    // больше, остальным — 12k. Полный вывод уходит в McpToolResultStore и
+    // дочитывается scoped-инструментом ReadToolResultToolName — без абсолютных
+    // путей приватных tmp-файлов в ответе модели (они вели к file_read/os.command
+    // по приватному пути).
     private const int MaxToolResultChars = 12_000;
     private const int MaxReadToolResultChars = 16_000;
+
+    /// <summary>Имя встроенного scoped-инструмента дочтения сохранённых
+    /// результатов. Синтетический (как <see cref="McpToolLoopRequest.ImportToolName"/>):
+    /// объявляется всегда, перехватывается циклом, в gate/транспорт не уходит,
+    /// читает только tool-result store этого процесса.</summary>
+    internal const string ReadToolResultToolName = "buddy_read_tool_result";
+
+    /// <summary>Страница дочтения по умолчанию и верхняя граница (UTF-8 байт):
+    /// ответ вливается в tool-result, который сам бюджетится контекстом.</summary>
+    private const int ReadResultDefaultLimitBytes = 8_000;
+    private const int ReadResultMaxLimitBytes = 32_000;
 
     /// <summary>Сколько символов результата попадает в превью записи журнала.</summary>
     private const int MaxResultPreviewChars = 1000;
@@ -250,9 +300,7 @@ public sealed class McpToolLoop
     private readonly IMcpToolTransport _transport;
     private readonly McpJournal? _journal;
     private readonly McpToolResultStore _toolResults;
-   /// <summary>{appData}\tmp\tool-overflow — текстовые срезы больших выводов
-   /// для file_read(offset, limit).</summary>
-   private readonly string _overflowDir;
+
 
 
     /// <param name="toolResultsDir">Каталог полных результатов инструментов
@@ -267,10 +315,8 @@ public sealed class McpToolLoop
             ?? McpToolResultStore.DefaultDir(Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "BrainstormBuddy")));
-        var appDataDir = Path.GetFullPath(
-            Path.Combine(_toolResults.Dir, "..", ".."));
-        _overflowDir = Path.Combine(appDataDir, "tmp", "tool-overflow");
     }
+
 
     public async Task<McpToolLoopResult> RunAsync(McpToolLoopRequest request, CancellationToken ct)
     {
@@ -281,6 +327,7 @@ public sealed class McpToolLoop
                 "McpToolLoopRequest.GateContext is required when PolicyProvider is set.",
                 nameof(request));
 
+        using var browserSequence = BrainstormBuddy.Tools.BrowserTurnQueue.Shared.BeginSequence();
         var result = new McpToolLoopResult();
         var messages = request.Messages;
         // Изменяющие вызовы (risk>=Additive и legacy -1): повтор с неизвестным исходом
@@ -300,6 +347,8 @@ public sealed class McpToolLoop
         // Блок 1.6: reasoning-only/length → повтор с поднятым max_tokens, иначе
         // модель снова потратит весь лимит на мысли и вернёт пустой content.
         var boostMaxTokOnRetry = false;
+        var repairedGoalTable = false;
+        var repairedGoalDelivery = false;
         // Empty-result guard (BB-081-fix): один инструмент подряд даёт пустой
         // результат при РАЗНЫХ аргументах (перебор масок file_find, поиск статей
         // без хитов) — дедуп по ключу (tool+args) такую серию не ловит. 3 пустых
@@ -335,7 +384,7 @@ public sealed class McpToolLoop
         {
             foreach (var k in request.Resume.Executed)
             {
-                var rk = Key(k.AdapterName, k.ArgsJson);
+                var rk = ToolInvocationKey.Create(k.AdapterName, k.ArgsJson, k.CaptureDigest);
                 if (k.Risk == -2) { /* poll-вызов: повтор не блокируем */ }
                 else if (k.Risk > (int)McpActionRisk.ReadOnly || k.Risk < 0)
                     executedRisk[rk] = k.Risk;
@@ -352,34 +401,116 @@ public sealed class McpToolLoop
         }
         var specByAdapter = new Dictionary<string, McpToolSpec>(StringComparer.Ordinal);
         foreach (var t in request.Tools) specByAdapter[t.AdapterName] = t;
+        // Отложенные инструменты: доступны (gate тот же), но объявляются модели
+        // только после импорта — экономия schema-токенов на каждый раунд.
+        var deferredByAdapter = new Dictionary<string, McpToolSpec>(StringComparer.Ordinal);
+        if (request.DeferredTools != null)
+            foreach (var t in request.DeferredTools) deferredByAdapter[t.AdapterName] = t;
         // Успешные вызовы инструментов: их фактический результат не должен
         // пропасть, даже если финальный запрос к модели не удался.
         var okResults = new List<(string Tool, string Content)>();
+        // Only handles minted by this invocation grant access. Tool messages, including replayed ones, are untrusted.
+        var exposedResultIds = new HashSet<string>(StringComparer.Ordinal);
+
         var llmTools = request.Tools
             .Select(t => new ToolSpecDto(t.AdapterName, t.Description, t.ParametersJsonSchema))
             .ToList();
+        if (deferredByAdapter.Count > 0)
+            llmTools.Add(new ToolSpecDto(McpToolLoopRequest.ImportToolName,
+                "Import deferred tools: pass {\"names\": [tool names]} — full schemas " +
+                "become available for the next calls in this turn.",
+                JsonSerializer.SerializeToElement(new
+                {
+                    type = "object",
+                    properties = new { names = new { type = "array", items = new { type = "string" } } },
+                    required = new[] { "names" },
+                })));
+        // Встроенный scoped-ридер сохранённых результатов: объявляется всегда
+        // (усечение может случиться в любом ходу), обслуживается циклом без
+        // gate/транспорта — данных модель уже видела срезом, привилегий нет.
+        llmTools.Add(new ToolSpecDto(ReadToolResultToolName,
+            "Read a stored full tool result by id (results over the context " +
+            "limit are saved out-of-band; the pointer is embedded in the " +
+            "truncated message). Pages by offset/limit.",
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "object",
+                properties = new
+                {
+                    id = new { type = "string", description = "toolResultId from the truncated-result pointer" },
+                    offset = new { type = "integer", description = "character offset to start from (default 0)" },
+                    limit = new { type = "integer", description = $"page size in bytes, 1..{ReadResultMaxLimitBytes} (default {ReadResultDefaultLimitBytes})" },
+                },
+                required = new[] { "id" },
+            })));
+
+
+        // Подключает отложенную спеку: модель получит полную схему в tools со
+        // следующего раунда; уже объявленное не дублируется.
+        bool ImportDeferred(McpToolSpec spec)
+        {
+            if (!deferredByAdapter.Remove(spec.AdapterName)) return false;
+            specByAdapter[spec.AdapterName] = spec;
+            llmTools.Add(new ToolSpecDto(spec.AdapterName, spec.Description,
+                spec.ParametersJsonSchema));
+            return true;
+        }
 
         // Что реально уходит модели (адаптерные имена) — для расширенного журнала.
         _journal?.AppendEvent("tools/offered", jobId: request.JobId,
             toolCount: llmTools.Count, tools: llmTools.Select(t => t.Name).ToList(),
-            state: "offered");
+            state: "offered", detail: deferredByAdapter.Count > 0
+                ? $"deferred={deferredByAdapter.Count}" : null);
 
-        static string Key(string adapter, string argsJson) => adapter + "\n" + argsJson;
 
         // Оценка токенов, когда провайдер не вернул usage (повторная передача
-        // контекста учитывается — оценивается вся текущая история).
+        // контекста учитывается — оценивается вся текущая история). tools[]
+        // входят в промпт каждого раунда, поэтому их схемы считаются частью
+        // prompt-оценки: без этого гард окна и MaxTotalTokens занижались на
+        // десятки тысяч токенов и срабатывали поздно.
+        int EstimateToolSchemas()
+        {
+            var sum = 0;
+            foreach (var t in llmTools)
+            {
+                sum += BrainstormBuddy.Context.ContextBudgetResolver.EstimateTokens(
+                    t.Name + " " + (t.Description ?? ""));
+                if (t.ParametersSchema.ValueKind != JsonValueKind.Undefined)
+                    sum += BrainstormBuddy.Context.ContextBudgetResolver
+                        .EstimateTokens(t.ParametersSchema.GetRawText());
+            }
+            return sum;
+        }
         int Estimate(IReadOnlyList<ToolLoopMessage> ms)
         {
             var f = request.EstimateTokensFunc;
-            var sum = 0;
+            var sum = EstimateToolSchemas();
             foreach (var m in ms)
                 sum += (f?.Invoke(m)
                     ?? BrainstormBuddy.Context.ContextBudgetResolver.EstimateTokens(
                         (m.Content ?? "") + string.Concat(
                             m.ToolCalls?.Select(c => c.ArgsJson) ?? Enumerable.Empty<string>())))
-                    // Блок 1.6: картинки (file.view_image) — байты/3 ≈ токены.
-                    + (m.ImagePayloads?.Sum(p => p.Bytes.Length) ?? 0) / 3;
+                    + (m.ImagePayloads?.Sum(EstimateImageTokens) ?? 0);
             return sum;
+        }
+
+        // Steering: слив очереди реплик в конец истории ОДНИМ user-сообщением.
+        // Возвращает true, когда реплики были — ветка-вызывающий продолжает цикл
+        // (реплика стала продолжением хода, а не потерянным «после финала»).
+        bool DrainSteering()
+        {
+            var items = request.Steering?.Drain();
+            if (items is not { Count: > 0 }) return false;
+            messages.Add(ToolLoopMessage.User(TurnSteeringQueue.FormatForModel(items)));
+            var applied = result.AppliedSteering ??= new Queue<string>();
+            foreach (var item in items)
+            {
+                if (applied.Count == TurnSteeringQueue.Capacity) applied.Dequeue();
+                applied.Enqueue(item);
+            }
+            _journal?.AppendEvent("llm/steering", jobId: request.JobId,
+                detail: $"items={items.Count}");
+            return true;
         }
 
         // Finish — локальная функция: забирает живые счётчики/messages из замыкания.
@@ -401,6 +532,14 @@ public sealed class McpToolLoop
             result.ExecutedKeys = new List<McpLoopSnapshot.ExecutedKey>(executedKeys);
             result.Messages.Clear();
             result.Messages.AddRange(messages);
+            // Steering: недоставленный остаток отдаём вызывающему — принятое
+            // уточнение направляется обычным путём, а не теряется молча.
+            if (request.Steering is { } steeringQ)
+            {
+                var rest = request.SealSteeringAtTerminal ? steeringQ.Close() : steeringQ.Drain();
+                // A closed queue rejects new input after terminal; an accepted item is never sent twice.
+                if (rest.Count > 0) result.PendingSteering = rest;
+            }
             loopEnded = true;
             request.ProgressEvents?.Invoke(new McpToolProgressEvent(
                 McpProgressKind.Terminal, TerminalStage(result.StopReason),
@@ -451,6 +590,11 @@ public sealed class McpToolLoop
                     return Finish();
                 }
                 result.Steps++;
+                // Steering: реплики, накопленные с прошлого шага, доезжают ОДНИМ
+                // user-сообщением прямо перед обращением к модели — выполненные
+                // вызовы и собранная история не перезапускаются.
+                DrainSteering();
+
 
                 // Этап «Запрос к LLM» локализован через UiText (BB-082:
                 // ru/en, индикатор бейджа показывает эту метку + N/Total).
@@ -466,7 +610,7 @@ public sealed class McpToolLoop
                 // tool-results в компактные резюме ДО запроса — иначе суммарные
                 // выводы инструментов раздувают prompt до переполнения.
                 if (ctxWindow > 0 && Estimate(messages) > (long)(ctxWindow * 0.65))
-                    CompactOldToolResults(messages, request);
+                    CompactOldToolResults(messages, request, preserveImages: result.Steps == 1);
                 if (ctxWindow > 0)
                     maxTok = Math.Max(1024, Math.Min(maxTok, ctxWindow - Estimate(messages) - 2048));
                 // Блок 1.6: повтор после reasoning-only/length — минимум 4096,
@@ -495,28 +639,42 @@ public sealed class McpToolLoop
                     }
                 }
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                var ask = await _llm.AskAsync(messages, llmTools, maxTok, ct).ConfigureAwait(false);
+                var plannedBeforeExternalRead = request.GateContext is { HasUntrustedInputInTurn: false,
+                    Origin: { Actor: BrainstormBuddy.Tools.BuddyToolActor.MainLlm, IsInteractiveMainChat: true } } &&
+                    request.PolicyProvider?.AllowAllMainChatTools == true;
+                var ask = await _llm.AskAsync(messages, llmTools, maxTok, ct, request.Preview).ConfigureAwait(false);
                 activeMs += sw.ElapsedMilliseconds;
                 _journal?.Append("llm", request.JobId, null, null,
                     ask.Error == null ? "ok" : "error", sw.ElapsedMilliseconds,
                     ask.Error?.Code, null, ask.TotalTokens,
                     ask.Error == null ? null : $"{ask.Error.Code}: {ask.Error.Message}");
                 // Учёт расхода: usage из ответа; нет usage → честная оценка контекста.
+                int stepPrompt = 0, stepCompletion = 0;
                 if (ask.UsageReported || ask.PromptTokens > 0 || ask.CompletionTokens > 0)
                 {
-                    promptTokens += ask.PromptTokens;
-                    completionTokens += ask.CompletionTokens;
+                    stepPrompt = ask.PromptTokens;
+                    stepCompletion = ask.CompletionTokens;
+                    promptTokens += stepPrompt;
+                    completionTokens += stepCompletion;
                 }
                 else if (ask.Error == null)
                 {
                     estimated = true;
-                    promptTokens += Estimate(messages);
-                    completionTokens += Math.Max(1, request.EstimateTokensFunc != null
+                    stepPrompt = Estimate(messages);
+                    stepCompletion = Math.Max(1, request.EstimateTokensFunc != null
                         ? request.EstimateTokensFunc(
                             ToolLoopMessage.Assistant(ask.AssistantContent, null))
                         : BrainstormBuddy.Context.ContextBudgetResolver.EstimateTokens(
                             ask.AssistantContent ?? ""));
+                    promptTokens += stepPrompt;
+                    completionTokens += stepCompletion;
                 }
+                // Живой расход шага для UI (ток/с по длительности самого ask'а).
+                request.OnStepUsage?.Invoke(stepPrompt, stepCompletion, ask.UsageReported);
+                if (stepCompletion > 0 && sw.ElapsedMilliseconds > 0)
+                    request.ProgressEvents?.Invoke(new McpToolProgressEvent(
+                        McpProgressKind.Stage, null, null, null,
+                        TokensPerSecond: stepCompletion / (sw.ElapsedMilliseconds / 1000.0)));
                 // Провайдер молча прислал нули (usage-блок отсутствовал) — это не
                 // «ноль потрачено», а «расход неизвестен»: вся сумма цикла помечается
                 // оценочной, и счётчик токенов покажет «расход недоступен».
@@ -568,7 +726,12 @@ public sealed class McpToolLoop
                 var assistantContent = ask.AssistantContent;
                 if (ask.ToolCalls.Count == 0 && assistantContent != null)
                 {
-                    var pseudo = PseudoToolCallParser.TryParse(assistantContent, specByAdapter.Keys);
+                    var callableNames = deferredByAdapter.Count == 0
+                        ? specByAdapter.Keys.Append(ReadToolResultToolName).ToList()
+                        : specByAdapter.Keys.Concat(deferredByAdapter.Keys)
+                            .Append(McpToolLoopRequest.ImportToolName)
+                            .Append(ReadToolResultToolName).ToList();
+                    var pseudo = PseudoToolCallParser.TryParse(assistantContent, callableNames);
                     if (pseudo.Calls.Count > 0)
                     {
                         effectiveCalls = pseudo.Calls;
@@ -580,11 +743,25 @@ public sealed class McpToolLoop
                         assistantContent = pseudo.Remainder;
                 }
 
+                // The pending batch has not executed yet. If the owner revised the
+                // request while it was being planned, keep prior tool results and
+                // ask the model to replan against the revision, not the stale batch.
+                if (effectiveCalls.Count > 0 && DrainSteering())
+                {
+                    request.Preview?.Reset();
+                    continue;
+                }
+
                 messages.Add(ToolLoopMessage.Assistant(assistantContent,
                     effectiveCalls.Count > 0 ? effectiveCalls : null));
 
                 if (effectiveCalls.Count == 0)
                 {
+                    // Steering-гарантия на границе последнего ответа: реплики,
+                    // пришедшие, пока модель писала «финал», не теряются —
+                    // становятся продолжением хода и уходят следующим запросом.
+                    if (DrainSteering()) continue;
+
                     var silentAsEmpty = string.IsNullOrWhiteSpace(assistantContent)
                         || LlmAnswerSanitizer.IsSilentMarkerAnswer(assistantContent);
                     if (silentAsEmpty && !emptyRetried)
@@ -621,6 +798,35 @@ public sealed class McpToolLoop
                                   "Если инструмент не нужен — ответь пользователю текстом."));
                         continue;
                     }
+                    if (!silentAsEmpty && !repairedGoalTable && request.GoalTable is { } table &&
+                        ThreadGoalRun.ReadCheckpoint(assistantContent) is { State: "GOAL_DONE" } finished)
+                    {
+                        var (verified, required) = table.CountVerifiedRows(finished.Text);
+                        if (verified < required)
+                        {
+                            repairedGoalTable = true;
+                            request.Preview?.Reset();
+                            messages.Add(ToolLoopMessage.User($"Only {verified}/{required} rows link to distinct product pages read during this goal. " +
+                                "Finish the missing work or return the verified partial results with GOAL_MORE or GOAL_BLOCKED. " +
+                                "Do not repeat finished actions."));
+                            continue;
+                        }
+                    }
+                    if (!silentAsEmpty && request.GateContext?.TurnState is
+                            { RequireGoalTelegramDelivery: true, GoalTelegramDelivered: false } &&
+                        ThreadGoalRun.ReadCheckpoint(assistantContent) is { State: "GOAL_DONE" } deliveryCheckpoint)
+                    {
+                        if (!repairedGoalDelivery)
+                        {
+                            repairedGoalDelivery = true;
+                            request.Preview?.Reset();
+                            messages.Add(ToolLoopMessage.User("Telegram delivery is not confirmed. Use telegram_send_message or telegram_send_photo as appropriate, only if allowed. If delivery failed or is unavailable, keep the report in chat and return GOAL_BLOCKED. Do not repeat an uncertain send."));
+                            continue;
+                        }
+                        assistantContent = deliveryCheckpoint.Text + "\n\n" + UiText.Tr(
+                            "Отправка в Telegram не подтверждена.", "Telegram delivery is not confirmed.") + "\nGOAL_BLOCKED";
+                    }
+                    if (request.SealSteeringAtTerminal && request.Steering?.TrySealIfEmpty() == false) continue;
                     // Маркер молчания не показываем как «ответ» — финал чистый.
                     result.FinalText = silentAsEmpty ? null : assistantContent;
                     // Блок 1.6: повтор не помог и причина разобрана — отдаём
@@ -633,14 +839,89 @@ public sealed class McpToolLoop
                     return Finish();
                 }
 
+                request.Preview?.Reset(); // A tool round is not a final answer.
                 foreach (var call in effectiveCalls)
                 {
                     // Валидность аргументов: кривой JSON — ошибка в tool-ответ, цикл живёт.
                     var argsJson = string.IsNullOrWhiteSpace(call.ArgsJson) ? "{}" : call.ArgsJson;
                     var argsValid = IsJson(argsJson);
 
-                    var key = Key(call.Name, argsJson);
 
+                    // Импорт отложенных инструментов: синтетический вызов, в
+                    // gate/транспорт не уходит; права импортированных вызовов
+                    // те же, что у изначально объявленных.
+                    if (call.Name == McpToolLoopRequest.ImportToolName)
+                    {
+                        var requested = new List<string>();
+                        if (argsValid)
+                        {
+                            try
+                            {
+                                using var doc = System.Text.Json.JsonDocument.Parse(argsJson);
+                                if (doc.RootElement.TryGetProperty("names", out var namesEl)
+                                    && namesEl.ValueKind == System.Text.Json.JsonValueKind.Array)
+                                    foreach (var n in namesEl.EnumerateArray())
+                                        if (n.ValueKind == System.Text.Json.JsonValueKind.String
+                                            && n.GetString() is { Length: > 0 } nm)
+                                            requested.Add(nm);
+                            }
+                            catch (System.Text.Json.JsonException) { }
+                        }
+                        var imported = new List<string>();
+                        var unknown = new List<string>();
+                        foreach (var nm in requested)
+                        {
+                            var key2 = deferredByAdapter.ContainsKey(nm) ? nm
+                                : deferredByAdapter.Keys.FirstOrDefault(k =>
+                                    string.Equals(k, "buddy_" + nm, StringComparison.Ordinal)
+                                    || string.Equals(deferredByAdapter[k].OriginalName, nm,
+                                        StringComparison.Ordinal));
+                            if (key2 != null && deferredByAdapter.TryGetValue(key2, out var ds)
+                                && ImportDeferred(ds))
+                                imported.Add(key2);
+                            else if (!specByAdapter.ContainsKey(nm)
+                                && !specByAdapter.ContainsKey("buddy_" + nm))
+                                unknown.Add(nm);
+                        }
+                        var importReply = "{\"imported\":[" + string.Join(",",
+                                imported.Select(i => "\"" + i + "\"")) + "]" +
+                            (unknown.Count > 0
+                                ? ",\"unknown\":[" + string.Join(",",
+                                    unknown.Select(u => "\"" + u + "\"")) + "]"
+                                : "") +
+                            ",\"hint\":\"imported tools are now declared — call them directly\"}";
+                        messages.Add(ToolLoopMessage.ToolResult(call.Id, importReply));
+                        _journal?.AppendEvent("tools/imported", jobId: request.JobId,
+                            tools: imported, detail: unknown.Count > 0
+                                ? $"unknown=[{string.Join(",", unknown)}]" : null);
+                        continue;
+                    }
+                    // Scoped-дочтение сохранённого результата: синтетический
+                    // вызов того же класса, что import — в gate/транспорт не
+                    // уходит, файловых путей модель не получает (вместо
+                    // file_read/os.command по приватному tmp-пути). Читается
+                    // только id, уже открытый в этом прогоне (exposedResultIds).
+                    if (call.Name == ReadToolResultToolName)
+                    {
+                        var readReply = ReadStoredToolResult(
+                            argsValid ? argsJson : "{}", exposedResultIds);
+                        messages.Add(ToolLoopMessage.ToolResult(call.Id, readReply));
+                        // В журнал — только метаданные доступа: сырые страницы
+                        // результата (могут содержать секреты) в событие не идут.
+                        var readOk = !readReply.StartsWith("ERROR", StringComparison.Ordinal);
+                        _journal?.AppendEvent("tools/read_result", jobId: request.JobId,
+                            detail: $"ok={readOk} replyChars={readReply.Length}");
+                        continue;
+                    }
+                    // Прямой вызов отложенного имени: авто-импорт и выполнение
+                    // тем же gate'ом — схема доезжает модели со след. раунда.
+                    if (!specByAdapter.ContainsKey(call.Name)
+                        && deferredByAdapter.TryGetValue(call.Name, out var deferredSpec))
+                    {
+                        ImportDeferred(deferredSpec);
+                        _journal?.AppendEvent("tools/imported", jobId: request.JobId,
+                            tools: new List<string> { call.Name }, detail: "auto");
+                    }
                     if (!specByAdapter.TryGetValue(call.Name, out var spec) ||
                         !request.Servers.TryGetValue(spec.ServerId, out var server))
                     {
@@ -651,6 +932,17 @@ public sealed class McpToolLoop
                         continue;
                     }
 
+                    string? captureDigest = null;
+                    if (argsValid && spec.ServerId == BrainstormBuddy.Tools.Impl.BuiltinCatalogTools.ServerId &&
+                        spec.OriginalName == "telegram_send_photo" && request.GateContext?.TurnState?.LatestBrowserCapture is { } receipt)
+                    {
+                        using var json = JsonDocument.Parse(argsJson);
+                        if (json.RootElement.ValueKind == JsonValueKind.Object && json.RootElement.TryGetProperty("browser_capture", out var flag) && flag.ValueKind == JsonValueKind.True)
+                            captureDigest = receipt.Digest;
+                    }
+                    var key = ToolInvocationKey.Create(call.Name, argsJson, captureDigest);
+                    var goalDeliveries = ThreadGoalRun.IsTelegramDelivery(spec)
+                        ? request.GateContext?.TurnState?.GoalDeliveryKeys : null;
                     var isPoll = spec.OriginalName.Contains("status", StringComparison.OrdinalIgnoreCase)
                         || spec.OriginalName.Contains("poll", StringComparison.OrdinalIgnoreCase)
                         || spec.OriginalName.Contains("progress", StringComparison.OrdinalIgnoreCase);
@@ -676,7 +968,7 @@ public sealed class McpToolLoop
 
                     // Повтор ИЗМЕНЯЮЩЕГО действия: результат первого вызова неизвестен
                     // → не дублировать. Один толчок-объяснение, второй повтор — стоп.
-                    if (!isPoll && executedRisk.ContainsKey(key))
+                    if (!isPoll && (executedRisk.ContainsKey(key) || goalDeliveries?.Contains(key) == true))
                     {
                         mutRepeat++;
                         messages.Add(ToolLoopMessage.ToolResult(call.Id,
@@ -756,12 +1048,14 @@ public sealed class McpToolLoop
                             {
                                 _journal?.Append("tool", request.JobId, spec.ServerName, spec.OriginalName,
                                     "denied", null, "UNAVAILABLE", argsJson);
-                                messages.Add(ToolLoopMessage.ToolResult(call.Id,
-                                    $"ERROR: инструмент «{spec.OriginalName}» сейчас недоступен " +
+                                var unavail = $"ERROR: инструмент «{spec.OriginalName}» сейчас недоступен " +
                                     $"({availability.Reason ?? "unavailable"}). " +
-                                    "Не повторяй этот вызов, продолжай без него или сообщи пользователю."));
+                                    "Не повторяй этот вызов, продолжай без него или сообщи пользователю.";
+                                if (!string.IsNullOrWhiteSpace(availability.SettingsTarget))
+                                    unavail += $"\n[Настройка / Setting](buddy://settings/{Uri.EscapeDataString(availability.SettingsTarget)})";
+                                messages.Add(ToolLoopMessage.ToolResult(call.Id, unavail));
                                 result.ToolCalls.Add(new McpToolCallSummary(spec.AdapterName, spec.ServerName,
-                                    spec.OriginalName, false, true, 0) { Code = "UNAVAILABLE" });
+                                    spec.OriginalName, false, true, 0) { Code = "UNAVAILABLE", SettingsTarget = availability.SettingsTarget });
                                 continue;
                             }
                         }
@@ -778,23 +1072,39 @@ public sealed class McpToolLoop
                             spaceSpec, gateTool, GateArgument("command"), GateArgument("args"));
                         var approved = false;
                         string? deniedCode = null;
+                        string? deniedSettingsTarget = null;
                         for (var gateRound = 0; gateRound < 3; gateRound++)
                         {
                             var decision = provider.Resolve(origin, gateTool);
                             if (decision == BrainstormBuddy.Tools.BuddyPolicyDecision.Deny)
-                            { deniedCode = "POLICY_DENIED"; break; }
+                            {
+                                // Точная ссылка на редактируемое правило (если
+                                // провайдер объясняет источник) — иначе честный
+                                // код отказа без мёртвой ссылки.
+                                if (provider is BrainstormBuddy.Tools.IBuddyToolPolicyExplainer explainer)
+                                    deniedSettingsTarget = BrainstormBuddy.Tools
+                                        .BuddyApprovalRememberable.PermissionTargetFor(
+                                            explainer.Explain(origin, gateTool));
+                                deniedCode = "POLICY_DENIED"; break;
+                            }
                             if (spaceDecision == BrainstormBuddy.Tools.SpaceToolDecision.Deny)
-                            { deniedCode = "space-policy-denied"; break; }
-                            // Тот же приоритет, что в dispatcher: явный Allow снимает Ask,
-                            // но не глобальный Deny; Confirm и недоверенный ввод требуют карточки.
-                            var needApproval = !approved &&
-                                ((decision == BrainstormBuddy.Tools.BuddyPolicyDecision.Ask &&
-                                    spaceDecision != BrainstormBuddy.Tools.SpaceToolDecision.Allow)
-                                || spaceDecision == BrainstormBuddy.Tools.SpaceToolDecision.Confirm
-                                || (gateCtx.HasUntrustedInputInTurn &&
-                                    BrainstormBuddy.Tools.SpaceToolPolicy.IsHighRiskTool(gateTool) &&
-                                    spaceDecision != BrainstormBuddy.Tools.SpaceToolDecision.Allow));
-                            if (!needApproval) break;
+                            {
+                                deniedSettingsTarget = BrainstormBuddy.Tools.BuddyPermissionSettingsTarget.ForSpace(gateCtx.PolicySpaceId);
+                                deniedCode = "space-policy-denied"; break;
+                            }
+                            if (approved) break;
+                            var outcome = BrainstormBuddy.Tools.BuddyApprovalPolicy.Evaluate(provider, decision,
+                                spaceDecision, origin, gateCtx.HasUntrustedInputInTurn, gateTool, catalogTool,
+                                gateArgs?.RootElement ?? default, plannedBeforeExternalRead, gateCtx.TurnState,
+                                gateCtx.SpaceWorkspacePath);
+                            if (outcome.Blocked)
+                            {
+                                deniedCode = BrainstormBuddy.Tools.BuddyApprovalPolicy.ExternalActionBlocked;
+                                deniedSettingsTarget = BrainstormBuddy.Tools.BuddyPermissionSettingsTarget.MainChatConsent;
+                                break;
+                            }
+                            var approvalReason = outcome.Card;
+                            if (approvalReason == null) break;
                             // Ask без обработчика — отказ (никаких неявных allow).
                             var handler = gateCtx.ApprovalHandler;
                             if (handler == null) { deniedCode = "APPROVAL_DENIED"; break; }
@@ -804,11 +1114,16 @@ public sealed class McpToolLoop
                                 null, null, InvocationId: call.Id));
                             _journal?.AppendEvent("approval", server: spec.ServerName,
                                 tool: spec.OriginalName, argsJson: argsJson, approval: "requested",
-                                jobId: request.JobId, state: "requested");
+                                jobId: request.JobId, state: "requested", detail: approvalReason.Value.ToString());
+                            var allowRemember = BrainstormBuddy.Tools.BuddyApprovalRememberable.CanOffer(
+                                decision, spaceDecision, gateTool, origin,
+                                gateCtx.HasUntrustedInputInTurn);
                             var approvalReq = new BrainstormBuddy.Tools.BuddyApprovalRequest(
                                 call.Id, origin, gateTool,
                                 BrainstormBuddy.Tools.BuddyArgsSanitizer.Summarize(argsJson),
-                                gateTool.RequiresConfirmation);
+                                gateTool.RequiresConfirmation,
+                                approvalReason.Value, allowRemember,
+                                gateCtx.HasUntrustedInputInTurn);
                             bool ok;
                             try
                             {
@@ -845,11 +1160,15 @@ public sealed class McpToolLoop
                         {
                             _journal?.Append("tool", request.JobId, spec.ServerName, spec.OriginalName,
                                 "denied", null, deniedCode, argsJson);
-                            messages.Add(ToolLoopMessage.ToolResult(call.Id,
-                                $"ERROR: вызов «{spec.OriginalName}» отклонён ({deniedCode}). " +
-                                "Не повторяй это действие, продолжай без него или сообщи пользователю."));
+                            var deniedMsg = $"ERROR: вызов «{spec.OriginalName}» отклонён ({deniedCode}). " +
+                                "Не повторяй это действие, продолжай без него или сообщи пользователю.";
+                            if (deniedCode == BrainstormBuddy.Tools.BuddyApprovalPolicy.ExternalActionBlocked)
+                                deniedMsg += " " + BrainstormBuddy.Tools.BuddyApprovalPolicy.BlockedMessage;
+                            if (!string.IsNullOrWhiteSpace(deniedSettingsTarget))
+                                deniedMsg += $"\n[Настройка / Setting](buddy://settings/{Uri.EscapeDataString(deniedSettingsTarget)})";
+                            messages.Add(ToolLoopMessage.ToolResult(call.Id, deniedMsg));
                             result.ToolCalls.Add(new McpToolCallSummary(spec.AdapterName, spec.ServerName,
-                                spec.OriginalName, false, true, 0) { Code = deniedCode });
+                                spec.OriginalName, false, true, 0) { Code = deniedCode, SettingsTarget = deniedSettingsTarget });
                             continue;
                         }
                     }
@@ -925,12 +1244,21 @@ public sealed class McpToolLoop
                             McpProgressKind.ToolInvokeBegin, friendly, null, null,
                             InvocationId: call.Id));
                         invokeBegan = true;
+                        // Record attempts before transport: a lost response doesn't prove non-delivery.
+                        goalDeliveries?.Add(key);
                         var callTask =
                             _transport is BrainstormBuddy.Tools.Impl.BuiltinCatalogTools builtinCatalog
                                 ? builtinCatalog.CallToolGatedAsync(server, spec, argsJson, progress,
-                                    gateCtx, gateOrigin, gateApproved, ct)
+                                    gateCtx, gateOrigin, gateApproved, ct, plannedBeforeExternalRead)
                                 : _transport.CallToolAsync(server, spec, argsJson, progress, ct);
                         callResult = await callTask.ConfigureAwait(false);
+                        if (goalDeliveries != null && gateCtx?.TurnState is { GoalTelegramDelivered: false } goalTurn &&
+                            ThreadGoalRun.HasTelegramReceipt(spec, callResult)) goalTurn.GoalTelegramDelivered = true;
+                        // A directly connected server bypasses the catalog dispatcher. Its reply is data,
+                        // not permission for a subsequent host action (including error replies).
+                        if (gateCtx != null && server.Id != BrainstormBuddy.Tools.Impl.BuiltinCatalogTools.ServerId &&
+                            server.Id != BuiltinMemoryTools.ServerId)
+                            gateCtx.HasUntrustedInputInTurn = true;
                         request.ProgressEvents?.Invoke(new McpToolProgressEvent(
                             McpProgressKind.ToolInvokeEnd, null, null, null,
                             InvocationId: call.Id,
@@ -977,18 +1305,25 @@ public sealed class McpToolLoop
                         jobId: request.JobId, state: "result");
 
                     var content = callResult.Content;
+                    if (!callResult.IsError && spec.ServerId == BrainstormBuddy.Tools.Impl.BuiltinCatalogTools.ServerId)
+                        request.GoalTable?.ObserveBrowserRead(spec.OriginalName, content);
                     var budgetChars = IsReadLikeTool(spec) ? MaxReadToolResultChars : MaxToolResultChars;
                     if (content.Length > budgetChars)
                     {
-                        // Блок 1.6/§6.3: полный результат — вне контекста на диске
-                        // (McpToolResultStore + текстовый overflow-файл для
-                        // file_read(offset,limit)), в контекст — срез голова+хвост
-                        // + статистика и указатель, чем дочитывать.
+                        // Блок 1.6/§6.3/2.63: полный результат — вне контекста
+                        // (McpToolResultStore), в контекст — срез голова+хвост +
+                        // статистика и указатель. Дочтение ТОЛЬКО через
+                        // встроенный scoped-ридер ReadToolResultToolName:
+                        // абсолютных путей в ответе нет — модель не уходит в
+                        // file_read/os.command по приватным tmp-файлам.
                         var serverCut = LooksServerTruncated(content);
                         var entry = _toolResults.Save(content,
                             toolName: spec.ServerName + "." + spec.OriginalName,
                             jobId: request.JobId, serverTruncated: serverCut);
-                        var overflowPath = WriteOverflowFile(call.Id, spec, content);
+                        // Открываем id для ридера этого прогона: только
+                        // сохранённые ЗДЕСЬ результаты дочитываемы (fail closed
+                        // для любых чужих/старых id из общего store).
+                        exposedResultIds.Add(entry.Id);
                         var (slice, headChars, tailChars) = SliceToolResult(content, budgetChars);
                         content = slice + "\n…[result saved]\n" + JsonSerializer.Serialize(new
                         {
@@ -1000,12 +1335,10 @@ public sealed class McpToolLoop
                             hasMore = true,
                             truncated = true,
                             reason = serverCut ? "server" : "context-limit",
-                            readMoreTool = "buddy_read_tool_result",
-                            overflowPath,
-                            fileReadTool = "file_read",
+                            readMoreTool = ReadToolResultToolName,
                             hint = serverCut
                                 ? "исходный сервер сам ограничил ответ — полного текста может не быть"
-                                : $"полный текст сохранён; дочитывай кусками через file_read(path=\"{overflowPath}\", offset, limit) или buddy_read_tool_result(toolResultId)",
+                                : $"полный текст сохранён; дочитывай ТОЛЬКО через {ReadToolResultToolName}(id, offset, limit) — по страницам; file_read/paths для этого результата не используй",
                         });
                     }
 
@@ -1054,10 +1387,22 @@ public sealed class McpToolLoop
                         spec.OriginalName, !callResult.IsError, false, callResult.DurationMs)
                     {
                         Code = callResult.IsError ? "TOOL_ERROR" : null,
+                        SettingsTarget = callResult.SettingsTarget,
                         ResultChars = callResult.Content?.Trim().Length ?? 0,
                     });
                     if (!callResult.IsError)
                         okResults.Add((spec.ServerName + "." + spec.OriginalName, content));
+                    // Resetting the active meeting terminates this turn. In particular do not execute
+                    // additional batched actions against the newly opened, unrelated thread.
+                    if (!callResult.IsError && spec.ServerId == BrainstormBuddy.Tools.Impl.BuiltinCatalogTools.ServerId &&
+                        spec.OriginalName is "meeting_clear_history" or "meeting_new_thread")
+                    {
+                        result.FinalText = spec.OriginalName == "meeting_clear_history"
+                            ? UiText.Tr("Текущий чат очищен.", "Current chat cleared.")
+                            : UiText.Tr("Новый тред открыт.", "New thread started.");
+                        result.StopReason = McpLoopStopReason.FinalText;
+                        return Finish();
+                    }
 
                     // Время работы инструмента — в активный счётчик; сброс толчков/повторов.
                     activeMs += callResult.DurationMs;
@@ -1084,7 +1429,7 @@ public sealed class McpToolLoop
                         if (!isPoll) executedRisk[key] = (int)spec.Risk;
                     }
                     executedKeys.Add(new McpLoopSnapshot.ExecutedKey(
-                        call.Name, argsJson, isPoll ? -2 : (int)spec.Risk, hash));
+                        call.Name, argsJson, isPoll ? -2 : (int)spec.Risk, hash, captureDigest));
 
                     // Точка снапшота: выполненные вызовы не повторяем после рестарта.
                     if (request.SnapshotFunc != null)
@@ -1131,14 +1476,13 @@ public sealed class McpToolLoop
         var sb = new System.Text.StringBuilder();
         sb.Append("[WARN] Финальный ответ модели не получен (")
           .Append(error.Code).Append(": ").Append(error.Message).AppendLine(").");
-        sb.AppendLine("Инструменты выполнены, фактические результаты:");
+        sb.AppendLine("Выполненные действия:");
         foreach (var (tool, content) in okResults)
         {
             // Тот же секрет, что маскируется в журнале, не должен попасть
             // в ответ чата (он сохраняется в истории встреч).
-            var text = McpJournal.Redact((content ?? "").Trim(), secrets);
-            if (text.Length > 600) text = text[..600] + "…";
-            sb.Append("* ").Append(tool).Append(" → ").AppendLine(text);
+            var text = McpJournal.Redact(ToolResultDisplay.Describe(content), secrets);
+            sb.Append("* ").Append(tool).Append(": ").AppendLine(text);
         }
         return sb.ToString().TrimEnd();
     }
@@ -1147,9 +1491,13 @@ public sealed class McpToolLoop
     private static bool LooksServerTruncated(string content)
     {
         var tail = content.Length > 200 ? content[^200..] : content;
-        return tail.Contains("…", StringComparison.Ordinal) ||
-               tail.Contains("[truncated", StringComparison.OrdinalIgnoreCase) ||
-               tail.Contains("truncated", StringComparison.OrdinalIgnoreCase);
+        if (tail.Contains("…", StringComparison.Ordinal) ||
+            tail.Contains("[truncated", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (tail.Contains("\"truncated\":false", StringComparison.OrdinalIgnoreCase) ||
+            tail.Contains("\"truncated\": false", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return tail.Contains("truncated", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>Эвристика «пустой результат»: инструмент отработал, но данных нет —
@@ -1209,7 +1557,7 @@ public sealed class McpToolLoop
         var risk = spec.Risk switch
         {
             McpActionRisk.ReadOnly => BrainstormBuddy.Tools.BuddyToolRisk.Low,
-            McpActionRisk.Additive => BrainstormBuddy.Tools.BuddyToolRisk.Low,
+            McpActionRisk.Additive => BrainstormBuddy.Tools.BuddyToolRisk.Medium,
             McpActionRisk.Mutating => BrainstormBuddy.Tools.BuddyToolRisk.Medium,
             _ => BrainstormBuddy.Tools.BuddyToolRisk.High,
         };
@@ -1273,7 +1621,8 @@ public sealed class McpToolLoop
             || n.Contains("list", StringComparison.OrdinalIgnoreCase)
             || n.Contains("query", StringComparison.OrdinalIgnoreCase)
             || n.Contains("get", StringComparison.OrdinalIgnoreCase)
-            || n.Contains("fetch", StringComparison.OrdinalIgnoreCase);
+            || n.Contains("fetch", StringComparison.OrdinalIgnoreCase)
+            || spec.OriginalName is "browser_snapshot" or "browser_open";
     }
 
     /// <summary>Срез результата на голову+хвост: голова крупнее (75%), метка
@@ -1304,38 +1653,77 @@ public sealed class McpToolLoop
         return n;
     }
 
-    /// <summary>Полный вывод инструмента — в текстовый overflow-файл
-    /// {appData}\tmp\tool-overflow\tool_{callId}_{tool}.txt: модель дочитывает
-    /// кусками через file_read(offset,limit). null при ошибке записи.</summary>
-    private string? WriteOverflowFile(string callId, McpToolSpec spec, string content)
+    /// <summary>
+    /// Обработчик встроенного scoped-ридера <see cref="ReadToolResultToolName"/>:
+    /// страница из tool-result store по id (+offset/limit). Ответ — компактный
+    /// JSON; доступ ТОЛЬКО к id из <paramref name="exposedIds"/> — результатам,
+    /// которые этот прогон сохранил сам или получил в указателе внутри своей
+    /// истории (тот же авторизованный запрос/resume). Чужой или придуманный id
+    /// из общего store не читается: store — на весь процесс и хвост прошлых
+    /// запросов, без этого ридер стал бы обходом границ области (fail closed).
+    /// Без файловых путей и без gate — данные уже шли через обычный tool-вызов.
+    /// </summary>
+    private string ReadStoredToolResult(string argsJson, IReadOnlySet<string> exposedIds)
     {
+        string? id = null;
+        long offset = 0;
+        var limit = ReadResultDefaultLimitBytes;
         try
         {
-            Directory.CreateDirectory(_overflowDir);
-            var safe = new string((spec.OriginalName ?? "tool")
-                .Select(c => char.IsLetterOrDigit(c) || c is '-' or '_' ? c : '_')
-                .ToArray());
-            var path = Path.Combine(_overflowDir,
-                $"tool_{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}_{safe}.txt");
-            File.WriteAllText(path, content); // UTF-8 без BOM
-            return path;
+            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson);
+            var root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                if (root.TryGetProperty("id", out var idEl) ||
+                    root.TryGetProperty("toolResultId", out idEl) ||
+                    root.TryGetProperty("tool_result_id", out idEl))
+                    if (idEl.ValueKind == JsonValueKind.String)
+                        id = idEl.GetString();
+                if (root.TryGetProperty("offset", out var offEl) &&
+                    offEl.ValueKind == JsonValueKind.Number && offEl.TryGetInt64(out var off))
+                    offset = Math.Max(0, off);
+                if (root.TryGetProperty("limit", out var limEl) &&
+                    limEl.ValueKind == JsonValueKind.Number && limEl.TryGetInt32(out var lim))
+                    limit = Math.Clamp(lim, 1, ReadResultMaxLimitBytes);
+            }
         }
-        catch (Exception ex)
+        catch (JsonException)
         {
-            _journal?.AppendEvent("tools/overflow_write_error",
-                argsJson: ex.Message, jobId: null, state: "error");
-            return null;
+            return "ERROR: некорректный JSON аргументов buddy_read_tool_result.";
         }
+        if (string.IsNullOrWhiteSpace(id))
+            return "ERROR: нужен аргумент id — toolResultId из указателя усечённого результата.";
+        // Чужой/придуманный id: до чтения диска — обычный отказ, одинаковый
+        // для «нет такого» и «не ваш» (без оракула существования записей).
+        if (!exposedIds.Contains(id))
+            return "ERROR: сохранённый результат недоступен в этом запросе " +
+                "(id не выдавался текущему tool-loop).";
+        var page = _toolResults.ReadPage(id, offset, limit);
+        if (page == null)
+            return "ERROR: сохранённый результат не найден (устаревший или удалённый id).";
+        return JsonSerializer.Serialize(new
+        {
+            page.Id,
+            text = page.Text,
+            offset = page.Offset,
+            page.TotalChars,
+            page.HasMore,
+            nextOffset = page.Offset + page.Text.Length,
+            page.NextCursor,
+            page.ToolName,
+            page.ServerTruncated,
+        });
     }
+
 
     /// <summary>
     /// Сжатие старых tool-results при >65% окна (блок 1.6): сообщения role=tool
     /// кроме последних трёх сворачиваются в 1-строчное резюме (полный текст уже
-    /// на диске — McpToolResultStore/overflow-файл); image-payload старых
-    /// user-сообщений (file.view_image) заменяется текстовой пометкой — base64
-    /// заново не шлём.
+    /// на диске — McpToolResultStore, дочтение scoped-ридером); image-payload
+    /// старых user-сообщений (file.view_image) заменяется текстовой пометкой —
+    /// base64 заново не шлём.
     /// </summary>
-    private void CompactOldToolResults(List<ToolLoopMessage> messages, McpToolLoopRequest request)
+    private void CompactOldToolResults(List<ToolLoopMessage> messages, McpToolLoopRequest request, bool preserveImages)
     {
         // Свежесть — по role=tool с конца: 3 последних тул-ответа не трогаем,
         // чтобы модель видела ближайшие факты целиком.
@@ -1353,10 +1741,10 @@ public sealed class McpToolLoop
                 messages[i] = m with
                 {
                     Content = "[compacted tool result " + c.Length + " chars] " + head +
-                        "… (полный вывод уже сохранён: buddy_read_tool_result / file_read overflow)",
+                        "… (полный вывод уже сохранён — дочитывай через buddy_read_tool_result)",
                 };
             }
-            else if (m.Role == "user" && m.ImagePayloads is { Count: > 0 })
+            else if (!preserveImages && m.Role == "user" && m.ImagePayloads is { Count: > 0 })
             {
                 messages[i] = m with
                 {
@@ -1370,8 +1758,12 @@ public sealed class McpToolLoop
             argsJson: $"messages={messages.Count}");
     }
 
-    /// <summary>Приблизительная разбивка входного контекста на шаге цикла —
-    /// в журнал при приближении к окну (блок 1.6).</summary>
+    // A planning estimate, not billed usage. Base64 is transport encoding, not model text.
+    private static int EstimateImageTokens(BrainstormBuddy.Core.Images.ChatImagePayload image)
+        => 256 + 256 * ((Math.Clamp(image.Width, 1, 4096) + 511) / 512)
+                     * ((Math.Clamp(image.Height, 1, 4096) + 511) / 512);
+
+    /// <summary>Отладочная разбивка оценки входного контекста.</summary>
     private string ContextBreakdown(IReadOnlyList<ToolLoopMessage> messages, int window)
     {
         long system = 0, history = 0, images = 0, toolRes = 0;
@@ -1383,7 +1775,7 @@ public sealed class McpToolLoop
             else history += t;
             if (m.ImagePayloads is { Count: > 0 } imgs)
                 foreach (var im in imgs)
-                    images += im.Bytes.Length / 3; // base64 ≈ 4/3 байт → токены ~ байт/3
+                    images += EstimateImageTokens(im);
         }
         var total = system + history + toolRes + images;
         return $"window={window} total~{total} system={system} memory=0 " +

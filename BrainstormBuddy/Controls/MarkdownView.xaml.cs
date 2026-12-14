@@ -16,7 +16,7 @@ using System.Windows.Navigation;
 using System.Windows.Threading;
 using UserControl = System.Windows.Controls.UserControl;
 using TextBox = System.Windows.Controls.TextBox;
-using Panel = System.Windows.Controls.Panel;
+using RichTextBox = System.Windows.Controls.RichTextBox;
 using KeyEventArgs = System.Windows.Input.KeyEventArgs;
 using Orientation = System.Windows.Controls.Orientation;
 using HorizontalAlignment = System.Windows.HorizontalAlignment;
@@ -158,7 +158,47 @@ public partial class MarkdownView : UserControl
         // событие в маршрут: прокручивается тот ScrollViewer, внутри которого лежит ответ.
         Doc.AddHandler(Mouse.MouseWheelEvent, new MouseWheelEventHandler(OnDocMouseWheel), true);
 
+        // Двойной клик в любом месте ответа (абзацы, ячейки таблиц, блоки кода)
+        // выделяет ВЕСЬ текст сообщения — следующий Ctrl+C копирует его целиком.
+        // Туннелёвый PreviewMouseLeftButtonDown + ClickCount: Control.MouseDoubleClick —
+        // direct-событие и до предков не маршрутизируется.
+        Doc.AddHandler(UIElement.PreviewMouseLeftButtonDownEvent,
+            new MouseButtonEventHandler(OnDocPreviewLeftButtonDown));
+
         BuildContextMenu();
+    }
+
+    private void OnDocPreviewLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ClickCount < 2 || e.ChangedButton != MouseButton.Left) return;
+        // Двойной клик по кнопке («Копировать» таблицы), ссылке или скроллу —
+        // штатное поведение, выделение всего сообщения не навязываем.
+        if (IsInteractiveAncestor(e.OriginalSource as DependencyObject)) return;
+        if (_plainText.Length == 0) return;
+        Doc.Focus();
+        Doc.SelectAll();
+        e.Handled = true;
+    }
+
+    /// <summary>Клик пришёлся по кнопке/ссылке/скроллу внутри ответа — вверх по
+    /// логическому и визуальному деревьям (ContentElement идёт по Parent).</summary>
+    private static bool IsInteractiveAncestor(DependencyObject? node)
+    {
+        while (node != null)
+        {
+            if (node is System.Windows.Controls.Primitives.ButtonBase or Hyperlink
+                or System.Windows.Controls.Primitives.ScrollBar
+                or System.Windows.Controls.Primitives.Thumb)
+                return true;
+            node = node switch
+            {
+                FrameworkElement fe => fe.Parent ?? VisualTreeHelper.GetParent(fe),
+                FrameworkContentElement fce => fce.Parent,
+                Visual v => VisualTreeHelper.GetParent(v),
+                _ => null,
+            };
+        }
+        return false;
     }
 
     private void OnDocMouseWheel(object sender, MouseWheelEventArgs e)
@@ -947,8 +987,31 @@ public partial class MarkdownView : UserControl
                 else if (dataRowIndex % 2 == 1)
                     cellBorder.SetResourceReference(Border.BackgroundProperty, ResourceTableAltRow);
 
-                var cellPanel = new StackPanel { Orientation = Orientation.Vertical };
-                cellBorder.Child = cellPanel;
+                // Ячейка — вложенный read-only документ (не плоский TextBlock):
+                // IsDocumentEnabled сливает его с внешним Doc → текст ячеек
+                // выделяется мышью и копируется (фокусная ячейка с выделением
+                // обрабатывает Ctrl+C сама — см. ShouldHandleCopy), ссылки
+                // кликабельны, форматирование сохраняется.
+                var cellDoc = new FlowDocument { PagePadding = new Thickness(0) };
+                cellDoc.SetResourceReference(TextElement.ForegroundProperty, ResourceBodyText);
+                var cellBox = new RichTextBox
+                {
+                    Document = cellDoc,
+                    IsReadOnly = true,
+                    IsDocumentEnabled = true,
+                    IsTabStop = false,
+                    BorderThickness = new Thickness(0),
+                    Padding = new Thickness(0),
+                    Margin = new Thickness(0),
+                    Background = Brushes.Transparent,
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                    HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                    FocusVisualStyle = null,
+                };
+                System.Windows.Automation.AutomationProperties.SetAutomationId(cellBox, "MarkdownTableCell");
+                cellBox.SetResourceReference(Control.ForegroundProperty, ResourceBodyText);
+                cellBox.SetResourceReference(System.Windows.Controls.Primitives.TextBoxBase.SelectionBrushProperty, ResourceAccent);
+                cellBorder.Child = cellBox;
                 Grid.SetColumn(cellBorder, columnIndex);
                 Grid.SetRow(cellBorder, gridRowIndex);
                 grid.Children.Add(cellBorder);
@@ -958,7 +1021,7 @@ public partial class MarkdownView : UserControl
 
                 var cellText = new StringBuilder();
                 foreach (var child in EnumerateBlocks(cell))
-                    cellText.Append(RenderCellBlock(child, cellPanel, isHeader, textAlignment));
+                    cellText.Append(RenderCellBlock(child, cellDoc.Blocks, isHeader, textAlignment));
 
                 if (cellText.Length > 0)
                 {
@@ -1064,10 +1127,11 @@ public partial class MarkdownView : UserControl
     }
 
     /// <summary>
-    /// Блок внутри ячейки таблицы: ячейка — StackPanel, поэтому markdown разворачивается в
-    /// плоский список TextBlock (без вложенных Paragraph: они живут только в FlowDocument).
+    /// Блок внутри ячейки таблицы: ячейка — свой FlowDocument вложенного RichTextBox,
+    /// поэтому markdown разворачивается в Paragraph так же, как в основном документе
+    /// (Inlines: жирный/курсив/ссылки); выделение и копирование текста ячеек штатные.
     /// </summary>
-    private string RenderCellBlock(MdBlock block, Panel parent, bool bold, TextAlignment alignment)
+    private string RenderCellBlock(MdBlock block, BlockCollection parent, bool bold, TextAlignment alignment)
     {
         var text = new StringBuilder();
 
@@ -1334,9 +1398,6 @@ public partial class MarkdownView : UserControl
         /// <summary>Абзац FlowDocument — основной носитель текста (выделение и копирование штатные).</summary>
         public Paragraph? Paragraph { get; set; }
 
-        /// <summary>Ячейка таблицы — TextBlock внутри BlockUIContainer.</summary>
-        public TextBlock? CellBlock { get; set; }
-
         /// <summary>Маркер списка, нарисованный перед текстом (в видимом тексте тоже есть).</summary>
         public string? Prefix { get; set; }
 
@@ -1361,25 +1422,6 @@ public partial class MarkdownView : UserControl
             paragraph.SetResourceReference(TextElement.ForegroundProperty, style.ForegroundResource);
 
         return paragraph;
-    }
-
-    private TextBlock CreateTextBlock(LeafStyle style)
-    {
-        var block = new TextBlock
-        {
-            TextWrapping = style.Wrapping,
-            FontSize = style.FontSize,
-            FontWeight = style.Weight,
-            Margin = style.Margin,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-        };
-
-        if (style.ForegroundResource is not null)
-            block.SetResourceReference(TextElement.ForegroundProperty, style.ForegroundResource);
-
-        TextBlock.SetLineHeight(block, LineHeight);
-        TextBlock.SetLineStackingStrategy(block, LineStackingStrategy.BlockLineHeight);
-        return block;
     }
 
     /// <summary>Дописывает текст в видимый PlainText с текущим разделителем и вернёт его начало.</summary>
@@ -1436,33 +1478,35 @@ public partial class MarkdownView : UserControl
         });
     }
 
-    private string AddCellLeaf(List<Segment> segments, Panel parent, bool bold, string? prefix,
+    private string AddCellLeaf(List<Segment> segments, BlockCollection parent, bool bold, string? prefix,
         TextAlignment alignment)
     {
-        var block = CreateTextBlock(new LeafStyle
+        // Ячейка — вложенный FlowDocument: лист — Paragraph, как в основном тексте
+        // (штатное выделение мышью и кликабельные ссылки ячейки).
+        var paragraph = CreateParagraph(new LeafStyle
         {
             FontSize = BaseFontSize,
             Weight = bold ? FontWeights.Bold : FontWeights.Normal,
             Margin = new Thickness(0),
         });
-        block.TextAlignment = alignment;
+        paragraph.TextAlignment = alignment;
 
         if (!string.IsNullOrEmpty(prefix))
         {
             var marker = new Run(prefix + " ");
             marker.SetResourceReference(TextElement.ForegroundProperty, ResourceMuted);
-            block.Inlines.Add(marker);
+            paragraph.Inlines.Add(marker);
         }
 
         foreach (var segment in segments)
-            block.Inlines.Add(CreateInline(segment, segment.Text));
+            paragraph.Inlines.Add(CreateInline(segment, segment.Text));
 
-        parent.Children.Add(block);
+        parent.Add(paragraph);
 
         var text = BuildLeafText(prefix, segments, null);
         _leaves.Add(new Leaf
         {
-            CellBlock = block,
+            Paragraph = paragraph,
             Prefix = prefix,
             Start = AppendPlain(text),
             Length = text.Length,
@@ -1511,7 +1555,7 @@ public partial class MarkdownView : UserControl
 
     private void ApplyHighlight(Leaf leaf, int localStart, int localLength)
     {
-        InlineCollection? inlines = leaf.Paragraph?.Inlines ?? leaf.CellBlock?.Inlines;
+        InlineCollection? inlines = leaf.Paragraph?.Inlines;
         if (inlines is null)
             return;
 
@@ -1603,6 +1647,7 @@ public partial class MarkdownView : UserControl
         return scheme == Uri.UriSchemeHttp
             || scheme == Uri.UriSchemeHttps
             || scheme == Uri.UriSchemeMailto
+            || uri.AbsoluteUri is Config.InstalledUserGuide.RussianLink or Config.InstalledUserGuide.EnglishLink
             || (scheme == "buddy" && uri.Host == "settings"
                 && SettingsCatalog.Resolve(Uri.UnescapeDataString(uri.AbsolutePath.Trim('/'))) != null);
     }
@@ -1645,7 +1690,14 @@ public partial class MarkdownView : UserControl
     /// (Doc) и отсутствие фокуса — наши, а блок кода — отдельный TextBox со своим копированием.
     /// </summary>
     internal bool ShouldHandleCopy(object? focused) =>
-        focused is not System.Windows.Controls.Primitives.TextBoxBase tb || ReferenceEquals(tb, Doc);
+        focused switch
+        {
+            // Ячейка таблицы — свой RichTextBox: при выделении внутри неё Ctrl+C
+            // обрабатывает сама ячейка (копируется только выделенный фрагмент).
+            RichTextBox rtb when !ReferenceEquals(rtb, Doc) && !rtb.Selection.IsEmpty => false,
+            System.Windows.Controls.Primitives.TextBoxBase tb => ReferenceEquals(tb, Doc),
+            _ => true,
+        };
 
     /// <summary>
     /// Кладёт в буфер видимый текст: выделенный мышью фрагмент, программно подсвеченный

@@ -32,10 +32,15 @@ public sealed class VoiceSessionController : IAsyncDisposable
     // BB-079: capability-блок инструментов в системные инструкции (строит host
     // через BuddyCapabilityPromptBuilder — контроллеру хватает провайдера строки).
     private readonly Func<string?>? _capabilityPromptProvider;
+    private readonly Func<string>? _corePromptProvider;
+    private readonly Func<string?>? _toolsPromptAddendumProvider;
     // BB-079: живой доступ к пользовательским голосовым командам (Enabled-only).
     private readonly Func<IReadOnlyList<BuddyVoiceCommand>?>? _getVoiceCommands;
     // BB-079: единая approval-карточка для AskEach вызовов голосового канала.
     private readonly BuddyApprovalHandler? _approvalHandler;
+    private readonly BuddyFileConsentHandler? _fileConsentHandler;
+    private readonly Func<(long? Id, string? Policy, string? Workspace, Func<bool>? IsCurrent)>? _activeSpacePolicy;
+    private volatile BuddyToolTurnState _toolTurn = new();
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     // BB-083: провайдер capability-блока с УЧЁТОМ фактически объявленных
     // деклараций (после лимита шлюза). При наличии имеет приоритет над
@@ -150,6 +155,10 @@ public sealed class VoiceSessionController : IAsyncDisposable
     private volatile string? _outputResponseKey;
     private int _playedBaselineMs;
 
+    // PCM writes and caption metadata must observe the same playback-buffer epoch.
+    private readonly object _particleCaptionSync = new();
+    private VoiceParticleTimeline? _particleCaptions;
+
     /// <summary>Атомарная единица очереди: байты ровно одного capture-кадра и
     /// его источник. Сегмент никогда не смешивает источники — метка всегда точна.</summary>
     private readonly struct PendingAudioSegment
@@ -181,7 +190,9 @@ public sealed class VoiceSessionController : IAsyncDisposable
         Func<IReadOnlyList<BuddyVoiceCommand>?>? getVoiceCommands = null,
         BuddyApprovalHandler? approvalHandler = null,
         Func<IReadOnlyList<VoiceToolDeclaration>, string?>? declaredCapabilityPromptProvider = null,
-        Func<IReadOnlyList<ChatMessage>?>? getRecentChatTurns = null)
+        Func<IReadOnlyList<ChatMessage>?>? getRecentChatTurns = null,
+        BuddyFileConsentHandler? fileConsentHandler = null, Func<(long? Id, string? Policy, string? Workspace, Func<bool>? IsCurrent)>? activeSpacePolicy = null,
+        Func<string>? corePromptProvider = null, Func<string?>? toolsPromptAddendumProvider = null)
     {
         _getConfig = getConfig ?? throw new ArgumentNullException(nameof(getConfig));
         _transportFactory = transportFactory ?? throw new ArgumentNullException(nameof(transportFactory));
@@ -196,8 +207,12 @@ public sealed class VoiceSessionController : IAsyncDisposable
         _awaitPendingSummaryAsync = awaitPendingSummaryAsync;
         _sessionReferenceContext = sessionReferenceContext;
         _capabilityPromptProvider = capabilityPromptProvider;
+        _corePromptProvider = corePromptProvider;
+        _toolsPromptAddendumProvider = toolsPromptAddendumProvider;
         _getVoiceCommands = getVoiceCommands;
         _approvalHandler = approvalHandler;
+        _fileConsentHandler = fileConsentHandler;
+        _activeSpacePolicy = activeSpacePolicy;
         _declaredCapabilityPromptProvider = declaredCapabilityPromptProvider;
         _getRecentChatTurns = getRecentChatTurns;
 
@@ -271,6 +286,43 @@ public sealed class VoiceSessionController : IAsyncDisposable
     public float CurrentInputLevel => _audioPipeline?.CurrentInputLevel ?? 0f;
 
     public float CurrentOutputLevel => _audioPipeline?.CurrentOutputLevel ?? 0f;
+    public long? BufferedOutputBytes => Volatile.Read(ref _audioPipeline)?.BufferedOutputBytes;
+
+    /// <summary>Read the caption at the current playback position. There is no UI event per PCM chunk.</summary>
+    public VoiceParticleCue? CurrentParticleCaption()
+    {
+        lock (_particleCaptionSync)
+        {
+            if (_particleCaptions == null || _audioPipeline is not { } audio
+                || _transport?.State is null or VoiceTransportState.Disconnected or VoiceTransportState.Faulted)
+                return null;
+            return _particleCaptions.Current(audio.OutputPlaybackClock, Environment.TickCount64);
+        }
+    }
+
+    public bool CanSetParticleCaptionStyle
+    {
+        get
+        {
+            lock (_particleCaptionSync) return LiveParticleCaptions() != null;
+        }
+    }
+
+    /// <summary>Updates this session's caption appearance without advancing its playback timeline.</summary>
+    public bool TrySetParticleCaptionStyle(VoiceParticleStyle style, CancellationToken ct)
+    {
+        lock (_particleCaptionSync)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (LiveParticleCaptions() is not { } captions) return false;
+            captions.Style = style;
+            return true;
+        }
+    }
+
+    private VoiceParticleTimeline? LiveParticleCaptions() =>
+        _audioPipeline != null && _sessionCts is { IsCancellationRequested: false } && IsActive
+            ? _particleCaptions : null;
 
     public bool IsMainLlmWorking => _brainBridge.ActiveJobCount > 0 || Volatile.Read(ref _backgroundToolActive) != 0;
 
@@ -293,6 +345,12 @@ public sealed class VoiceSessionController : IAsyncDisposable
     public event Action<VoiceDiagnosticEvent>? DiagnosticReceived;
     public event Action<double>? BargeInObserved;
     public event Action? UsageUpdated;
+
+    /// <summary>Детерминированная голосовая команда останова («Выключись»):
+    /// поднимается на ФИНАЛЬНОЙ user-реплике без всякого LLM-хода — хост
+    /// останавливает сессию и закрывает окно Omni. Сам контроллер стоп не
+    /// исполняет: StopAsync обязан идти общим lifecycle-гейтом хоста.</summary>
+    public event Action? SessionStopRequested;
     /// <summary>Прогресс авто-восстановления соединения: (попытка, макс. попыток);
     /// (0, 0) — цикл завершился (успех или исчерпание, смотреть TransportState).</summary>
     public event Action<int, int>? ReconnectProgressChanged;
@@ -360,8 +418,12 @@ public sealed class VoiceSessionController : IAsyncDisposable
                 await StopCoreAsync(CancellationToken.None).ConfigureAwait(false);
 
             var cfg = _getConfig();
+            var captionsEnabled = UsesParticleCaptions(cfg);
+            lock (_particleCaptionSync)
+                _particleCaptions = captionsEnabled ? new() : null;
             _listenMode = ParseListenMode(cfg.ListenMode);
             _completedTurnIds.Clear();
+            _toolTurn = new();
             lock (_echoLock) _recentTextCompletions.Clear();
             Volatile.Write(ref _sentExternalContextChars, 0);
             Volatile.Write(ref _backgroundToolActive, 0);
@@ -373,10 +435,14 @@ public sealed class VoiceSessionController : IAsyncDisposable
             Volatile.Write(ref _startInFlight, 1);
 
             var declaredTools = _toolRegistry.GetDeclarations();
+            if (!captionsEnabled)
+                declaredTools = declaredTools.Where(t => t.Name != VoiceSetCaptionStyleTool.FunctionName).ToArray();
             // BB-083: capability-блок и блок свежего чата строятся по ФАКТИЧЕСКОМУ
             // набору деклараций (после лимита шлюза для этого endpoint'а) — иначе
             // промпт обещал инструменты, которых модель физически не видела.
             var effectiveTools = EffectiveToolsFor(declaredTools, cfg);
+            _logger.Info($"Omni particle display: mode={cfg.ParticleMode}, voice_show_words offered={effectiveTools.Any(t => t.Name == "voice_show_words")}", "Voice");
+            _logger.Info($"Omni caption styling offered={effectiveTools.Any(t => t.Name == VoiceSetCaptionStyleTool.FunctionName)}", "Voice");
             var systemInstructions = BuildSessionSystemInstructions(cfg, effectiveTools, out var startupPack);
             LastStartupMemoryPack = startupPack;
 
@@ -390,7 +456,7 @@ public sealed class VoiceSessionController : IAsyncDisposable
             // match, что и в OnTranscriptCompleted (dispatch стартует там —
             // событие TranscriptCompleted эмитится до consult'а гейта).
             if (transport is IVoiceFinalUserTurnGate finalTurnGate)
-                finalTurnGate.FinalUserTurnInterceptor = IsVoiceCommandPhrase;
+                finalTurnGate.FinalUserTurnInterceptor = IsSwallowedCommandPhrase;
 
 
             var audio = _audioPipelineFactory(cfg);
@@ -759,6 +825,9 @@ public sealed class VoiceSessionController : IAsyncDisposable
     /// </summary>
     internal const int MaxSessionSystemInstructionsChars = 14_500;
 
+    private static bool UsesParticleCaptions(VoiceConfig cfg) =>
+        string.Equals(cfg.ParticleMode?.Trim(), "symbols", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Сборка системных инструкций сессии. <paramref name="declaredTools"/> —
     /// ФАКТИЧЕСКИ объявленные модели декларации (после лимита шлюза): capability-блок
     /// строится строго по ним, недекларированный хвост маршрутизируется в delegate.</summary>
@@ -776,7 +845,31 @@ public sealed class VoiceSessionController : IAsyncDisposable
                 "Voice");
             basePrompt = SafeTruncate(basePrompt, MaxSessionSystemInstructionsChars);
         }
-        var prompt = basePrompt;
+        var particleRules = "";
+        if (declaredTools?.Any(t => t.Name == "voice_show_words") == true)
+        {
+            var cue = UsesParticleCaptions(cfg)
+                ? "Озвученная речь отображается автоматически. Не вызывай инструмент для дублирования речи."
+                : string.Equals(cfg.ParticleMode?.Trim(), "mixed", StringComparison.OrdinalIgnoreCase)
+                    ? "Можешь показать короткую визуальную подсказку."
+                    : "Показывай текст из частиц только по просьбе пользователя.";
+            particleRules = "\nДля отдельной визуальной фразы вызови voice_show_words сам. Не делегируй показ. " + cue +
+                " Передай фразу в text. Для однотонного текста задай color. Для style=gradient укажи color и color2." +
+                " Для движения цвета выбери style=flow или style=rainbow. Для новогодних искр выбери effect=new_year.";
+        }
+        if (declaredTools?.Any(t => t.Name == VoiceSetCaptionStyleTool.FunctionName) == true)
+        {
+            particleRules += $"\nЧтобы изменить вид автоматических субтитров, вызови {VoiceSetCaptionStyleTool.FunctionName} сам. " +
+                "По возможности выбери стиль до начала речи. Не передавай текст. " +
+                "Стиль действует до следующего изменения или конца сессии. Не повторяй вызов для каждого фрагмента.";
+        }
+        var prompt = particleRules.Length == 0 ? basePrompt
+            : SafeTruncate(basePrompt, MaxSessionSystemInstructionsChars - particleRules.Length) + particleRules;
+        if (declaredTools?.Any(t => t.Name == "memory_lookup") == true && cfg.DelegationMode != "custom")
+        {
+            const string direct = "\nДля короткой проверки сохранённого факта используй memory_lookup напрямую. Делегируй глубокий анализ, а не каждое чтение.";
+            if (prompt.Length + direct.Length <= MaxSessionSystemInstructionsChars) prompt += direct;
+        }
 
         // Идентичность Buddy + проактивность инструментов + дословность записей
         // памяти — для ВСЕХ режимов делегирования, включая custom (это свойства
@@ -785,7 +878,7 @@ public sealed class VoiceSessionController : IAsyncDisposable
         // заморозились бы на старой редакции. Высокий приоритет: раньше
         // capability/reference; их бюджетные окна считаются уже с учётом блока.
         var identLen = 0;
-        var ident = BuiltinPrompts.BuddyIdentitySection;
+        var ident = _corePromptProvider?.Invoke() ?? BuiltinPrompts.CoreSystemPromptDefault;
         if (prompt.Length + ident.Length + 2 <= MaxSessionSystemInstructionsChars)
         {
             prompt += "\n\n" + ident;
@@ -836,6 +929,12 @@ public sealed class VoiceSessionController : IAsyncDisposable
             {
                 _logger.Debug($"VoiceSessionController: capability prompt skipped: {ex.Message}", "Voice");
             }
+        }
+
+        if (capLen > 0 && _toolsPromptAddendumProvider?.Invoke()?.Trim() is { Length: > 0 } addendum)
+        {
+            var available = MaxSessionSystemInstructionsChars - reserveForMemory - reserveForResume - prompt.Length - 2;
+            if (available > 0) prompt += "\n\n" + SafeTruncate(addendum, available);
         }
 
         // Справочный блок хоста (сценарий/активный промпт основного раздела
@@ -957,6 +1056,9 @@ public sealed class VoiceSessionController : IAsyncDisposable
         var mode = (cfg.TransportMode ?? "").Trim();
         if (mode.Equals("local-cascade", StringComparison.OrdinalIgnoreCase))
             return declarations;
+        // GPT-Live has no named tool declarations on its wire.
+        if (VoiceProtocolResolver.Resolve(cfg.Protocol, cfg.Model, cfg.BaseUrl) == VoiceProtocolKind.GptLive)
+            return Array.Empty<VoiceToolDeclaration>();
         return VoiceToolPriority.Prioritized(declarations, VoiceToolPriority.GatewayDeclarationLimit(cfg.BaseUrl));
     }
 
@@ -1029,6 +1131,7 @@ public sealed class VoiceSessionController : IAsyncDisposable
     private async Task StopCoreAsync(CancellationToken ct)
     {
         var sessionCts = Interlocked.Exchange(ref _sessionCts, null);
+        lock (_particleCaptionSync) _particleCaptions = null;
         // Отмену sessionCts НЕ делаем здесь: токен связан с receive-loop
         // транспорта, и ранняя отмена абортит сокет раньше проводного close —
         // живой сеанс обязан умереть в transport.StopAsync ниже.
@@ -1130,6 +1233,7 @@ public sealed class VoiceSessionController : IAsyncDisposable
             _transport.AudioOutputReceived += OnAudioOutput;
             _transport.TranscriptDelta += OnTranscriptDelta;
             _transport.TranscriptCompleted += OnTranscriptCompleted;
+            if (_transport is IVoiceCaptionBoundaries captions) captions.CaptionBoundary += OnCaptionBoundary;
             _transport.ToolCallRequested += OnToolCall;
             _transport.UsageReported += OnUsage;
             _transport.DiagnosticReceived += OnDiagnostic;
@@ -1143,6 +1247,7 @@ public sealed class VoiceSessionController : IAsyncDisposable
             _transport.AudioOutputReceived -= OnAudioOutput;
             _transport.TranscriptDelta -= OnTranscriptDelta;
             _transport.TranscriptCompleted -= OnTranscriptCompleted;
+            if (_transport is IVoiceCaptionBoundaries captions) captions.CaptionBoundary -= OnCaptionBoundary;
             _transport.ToolCallRequested -= OnToolCall;
             _transport.UsageReported -= OnUsage;
             _transport.DiagnosticReceived -= OnDiagnostic;
@@ -1153,6 +1258,7 @@ public sealed class VoiceSessionController : IAsyncDisposable
         private void OnAudioOutput(VoiceAudioOutputChunk c) { if (_live) _owner.OnAudioOutputReceived(_transport, c); }
         private void OnTranscriptDelta(VoiceTranscriptEvent e) { if (_live) _owner.OnTranscriptDelta(_transport, e); }
         private void OnTranscriptCompleted(VoiceTranscriptEvent e) { if (_live) _owner.OnTranscriptCompleted(_transport, e); }
+        private void OnCaptionBoundary(VoiceCaptionBoundary e) { if (_live) _owner.OnCaptionBoundary(_transport, e); }
         private void OnToolCall(VoiceToolCallRequest r) { if (_live) _owner.OnToolCallRequested(_transport, r); }
         private void OnUsage(VoiceUsageReport r) { if (_live) _owner.OnUsageReported(_transport, r); }
         private void OnDiagnostic(VoiceDiagnosticEvent e) { if (_live) _owner.OnDiagnosticReceived(_transport, e); }
@@ -1393,21 +1499,23 @@ public sealed class VoiceSessionController : IAsyncDisposable
         // реального клира — а transport-интеррапт вне сессии не нужен.
         if (pipeline == null) return;
         var audio = pipeline;
-        var playedMsRaw = audio?.CurrentResponsePlayedMs;
-        var playedMs = playedMsRaw.HasValue
-            ? Math.Max(0, playedMsRaw.Value - _playedBaselineMs)
-            : (int?)null;
+        var playedMs = Math.Max(0, audio.CurrentResponsePlayedMs - _playedBaselineMs);
         // Клирим безусловно, а не по IsOutputPlaying: флаг живёт с задержкой до
         // тика метра (~15 мс) и ложится в false по пустому буферу — окно, где
         // Enqueue-чанк уже конвертируется в память, но ещё не committed.
         // ClearOutputImmediate бампает эпоху буфера и инвалидирует такие чанки;
         // условный клир пропускал бы их, и «убитый» ответ доигрывал хвостом.
         // На пустом буфере операция — no-op с замером ~0 мс.
-        var extraMs = audio?.ClearOutputImmediate() ?? 0;
+        double extraMs;
+        lock (_particleCaptionSync)
+        {
+            _particleCaptions?.Interrupt(Environment.TickCount64);
+            extraMs = audio.ClearOutputImmediate();
+        }
         if (clearLatencyMs <= 0) clearLatencyMs = extraMs;
 
         LastBargeInLatencyMs = clearLatencyMs;
-        _logger.Info($"Voice Barge-In triggered: audio silenced in {clearLatencyMs:F1} ms (played={playedMs ?? 0} ms)", "Voice");
+        _logger.Info($"Voice Barge-In triggered: audio silenced in {clearLatencyMs:F1} ms (played={playedMs} ms)", "Voice");
         BargeInObserved?.Invoke(clearLatencyMs);
         RefreshVisualState();
 
@@ -1448,7 +1556,12 @@ public sealed class VoiceSessionController : IAsyncDisposable
         var audio = _audioPipeline;
         if (audio != null)
         {
-            var ms = audio.ClearOutputImmediate();
+            double ms;
+            lock (_particleCaptionSync)
+            {
+                _particleCaptions?.Interrupt(Environment.TickCount64);
+                ms = audio.ClearOutputImmediate();
+            }
             _logger.Debug($"Voice remote interrupt cleared output buffer in {ms:F1} ms", "Voice");
         }
         RefreshVisualState();
@@ -1456,7 +1569,7 @@ public sealed class VoiceSessionController : IAsyncDisposable
 
     private void OnAudioOutputReceived(IVoiceTransport transport, VoiceAudioOutputChunk chunk)
     {
-        if (chunk.Pcm16Mono.IsEmpty) return;
+        if (chunk.Pcm16Mono.IsEmpty || chunk.SpeechCancellation.IsCancellationRequested) return;
         // Ключевая граница от «радио»: чанк старого транспорта никогда не
         // попадает в буфер новой сессии. Пока _transport ещё старый,
         // _audioPipeline обязан быть старым или null (StopCore зануляет его
@@ -1471,7 +1584,15 @@ public sealed class VoiceSessionController : IAsyncDisposable
             _outputResponseKey = responseKey;
             _playedBaselineMs = _audioPipeline?.CurrentResponsePlayedMs ?? 0;
         }
-        _audioPipeline?.EnqueueOutputPcm16(chunk.Pcm16Mono.Span, chunk.SampleRateHz);
+        lock (_particleCaptionSync)
+        {
+            if (!ReferenceEquals(_transport, transport) || _audioPipeline is not { } audio
+                || chunk.SpeechCancellation.IsCancellationRequested) return;
+            var before = _particleCaptions == null ? default : audio.OutputPlaybackClock;
+            audio.EnqueueOutputPcm16(chunk.Pcm16Mono.Span, chunk.SampleRateHz);
+            if (_particleCaptions is { } captions)
+                captions.ObserveAudio(chunk, before, audio.OutputPlaybackClock, Environment.TickCount64);
+        }
         RefreshVisualState();
     }
 
@@ -1562,6 +1683,7 @@ public sealed class VoiceSessionController : IAsyncDisposable
             try { faultAudio.Dispose(); } catch { /* ignore */ }
         }
         var cts = Interlocked.Exchange(ref _sessionCts, null);
+        lock (_particleCaptionSync) _particleCaptions = null;
         // Отмена добивает фон-таски мёртвой сессии (досылка контекста, deferred
         // tool-call результаты, ожидание итога встречи) — transport уже сам
         // порвал receive-loop, отдельного проводного close ждать нечего.
@@ -1586,9 +1708,29 @@ public sealed class VoiceSessionController : IAsyncDisposable
         RefreshVisualState();
     }
 
+    private void OnCaptionBoundary(IVoiceTransport transport, VoiceCaptionBoundary boundary)
+    {
+        lock (_particleCaptionSync)
+        {
+            if (ReferenceEquals(_transport, transport) && _audioPipeline is { } audio)
+                _particleCaptions?.ObserveBoundary(boundary, audio.OutputPlaybackClock, Environment.TickCount64);
+        }
+    }
+
+    private void ObserveParticleTranscript(IVoiceTransport transport, VoiceTranscriptEvent evt, bool isFinal)
+    {
+        if (evt is not { Role: VoiceTurnRole.Assistant, AudioTranscript: not null }) return;
+        lock (_particleCaptionSync)
+        {
+            if (ReferenceEquals(_transport, transport) && _audioPipeline is { } audio)
+                _particleCaptions?.ObserveTranscript(evt, isFinal, audio.OutputPlaybackClock, Environment.TickCount64);
+        }
+    }
+
     private void OnTranscriptDelta(IVoiceTransport transport, VoiceTranscriptEvent evt)
     {
         if (!ReferenceEquals(_transport, transport)) return;
+        ObserveParticleTranscript(transport, evt, isFinal: false);
         if (string.IsNullOrEmpty(evt.Text)) return;
         LiveSubtitleUpdated?.Invoke(evt);
     }
@@ -1596,6 +1738,7 @@ public sealed class VoiceSessionController : IAsyncDisposable
     private void OnTranscriptCompleted(IVoiceTransport transport, VoiceTranscriptEvent evt)
     {
         if (!ReferenceEquals(_transport, transport)) return;
+        ObserveParticleTranscript(transport, evt, isFinal: true);
         if (string.IsNullOrWhiteSpace(evt.Text)) return;
         var dedupKey = !string.IsNullOrEmpty(evt.TurnId)
             ? $"{evt.Role}:{evt.TurnId}"
@@ -1626,6 +1769,21 @@ public sealed class VoiceSessionController : IAsyncDisposable
             }
         }
         RememberVoiceTurn(evt.Text);
+        if (evt.Role == VoiceTurnRole.User && evt.Source == VoiceAudioSource.Microphone)
+        {
+            // The bound continuation topic is only the immediately preceding clean
+            // mic turn of THIS session — loopback taint in between drops it.
+            var previousTopic = _toolTurn is { HasUntrustedInput: false, OwnerFromMicrophone: true } prior
+                ? prior.OwnerUtterance : null;
+            _toolTurn = new()
+            {
+                OwnerUtterance = evt.Text,
+                OwnerFromMicrophone = true,
+                SearchFollowUpTopic = WebSearch.XmlStockSearchHost.SelectFollowUpTopic(evt.Text, previousTopic),
+            };
+        }
+        else if (evt.Source == VoiceAudioSource.SystemLoopback)
+            _toolTurn.HasUntrustedInput = true;
         LiveSubtitleUpdated?.Invoke(evt with { IsFinal = true });
         // BB-079: кастомная голосовая команда — whole-phrase совпадение alias на
         // ФИНАЛЬНОМ user-финале (только микрофон, речь собеседника не триггерит)
@@ -1633,9 +1791,27 @@ public sealed class VoiceSessionController : IAsyncDisposable
         // поднимаем: команда — не реплика диалога. Транспорты со своим
         // LLM-контуром гасят реплику раньше через IVoiceFinalUserTurnGate.
         if (evt.Role == VoiceTurnRole.User &&
-            evt.Source != VoiceAudioSource.SystemLoopback &&
-            TryConsumeVoiceCommand(evt.Text, transport))
-            return;
+            evt.Source != VoiceAudioSource.SystemLoopback)
+        {
+            // Детерминированная команда останова («Выключись», «стоп omni»,
+            // а также двусмысленное «выключи(ть)» без цели — при живой сессии
+            // выключать нечего кроме самой Omni): исполняется БЕЗ LLM — даже
+            // когда модель не может ответить, сессия обязана завершиться и
+            // голова закрыться. Как кастомная команда: не реплика диалога — в
+            // транскрипт/LLM не пишем, TurnCompleted не поднимаем.
+            if (VoiceSessionStopCommand.ClassifyStopIntent(evt.Text) != VoiceStopIntent.None)
+            {
+                EmitDiagnostic(new VoiceDiagnosticEvent(
+                    VoiceDiagnosticSeverity.Info,
+                    "voice-stop-command",
+                    "session stop phrase recognized — requesting deterministic stop"));
+                try { SessionStopRequested?.Invoke(); }
+                catch (Exception ex) { _logger.Warn($"SessionStopRequested handler failed: {ex.Message}", "Voice"); }
+                return;
+            }
+            if (TryConsumeVoiceCommand(evt.Text, transport))
+                return;
+        }
         TurnCompleted?.Invoke(evt with { IsFinal = true });
         // Запись в транскрипт ПОСЛЕ фильтра голосовых команд: команда — не
         // реплика диалога и в историю реконнекта не должна попадать.
@@ -1653,21 +1829,24 @@ public sealed class VoiceSessionController : IAsyncDisposable
         var matched = MatchPhrase(finalUserText);
         if (matched == null) return false;
 
-        var sessionCts = _sessionCts;
-        if (sessionCts == null || sessionCts.IsCancellationRequested) return false;
+        if (!TryGetTransportSessionToken(transport, out var sessionCt)) return false;
         EmitDiagnostic(new VoiceDiagnosticEvent(
             VoiceDiagnosticSeverity.Info,
             "voice-command",
             $"voice command '{matched.Aliases.FirstOrDefault() ?? matched.ToolId}' → {matched.ToolId}"));
-        _ = DispatchVoiceCommandSafeAsync(transport, matched, sessionCts.Token);
+        _ = DispatchVoiceCommandSafeAsync(transport, matched, sessionCt);
         return true;
     }
 
     /// <summary>Чистый предикат match'а для IVoiceFinalUserTurnGate: dispatch
     /// уже стартовал из OnTranscriptCompleted (событие эмитится до consult'а
-    /// гейта) — гейт только глушит ход в LLM, повторного dispatch'а нет.</summary>
-    private bool IsVoiceCommandPhrase(string finalUserText)
-        => MatchPhrase(finalUserText) != null;
+    /// гейта) — гейт только глушит ход в LLM, повторного dispatch'а нет.
+    /// Команда останова (явная «Выключись» или двусмысленное «выключи(ть)»)
+    /// съедается так же: реплика не должна доезжать до истории/модели, пока
+    /// хост гасит сессию.</summary>
+    private bool IsSwallowedCommandPhrase(string finalUserText)
+        => VoiceSessionStopCommand.ClassifyStopIntent(finalUserText) != VoiceStopIntent.None
+           || MatchPhrase(finalUserText) != null;
 
     private BuddyVoiceCommand? MatchPhrase(string finalUserText)
     {
@@ -1751,6 +1930,7 @@ public sealed class VoiceSessionController : IAsyncDisposable
             // ToolId = StableId каталога: реестр резолвит его через
             // catalog.TryGet (адаптер) — вызов идёт общим gate с Origin=Voice.
             var callId = $"vcmd-{Guid.NewGuid():N}"[..21];
+            var space = _activeSpacePolicy?.Invoke();
             var ctx = new VoiceToolContext
             {
                 CallId = callId,
@@ -1759,6 +1939,12 @@ public sealed class VoiceSessionController : IAsyncDisposable
                 Origin = new BuddyToolOrigin(BuddyToolActor.Voice, CallId: callId),
                 Scope = BuddyToolScope.Full,
                 ApprovalHandler = _approvalHandler,
+                FileConsentHandler = _fileConsentHandler,
+                SpaceToolAllowlistJson = space?.Policy,
+                PolicySpaceId = space?.Id,
+                SpaceWorkspacePath = space?.Workspace,
+                IsCurrentChat = space?.IsCurrent,
+                TurnState = _toolTurn,
                 SetBackgroundWorkActive = active =>
                 {
                     Volatile.Write(ref _backgroundToolActive, active ? 1 : 0);
@@ -1779,8 +1965,7 @@ public sealed class VoiceSessionController : IAsyncDisposable
                 },
             };
             var request = new VoiceToolCallRequest(callId, command.ToolId, arguments);
-            var result = await _toolRegistry.DispatchAsync(request, ctx,
-                VoiceToolRegistry.DefaultToolTimeout, ct).ConfigureAwait(false);
+            var result = await _toolRegistry.DispatchAsync(request, ctx, ct: ct).ConfigureAwait(false);
 
             var summary = result.Output.TryGetPropertyValue("message", out var msg)
                 ? msg?.GetValue<string>()
@@ -1812,11 +1997,20 @@ public sealed class VoiceSessionController : IAsyncDisposable
         // Тул-колл старого транспорта (callId его протокола) нельзя диспатчить
         // и тем более сабмитить в НОВЫЙ транспорт — результат ушёл бы по чужому
         // контексту и дал бы «осиротевший» ответ.
-        if (!ReferenceEquals(_transport, transport)) return;
-        var sessionCts = _sessionCts;
-        if (sessionCts == null || sessionCts.IsCancellationRequested) return;
+        if (TryGetTransportSessionToken(transport, out var sessionCt))
+            _ = HandleToolCallSafeAsync(transport, request, sessionCt);
+    }
 
-        _ = HandleToolCallSafeAsync(transport, request, sessionCts.Token);
+    private bool TryGetTransportSessionToken(IVoiceTransport transport, out CancellationToken token)
+    {
+        token = default;
+        // Capture the old session's token before checking the transport. A late
+        // dispatch or approval must not reach the new session with a fresh token.
+        var sessionCts = Volatile.Read(ref _sessionCts);
+        if (sessionCts == null || !ReferenceEquals(Volatile.Read(ref _transport), transport)) return false;
+        try { token = sessionCts.Token; }
+        catch (ObjectDisposedException) { return false; }
+        return !token.IsCancellationRequested;
     }
 
     private async Task HandleToolCallSafeAsync(
@@ -1831,6 +2025,11 @@ public sealed class VoiceSessionController : IAsyncDisposable
         RefreshVisualState();
         try
         {
+            using var callLifetime = request.TurnCancellation.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(ct, request.TurnCancellation)
+                : null;
+            var callCt = callLifetime?.Token ?? ct;
+            var space = _activeSpacePolicy?.Invoke();
             var ctx = new VoiceToolContext
             {
                 CallId = request.CallId,
@@ -1841,6 +2040,12 @@ public sealed class VoiceSessionController : IAsyncDisposable
                 Origin = new BuddyToolOrigin(BuddyToolActor.Voice, CallId: request.CallId),
                 Scope = BuddyToolScope.Full,
                 ApprovalHandler = _approvalHandler,
+                FileConsentHandler = _fileConsentHandler,
+                SpaceToolAllowlistJson = space?.Policy,
+                PolicySpaceId = space?.Id,
+                SpaceWorkspacePath = space?.Workspace,
+                IsCurrentChat = space?.IsCurrent,
+                TurnState = _toolTurn,
                 SetBackgroundWorkActive = active =>
                 {
                     Volatile.Write(ref _backgroundToolActive, active ? 1 : 0);
@@ -1861,18 +2066,15 @@ public sealed class VoiceSessionController : IAsyncDisposable
                 }
             };
 
-            var immediateResult = await _toolRegistry.DispatchAsync(
-                request,
-                ctx,
-                TimeSpan.FromSeconds(15),
-                ct).ConfigureAwait(false);
+            var immediateResult = await _toolRegistry.DispatchAsync(request, ctx, ct: callCt).ConfigureAwait(false);
+            callCt.ThrowIfCancellationRequested();
 
             _transcript.RecordToolResult(
                 immediateResult.ToolName,
                 VoiceSessionTranscript.SummarizeToolOutput(immediateResult),
                 immediateResult.IsError);
 
-            await transport.SubmitToolResultAsync(immediateResult, ct).ConfigureAwait(false);
+            await transport.SubmitToolResultAsync(immediateResult, callCt).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)

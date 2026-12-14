@@ -149,6 +149,128 @@ public sealed class VoiceSphereControl : Control
     }
 
     /// <summary>
+    /// Режим частиц: <see cref="VoiceParticleMode.Classic"/> (голова+фигуры,
+    /// дефолт — голова нетронута), <see cref="VoiceParticleMode.Mixed"/>
+    /// (голова+фигуры+слова-фразы), <see cref="VoiceParticleMode.Symbols"/>
+    /// (только фигуры и слова — голова не показывается ни на один кадр, вес
+    /// слоя головы принудительно 0 уже при установке режима).
+    /// Явные визуальные фразы работают в каждом режиме.
+    /// </summary>
+    public VoiceParticleMode ParticleMode
+    {
+        get => _particleMode;
+        set
+        {
+            if (_particleMode == value) return;
+            _particleMode = value;
+            if (_wordIsAutomatic && value != VoiceParticleMode.Symbols) ClearParticlePhrase();
+            if (value == VoiceParticleMode.Symbols)
+            {
+                // Никакой вспышки головы: вес обнуляется мгновенно, не через
+                // экспоненциальный лерп (первый же кадр — без головы).
+                _wHead = 0.0;
+            }
+            _frameDirty = true;
+            InvalidateVisual();
+        }
+    }
+
+    /// <summary>Нормализует строку конфига ("classic"/"mixed"/"symbols",
+    /// регистронезависимо; неизвестное → Classic).</summary>
+    public static VoiceParticleMode ParseParticleMode(string? value) =>
+        value?.Trim().ToLowerInvariant() switch
+        {
+            "mixed" => VoiceParticleMode.Mixed,
+            "symbols" => VoiceParticleMode.Symbols,
+            _ => VoiceParticleMode.Classic,
+        };
+
+    /// <summary>
+    /// Показать фразу-слово слоем частиц (короткое слово или двухстрочный текст,
+    /// рус./англ.; «\n» — перенос строки, длинный текст переносится по словам
+    /// и обрезается «…»). Глифы растрируются в точечное облако
+    /// (<see cref="VoiceTextShapes"/>) один раз — кадр работает по массивам.
+    /// Явный вызов показывает фразу в любом режиме. Через заданное время
+    /// возвращается обычная анимация выбранного режима.
+    /// </summary>
+    public bool SetParticlePhrase(string? text, double durationSeconds = 10.0, VoiceParticleStyle style = default)
+    {
+        var shape = VoiceTextShapes.Build(text);
+        if (shape == null) return false;
+        _wordShape = shape;
+        _wordStyle = style;
+        _wordIsAutomatic = false;
+        SetWordColorSpan(shape, style.Paint);
+        _wordStarted = _clock.Elapsed.TotalSeconds;
+        _wordUntil = durationSeconds > 0.0
+            ? _wordStarted + durationSeconds
+            : double.PositiveInfinity;
+        _frameDirty = true;
+        InvalidateVisual();
+        return true;
+    }
+
+    /// <summary>The newest explicit phrase owns the layer until its timer expires; missed speech is not replayed.</summary>
+    public bool SetPlaybackParticleCaption(VoiceParticleCue? cue)
+    {
+        if (_particleMode != VoiceParticleMode.Symbols || cue is not { } next)
+        {
+            if (_wordIsAutomatic) ClearParticlePhrase();
+            return false;
+        }
+
+        var now = _clock.Elapsed.TotalSeconds;
+        if (!_wordIsAutomatic && _wordShape != null && now < _wordUntil) return false;
+        var remaining = next.EndMs - next.PlayedMs;
+        if (remaining <= 0) return false;
+        if (_lastAutomaticCue == next.Sequence)
+        {
+            if (!_wordIsAutomatic || _wordShape is not { } currentShape) return false;
+            _wordUntil = now + remaining / 1000.0;
+            if (_wordStyle == next.Style) return false;
+
+            // Same PCM cue: keep the glyphs, animation age and layer weight.
+            _wordStyle = next.Style;
+            SetWordColorSpan(currentShape, next.Style.Paint);
+            _frameDirty = true;
+            InvalidateVisual();
+            return true;
+        }
+
+        var shape = VoiceTextShapes.Build(next.Text);
+        _lastAutomaticCue = next.Sequence;
+        if (shape == null)
+        {
+            if (_wordIsAutomatic) ClearParticlePhrase();
+            return false;
+        }
+        _wordShape = shape;
+        _wordStyle = next.Style;
+        SetWordColorSpan(shape, next.Style.Paint);
+        _wordIsAutomatic = true;
+        _wordStarted = now - Math.Max(0, next.PlayedMs - next.StartMs) / 1000.0;
+        // The playback poll normally clears the phrase sooner on interruption.
+        // This deadline also prevents stale text when the UI timer stops.
+        _wordUntil = now + remaining / 1000.0;
+        _wWords = Math.Max(_wWords, 0.87);
+        _frameDirty = true;
+        InvalidateVisual();
+        return true;
+    }
+
+    /// <summary>Убрать слой слов немедленно.</summary>
+    public void ClearParticlePhrase()
+    {
+        _wordShape = null;
+        _wordUntil = 0.0;
+        _wordIsAutomatic = false;
+        _wWords = 0.0;
+        _frameDirty = true;
+        InvalidateVisual();
+    }
+
+
+    /// <summary>
     /// Маппит имя инструмента Buddy (префиксы/ключевые слова из BuddyToolCatalog и
     /// VoiceToolRegistry; «_» и «.» эквивалентны) на 3D-визуал. Неизвестный инструмент —
     /// <see cref="VoiceToolVisualKind.Hourglass"/> (ожидание/прогресс).
@@ -171,13 +293,30 @@ public sealed class VoiceSphereControl : Control
             return VoiceToolVisualKind.Document;
         if (t.StartsWith("telegram.") || t.StartsWith("send.") || t.Contains("plane"))
             return VoiceToolVisualKind.PaperPlane;
+        // Командный терминал до voice.*/os.*: «voice.oscommands» начинается с voice,
+        // а голые «os.command»/«shell.*»/«process.*» — это консоль, не механика.
+        if (t == "os.command" || t.StartsWith("shell.") || t.StartsWith("process.")
+            || t.Contains("oscommands") || t.Contains("terminal")
+            || t.Contains("command_prompt") || t.Contains("console"))
+            return VoiceToolVisualKind.Terminal;
+        if (t.StartsWith("routine.") || t.StartsWith("schedule.") || t.StartsWith("alarm.")
+            || t.Contains("cron") || t.Contains("remind"))
+            return VoiceToolVisualKind.Clock;
+        if (t.StartsWith("vault.") || t.StartsWith("secret.") || t.StartsWith("credential")
+            || t.Contains("autofill") || t.Contains("password") || t.Contains("unlock"))
+            return VoiceToolVisualKind.KeyLock;
+        if (t.StartsWith("scenario.") || t.StartsWith("thread.") || t.StartsWith("goal.")
+            || t.Contains("set_goal") || t.Contains("target"))
+            return VoiceToolVisualKind.Target;
+        if (t.StartsWith("space.") || t.StartsWith("spaces.") || t.Contains("layer"))
+            return VoiceToolVisualKind.Layers;
         if (t.StartsWith("voice.") || t.StartsWith("mic.") || t.StartsWith("audio.")
             || t.StartsWith("speak.") || t.StartsWith("heart") || t.Contains("capture")
             || t.Contains("karaoke") || t.Contains("unmute") || t.Contains("mute"))
             return VoiceToolVisualKind.Heart;
         if (t.StartsWith("os.") || t.StartsWith("desktop.") || t.StartsWith("window.")
-            || t.StartsWith("app.") || t.StartsWith("shell.") || t.StartsWith("explorer.")
-            || t.StartsWith("process.") || t.StartsWith("settings.") || t.StartsWith("buddy.")
+            || t.StartsWith("app.") || t.StartsWith("explorer.")
+            || t.StartsWith("settings.") || t.StartsWith("buddy.")
             || t.Contains("gear"))
             return VoiceToolVisualKind.Gears;
         if (t.Contains("hour") || t.Contains("timer") || t.Contains("wait")
@@ -214,8 +353,28 @@ public sealed class VoiceSphereControl : Control
     private bool _sphPaletteDirty = true;
     private bool _sphPaletteDark = true;
 
-    // ---- Веса визуальных слоёв: голова / сфера простоя / фигура инструмента ----
-    private double _wHead = 1.0, _wSphere, _wShape;
+    // ---- Веса визуальных слоёв: голова / сфера простоя / фигура инструмента / слова ----
+    private double _wHead = 1.0, _wSphere, _wShape, _wWords;
+    private VoiceParticleMode _particleMode = VoiceParticleMode.Classic;
+    private VoiceToolShape? _wordShape;      // точечное облако текущей фразы (VoiceTextShapes)
+    private double _wordUntil;               // абс. время автоистечения (часы _clock), 0 = нет фразы
+    private double _wordStarted;
+    private bool _wordIsAutomatic;
+    private long _lastAutomaticCue;
+    private VoiceParticleStyle _wordStyle;
+    private float _wordMinX, _wordInvWidth;
+    private const int NewYearDotCount = 144;
+
+    private static readonly VoiceParticleColor DefaultWordColor = new(0xABE8FF, 0x29406F);
+    private static readonly VoiceParticleColor DefaultFlowColor = new(0xEA9DFF, 0x8A276D);
+    private static readonly VoiceParticleColor[] WordRainbow =
+    [
+        new(0xFF625E, 0xAD2025), new(0xFFAA4C, 0x9F4300), new(0xFFDF57, 0x7D5D00),
+        new(0x70E877, 0x186A30), new(0x83E7FF, 0x006780), new(0x75A9FF, 0x2047A0),
+        new(0xC098FF, 0x6A35A5), new(0xFF82DD, 0x9A2274),
+    ];
+    private static readonly VoiceParticleColor[] NewYearColors =
+    [new(0xFFE078, 0x7D5D00), new(0xA1ECFF, 0x006780), new(0xFF8FB2, 0xA42A59)];
     private VoiceToolVisualKind _toolVisual = VoiceToolVisualKind.None;
     private VoiceToolVisualKind _effKind = VoiceToolVisualKind.None;
     private bool _hasToolVisual;
@@ -284,9 +443,11 @@ public sealed class VoiceSphereControl : Control
     public VoiceSphereControl()
     {
         _mesh = VoiceFaceMesh.Data;
-        // + запас на слой сферы простоя (+4 точки ауры) и слой 3D-фигуры инструмента:
-        // во время морфа слои кратковременно рисуются одновременно.
-        _maxDots = _mesh.HeadCount + _mesh.EyeCount + SphereCount + 4 + VoiceToolShapes.MaxDots;
+        // + запас на слой сферы простоя (+4 точки ауры), слой 3D-фигуры
+        // инструмента и слой слов-фраз: во время морфа слои кратковременно
+        // рисуются одновременно.
+        _maxDots = _mesh.HeadCount + _mesh.EyeCount + SphereCount + 4
+            + VoiceToolShapes.MaxDots + VoiceTextShapes.MaxDots + NewYearDotCount;
 
         _px = new float[_maxDots];
         _py = new float[_maxDots];
@@ -352,6 +513,8 @@ public sealed class VoiceSphereControl : Control
         // следующий Thinking снова покажет мозг до вызова SetActiveTool.
         if (ns != VoiceVisualState.Thinking && ns != VoiceVisualState.ToolActive && ns != VoiceVisualState.MainLlmWorking)
             c._hasToolVisual = false;
+        // Завершение вызова сразу меняет ToolActive на Listening/Speaking.
+        // Фраза должна пережить этот переход и погаснуть по своему таймеру.
         c._frameDirty = true;
     }
 
@@ -587,12 +750,27 @@ public sealed class VoiceSphereControl : Control
         // подменяется облаком — так фигура↔фигура и фигура→голова идут через
         // честное рассыпание, а не мгновенную замену.
         double wShapeTarget = (desired == VoiceToolVisualKind.None || desired != _effKind) ? 0.0 : 1.0;
-        double wSphereTarget = UseIdleSphere && !workState && state == VoiceVisualState.Idle ? 1.0 : 0.0;
-        double wHeadTarget = (wShapeTarget <= 0.0 && wSphereTarget <= 0.0) ? 1.0 : 0.0;
+        bool showIdleShape = _particleMode == VoiceParticleMode.Symbols || (state == VoiceVisualState.Idle && !IsPetMode);
+        double wSphereTarget = UseIdleSphere && !workState && showIdleShape ? 1.0 : 0.0;
+        if (_wordIsAutomatic && t >= _wordUntil)
+        {
+            _wordShape = null;
+            _wordIsAutomatic = false;
+            _wWords = 0.0;
+        }
+        bool wordsActive = _wordShape != null && t < _wordUntil;
+        if (_wordShape != null && !wordsActive && _wWords < 0.04)
+            _wordShape = null; // догорела — облако освобождено
+        double wWordsTarget = wordsActive ? 1.0 : 0.0;
+        if (wordsActive) { wShapeTarget = 0; wSphereTarget = 0; }
+        double wHeadTarget = _particleMode == VoiceParticleMode.Symbols
+            ? 0.0
+            : (wShapeTarget <= 0.0 && wSphereTarget <= 0.0 && wWordsTarget <= 0.0 ? 1.0 : 0.0);
         double wAlpha = 1.0 - Math.Exp(-dt * 3.4);
         _wHead += (wHeadTarget - _wHead) * wAlpha;
         _wSphere += (wSphereTarget - _wSphere) * wAlpha;
         _wShape += (wShapeTarget - _wShape) * wAlpha;
+        _wWords += (wWordsTarget - _wWords) * wAlpha;
         _shapeAngle += dt * (VoiceToolShapes.SpinSpeed(_effKind) + 0.5 * (1.0 - _wShape)); // разгон при сборке → круиз
         _sphRot += dt * 0.45;
     }
@@ -1199,6 +1377,14 @@ public sealed class VoiceSphereControl : Control
             EmitIdleSphereLayer(t, dark, W, H, centerX, centerY, minDim, fit, sphWE, ref visCount);
         if (shpWE > 0.004f)
             EmitToolShapeLayer(t, dark, W, H, centerX, centerY, camDist, focal, fit, shpWE, k1x, k1y, k1z, k2x, k2y, k2z, ref visCount);
+        if (_wordShape is { } words && _wWords > 0.004)
+        {
+            float age = Math.Max(0f, t - (float)_wordStarted);
+            float wordScale = minDim * 0.52f;
+            EmitWordLayer(words, age, dark, centerX, centerY, wordScale, fit, (float)_wWords, ref visCount);
+            if (_wordStyle.NewYear)
+                EmitNewYearLayer(age, dark, centerX, centerY, wordScale, fit, (float)_wWords, ref visCount);
+        }
 
         // Painter's algorithm: z-ключ смещён по слою (аура -7 → голова 0 → сфера/
         // фигуры +4): дальние точки первыми, передние поверх. Одна сортировка —
@@ -1409,6 +1595,106 @@ public sealed class VoiceSphereControl : Control
             (byte)Math.Clamp((int)(c.B * 0.62f + 22f), 0, 255));
     }
 
+    private void SetWordColorSpan(VoiceToolShape shape, VoiceParticlePaint paint)
+    {
+        _wordInvWidth = 0f;
+        if (paint == VoiceParticlePaint.Solid) return;
+
+        // The actual glyph bounds let short words reach both gradient stops.
+        float left = float.PositiveInfinity, right = float.NegativeInfinity;
+        for (int i = 0; i < shape.Count; i++)
+        {
+            if (shape.Tone[i] == 2) continue; // ambient specks, not lettering
+            left = Math.Min(left, shape.X[i]);
+            right = Math.Max(right, shape.X[i]);
+        }
+        if (!float.IsFinite(left)) return;
+        _wordMinX = left;
+        _wordInvWidth = 1f / Math.Max(0.001f, right - left);
+    }
+
+    private void EmitWordLayer(VoiceToolShape s, float age, bool dark, float cx, float cy, float scale, float fit, float weight, ref int count)
+    {
+        float disperse = _wordIsAutomatic ? 0.018f * (1f - weight) : (1f - weight) * 0.35f;
+        float driftX = (_wordIsAutomatic ? 0.085f : 0.03f) * MathF.Sin(age * 2.0f);
+        float driftY = (_wordIsAutomatic ? 0.065f : 0.022f) * MathF.Cos(age * 1.8f);
+        var first = WordColor(_wordStyle.Color ?? DefaultWordColor, dark);
+        var second = WordColor(_wordStyle.Color2 ?? DefaultFlowColor, dark);
+        float flowPhase = age * 0.50f;
+        float rainbowPhase = age * 0.35f;
+        for (int i = 0; i < s.Count; i++)
+        {
+            float x = _wordStyle.Paint == VoiceParticlePaint.Solid || _wordInvWidth == 0f
+                ? 0f : Math.Clamp((s.X[i] - _wordMinX) * _wordInvWidth, 0f, 1f);
+            uint color = _wordStyle.Paint switch
+            {
+                VoiceParticlePaint.Gradient => LerpWordColor(first, second, x),
+                VoiceParticlePaint.Flow => LerpWordColor(first, second, 0.5f - 0.5f * MathF.Cos(MathF.Tau * (x - flowPhase))),
+                VoiceParticlePaint.Rainbow => RainbowColor(x * 0.88f - rainbowPhase, dark),
+                _ => first,
+            };
+            float angle = s.Phase[i] * MathF.Tau + age;
+            float pulse = s.Anim[i] == ShapeAnim.Pulse ? 0.87f + 0.13f * MathF.Sin(angle) : 1f;
+            int n = count++;
+            _px[n] = cx + scale * (s.X[i] + driftX + disperse * MathF.Cos(angle));
+            _py[n] = cy + scale * (s.Y[i] + driftY + disperse * MathF.Sin(angle));
+            _pr[n] = Math.Max(0.67f, s.Size[i] * fit);
+            SetWordColor(n, color);
+            _pAlpha[n] = weight * pulse * s.Fade[i];
+            _sortZ[n] = 5f + s.Z[i]; _sortIdx[n] = n; _sortLayer[n] = 2;
+        }
+    }
+
+    private static uint WordColor(VoiceParticleColor color, bool dark) => dark ? color.OnDark : color.OnLight;
+
+    private static uint LerpWordColor(uint a, uint b, float t)
+    {
+        static uint Mix(uint av, uint bv, float factor) => (uint)(av + ((float)bv - av) * factor + 0.5f);
+        return Mix(a >> 16, b >> 16, t) << 16
+            | Mix((a >> 8) & 255, (b >> 8) & 255, t) << 8
+            | Mix(a & 255, b & 255, t);
+    }
+
+    private static uint RainbowColor(float phase, bool dark)
+    {
+        float pos = (phase - MathF.Floor(phase)) * WordRainbow.Length;
+        int from = (int)pos;
+        return LerpWordColor(WordColor(WordRainbow[from % WordRainbow.Length], dark),
+            WordColor(WordRainbow[(from + 1) % WordRainbow.Length], dark), pos - from);
+    }
+
+    private void SetWordColor(int n, uint rgb)
+    {
+        _pR[n] = (byte)(rgb >> 16); _pG[n] = (byte)(rgb >> 8); _pB[n] = (byte)rgb;
+    }
+
+    private void EmitNewYearLayer(float age, bool dark, float cx, float cy, float scale, float fit, float weight, ref int count)
+    {
+        // Three offset firework bursts framing the text. Geometry is analytic; no meshes or buffers are created here.
+        const int burstDots = NewYearDotCount / 3;
+        for (int burst = 0; burst < 3; burst++)
+        {
+            float phase = (age * 0.70f + burst * 0.33f) % 1f;
+            float alpha = 0.82f * weight * (1f - phase) * Math.Min(1f, 14f * phase);
+            if (alpha < 0.01f) continue;
+            float x = burst == 0 ? -0.66f : burst == 1 ? 0.70f : 0.13f;
+            float y = burst == 2 ? 0.52f : -0.42f;
+            for (int i = 0; i < burstDots; i++)
+            {
+                float angle = i * 2.39996323f;
+                float distance = (0.16f + (i % 7) * 0.024f) * (1f - (1f - phase) * (1f - phase));
+                int n = count++;
+                _px[n] = cx + scale * (x + distance * MathF.Cos(angle));
+                _py[n] = cy + scale * (y + distance * MathF.Sin(angle) + 0.09f * phase * phase);
+                _pr[n] = Math.Max(0.66f, fit * (i % 5 == 0 ? 1.32f : 0.74f));
+                SetWordColor(n, WordColor(NewYearColors[(burst + i % 2) % NewYearColors.Length], dark));
+                float spark = 0.58f + 0.42f * MathF.Sin(angle + age * 15f);
+                _pAlpha[n] = alpha * spark;
+                _sortZ[n] = 4.8f; _sortIdx[n] = n; _sortLayer[n] = 2;
+            }
+        }
+    }
+
     // =====================================================================
     //  Слой 3D-фигуры инструмента (VoiceToolShapes): вихрь-сборка + живая анимация
     // =====================================================================
@@ -1472,6 +1758,17 @@ public sealed class VoiceSphereControl : Control
             // Каналы анимации (чистый float math по предвычисленным массивам).
             switch (s.Anim[i])
             {
+                case ShapeAnim.FlowPath:
+                case ShapeAnim.Slide:
+                    {
+                        float u = s.Anim[i] == ShapeAnim.FlowPath ? (t * spd + s.Phase[i]) % 1f
+                            : 0.5f + 0.5f * MathF.Sin(t * spd + s.Phase[i] * MathF.Tau);
+                        x += (s.X2[i] - s.X[i]) * 0.92f * u;
+                        y += (s.Y2[i] - s.Y[i]) * 0.92f * u;
+                        z += (s.Z2[i] - s.Z[i]) * 0.92f * u;
+                        if (s.Anim[i] == ShapeAnim.FlowPath) animA = Math.Clamp(Math.Min(u, 1f - u) * 12f, 0, 1);
+                        break;
+                    }
                 case ShapeAnim.Flow: // струйка песка: свободное падение вниз по циклу
                     {
                         float pr = (t * 0.85f + s.Phase[i]) % 1f;
@@ -1614,6 +1911,27 @@ public enum VoiceFacePalette
 /// молчит и работает с инструментом (см. <see cref="VoiceSphereControl.SetToolVisualKind"/>).
 /// Значения индексируют кэш <c>VoiceToolShapes</c>: 1..7 — реальные фигуры.
 /// </summary>
+/// <summary>
+/// Режим частиц Omni (<see cref="VoiceSphereControl.ParticleMode"/>): какие слои
+/// рисует сфера. <c>classic</c> — голова + фигуры инструментов (как раньше);
+/// <c>mixed</c> — голова + фигуры + слова-фразы; <c>symbols</c> — только фигуры
+/// и слова, голова не показывается никогда (ни на один кадр).
+/// </summary>
+public enum VoiceParticleMode
+{
+    /// <summary>Классика: голова, фигуры и явные визуальные фразы.</summary>
+    Classic = 0,
+    /// <summary>Голова + фигуры + слова-фразы поверх.</summary>
+    Mixed = 1,
+    /// <summary>Фигуры и фразы, включая автоматические субтитры речи Omni; без головы.</summary>
+    Symbols = 2,
+}
+
+/// <summary>
+/// Вид 3D-фигуры инструмента, в которую морфируется голова Omni, когда агент
+/// молчит и работает с инструментом (см. <see cref="VoiceSphereControl.SetToolVisualKind"/>).
+/// Значения индексируют кэш <c>VoiceToolShapes</c>: 1..12 — реальные фигуры.
+/// </summary>
 public enum VoiceToolVisualKind
 {
     /// <summary>Фигуры нет — показана голова/сфера.</summary>
@@ -1632,4 +1950,14 @@ public enum VoiceToolVisualKind
     PaperPlane = 6,
     /// <summary>Пульсирующее сердце: voice_*/эмоционально-голосовой статус.</summary>
     Heart = 7,
+    /// <summary>Терминал с бегущими строками и курсором: os.command/shell/process/voice.oscommands.</summary>
+    Terminal = 8,
+    /// <summary>Часы-будильник со стрелками: routine_* (расписания, отложенные задачи).</summary>
+    Clock = 9,
+    /// <summary>Ключ, подъезжающий к замочной скважине: vault_*/секреты/пароли.</summary>
+    KeyLock = 10,
+    /// <summary>Мишень со стрелой в яблочке: scenario_*/thread.set_goal — цель, сценарий.</summary>
+    Target = 11,
+    /// <summary>Три изометрические пластины-«слои», средняя парит: space_* (пространства Buddy).</summary>
+    Layers = 12,
 }

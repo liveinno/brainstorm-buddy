@@ -33,17 +33,24 @@ public sealed class FileViewImageTool : FileToolBase
 
     public override Task<BuddyToolAvailability> CheckAvailabilityAsync(
         BuddyToolContext context, CancellationToken ct)
-        => Task.FromResult(!Roots.HasRoots
-            ? BuddyToolAvailability.Unavailable("file roots are not configured")
-            : _vision == null && _imageOcr == null
-                ? BuddyToolAvailability.Unavailable("vision loader is not configured")
-                : BuddyToolAvailability.Ok);
+        => Task.FromResult(
+            !Roots.HasRoots &&
+            SpaceToolPolicy.NormalizeWorkspacePath(context?.SpaceWorkspacePath) == null &&
+            context?.FileConsentHandler == null
+                ? BuddyToolAvailability.Unavailable("file roots are not configured")
+                : _vision == null && _imageOcr == null
+                    ? BuddyToolAvailability.Unavailable("vision loader is not configured")
+                    : BuddyToolAvailability.Ok);
 
     public override async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments, BuddyToolContext context, CancellationToken ct)
     {
-        if (!Roots.TryResolve(GetString(arguments, "path"), out var path, out var deny))
-            return SafetyDenied("path-outside-roots", deny);
+        var res = await FileAccessConsent.TryResolveAsync(Roots, context,
+            GetString(arguments, "path"), BuddyFileConsentOperation.Read,
+            Descriptor.StableId, ct).ConfigureAwait(false);
+        if (!res.Ok)
+            return SafetyDenied("path-outside-roots", res.DenyReason);
+        var path = res.Path;
         if (!File.Exists(path))
             return Fail("file-not-found", "File does not exist: " + path);
         if (!FileDocumentTextReader.IsImagePath(path))

@@ -7,7 +7,7 @@
     <LangVersion>12</LangVersion>
     <RootNamespace>BrainstormBuddy</RootNamespace>
     <AssemblyName>BrainstormBuddy.Core</AssemblyName>
-    <Version>2.61.0</Version>
+    <Version>2.71.0</Version>
     <!-- 2.61.0: Qwen3-TTS снят с рантайма — в Release-сборках (publish/installer)
          бинарные assets пакетов ElBruno.* стрипаются из выхода и deps-графа
          (ExcludeAssets="runtime"), compile-ссылки и исходники движка сохраняются
@@ -42,7 +42,7 @@
     <!-- Локальный голосовой TTS внутри процесса (Этап 2, 2.44.0, без Python):
          - Qwen3-TTS 0.6B ONNX через ElBruno.QwenTTS + VoiceCloning 1.11.0 (VoiceCloning 1.11.0
            требует ElBruno.QwenTTS >= 1.11.0, поэтому оба пакета зафиксированы на 1.11.0);
-         - Silero v4 RU (v4_ru.pt) на чистом CPU через TorchSharp + libtorch-cpu-win-x64;
+         - Silero 5.6 RU (v5_6_ru.pt) на чистом CPU через TorchSharp + libtorch-cpu-win-x64;
          - Microsoft.ML.OnnxRuntime пиннингован на 1.24.4 с ExcludeAssets, чтобы
            транзитивный CPU-only onnxruntime.dll из ElBruno.QwenTTS не затёр DML-сборку;
         - корневой onnxruntime.dll — ТОЛЬКО из DirectML-пакета: комбинированной
@@ -91,6 +91,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="..\browser-extension\page-links.js" LogicalName="Buddy.PageLinks.js" />
     <!-- internal-API для офлайн-прогонов: NemotronBench (снимок сегментов, drain)
          и юнит-тесты маппинга сегментов без нативной dll. -->
     <InternalsVisibleTo Include="BrainstormBuddy.Tests" />

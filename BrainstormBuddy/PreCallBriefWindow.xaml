@@ -58,8 +58,24 @@
                     <TextBlock Text="{Binding TypeLabel}" Style="{StaticResource BadgeText}"
                                TextWrapping="Wrap" Foreground="{Binding BadgeForeground}"/>
                 </Border>
-                <controls:MarkdownView Grid.Column="1" Text="{Binding Content, Mode=OneWay}"
-                                       BaseFontSize="13" Loaded="OnMarkdownViewLoaded"/>
+                <!-- Действия факта — в стиле OpenRowTemplate: «Неактуально»
+                     (Invalidated, запись в БД остаётся) и «Удалить» (hard delete,
+                     без подтверждения). Подписи — VM-фолбэки над ключами
+                     L_PB_FactIrrelevant/L_PB_FactDelete. -->
+                <StackPanel Grid.Column="1">
+                    <controls:MarkdownView Text="{Binding Content, Mode=OneWay}" BaseFontSize="13"
+                                           Loaded="OnMarkdownViewLoaded"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                        <Button Tag="{Binding Item}" Click="OnFactIrrelevant" FontSize="11"
+                                AutomationProperties.AutomationId="BriefFactInvalidate"
+                                Padding="6,1" MinHeight="0" ToolTip="{Binding IrrelevantTip}"
+                                Content="{Binding IrrelevantLabel}"/>
+                        <Button Tag="{Binding Item}" Click="OnFactDelete" FontSize="11"
+                                AutomationProperties.AutomationId="BriefFactDelete"
+                                Padding="6,1" MinHeight="0" Margin="6,0,0,0" ToolTip="{Binding DeleteTip}"
+                                Content="{Binding DeleteLabel}"/>
+                    </StackPanel>
+                </StackPanel>
             </Grid>
         </DataTemplate>
 

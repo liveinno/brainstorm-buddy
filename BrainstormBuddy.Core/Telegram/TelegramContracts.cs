@@ -15,6 +15,64 @@ public sealed record TelegramBotIdentity(
     string Username,
     string FirstName);
 
+/// <summary>
+/// Скрытый под спойлером блок контента (транскрипт/превью источника).
+/// В Telegram уходит сворачиваемой разметкой (expandable blockquote для HTML/
+/// MarkdownV2, &lt;details&gt; для Rich); в главном чате Buddy рендерится
+/// свёрнутым блоком «▸ Title» через QaPair.TelegramSpoilers.
+/// </summary>
+public sealed record TelegramSpoilerBlock(string Title, string Text);
+
+/// <summary>
+/// Текст одного элемента синхронизированной пачки пересланных ([k] внутри
+/// ОДНОГО сообщения чата — не путать с абсолютным номером сообщения).
+/// В промпт/архив идёт усечённая сборка (BatchItemMaxChars на элемент,
+/// BatchPromptMaxChars на пачку); полный текст живёт отдельно в контексте
+/// встречи и читается инструментом chat_read_messages?telegram_item=k.
+/// Слишком длинные оригиналы сбрасываются в файл источников встречи:
+/// <see cref="FileName"/> + честная <see cref="TotalChars"/> — потеря явная,
+/// дочитывание идёт постранично из файла.
+/// </summary>
+public sealed record TelegramBatchItemText(
+    /// <summary>Индекс элемента пачки [k] (1-based, как в промпте сводки).</summary>
+    int ItemIndex,
+    /// <summary>Человеческая метка элемента: «[k] вид · автор · HH:mm».</summary>
+    string Label,
+    /// <summary>Текст, держимый в памяти: полный оригинал ИЛИ голова при сбросе в файл.</summary>
+    string FullText)
+{
+    /// <summary>Истинная длина оригинала в символах; 0 → равна FullText.Length
+    /// (формат умеренных пачек не меняется). &gt; FullText.Length — текст сброшен
+    /// в файл (<see cref="FileName"/>): потеря обозначена, не замаскирована.</summary>
+    public int TotalChars { get; init; }
+
+    /// <summary>Имя файла с ПОЛНЫМ оригиналом в каталоге источников контекста
+    /// встречи (только имя файла, не путь); null — весь текст в <see cref="FullText"/>.</summary>
+    public string? FileName { get; init; }
+}
+
+/// <summary>
+/// Запрос к основному LLM-агенту Buddy из Telegram-канала.
+/// <paramref name="Spoilers"/>: скрытые блоки, привязанные к этому ходу — хост
+/// показывает их свёрнутыми в главном чате; промпт LLM их не дублирует
+/// (содержимое уже входит в <paramref name="Text"/> при необходимости).
+/// <paramref name="BatchId"/>/<paramref name="BatchSources"/>: для ask «общая
+/// сводка пачки» — id пачки и ПОЛНЫЕ тексты её элементов; хост архивирует их
+/// в контексте встречи отдельно от усечённого промпта (адресное дочитывание
+/// через chat_read_messages?telegram_item). Не является частью <paramref name="Text"/>.
+/// </summary>
+public sealed record TelegramAskRequest(
+    string Text,
+    bool SyncToMainChat,
+    bool UntrustedContent = false,
+    IReadOnlyList<TelegramSpoilerBlock>? Spoilers = null,
+    string? BatchId = null,
+    IReadOnlyList<TelegramBatchItemText>? BatchSources = null)
+{
+    /// <summary>Direct text from an authenticated admin's private bot chat, not forwarded content.</summary>
+    public bool IsPrivateAdminText { get; init; }
+}
+
 /// <summary>Результат обработки сообщения основным LLM-агентом Buddy для отправки обратно в Telegram.</summary>
 public sealed record TelegramAgentReply(
     string Text,
@@ -28,8 +86,8 @@ public sealed record TelegramAgentReply(
 /// </summary>
 public interface ITelegramBuddyHost
 {
-    /// <summary>Отправить текстовый запрос основному LLM-агенту Buddy (с общим контекстом и инструментами) и вернуть ответ.</summary>
-    Task<TelegramAgentReply> AskMainLlmAsync(string userText, bool syncToMainChat, CancellationToken ct);
+    /// <summary>Отправить запрос основному LLM-агенту Buddy (с общим контекстом и инструментами) и вернуть ответ.</summary>
+    Task<TelegramAgentReply> AskMainLlmAsync(TelegramAskRequest request, CancellationToken ct);
 
     /// <summary>Отправить изображение (с опциональным вопросом) основному LLM-агенту Buddy и вернуть ответ.</summary>
     Task<TelegramAgentReply> AskMainLlmWithImageAsync(string imagePath, string? prompt, bool syncToMainChat, CancellationToken ct);

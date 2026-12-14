@@ -13,7 +13,7 @@ namespace BrainstormBuddy;
 // Окно не знает о Core-сервисах: App.xaml.cs подписывается на события и
 // передаёт готовое состояние через Apply*-методы.
 
-/// <summary>Пространство в меню чипа: сфера (системная), проект или «Общий чат» (ProjectId=null).</summary>
+/// <summary>Пространство в меню чипа: сфера, проект или «Общий чат» (ProjectId=null).</summary>
 public sealed record OverlaySpaceItem(
     long? ProjectId,
     string Name,
@@ -31,7 +31,8 @@ public sealed record OverlayThreadItem(
     string Subtitle,           // например «вчера · 12 сообщений»
     long? ProjectId,
     bool IsActive,
-    bool IsArchived);
+    bool IsArchived,
+    BrainstormBuddy.Transcription.ThreadWorkStatus WorkStatus = BrainstormBuddy.Transcription.ThreadWorkStatus.Idle);
 
 /// <summary>Снимок состояния Пространств для полосы SpaceBar: активное пространство,
 /// режим Авто/Закреплено и списки пространств/последних тредов для меню.
@@ -51,6 +52,9 @@ public partial class OverlayWindow
     /// <summary>Пользователь выбрал пространство в меню чипа.
     /// projectId: null = «Общий чат»; pin: true = ручной выбор закрепляет режим.</summary>
     public event Action<long?, bool>? SpaceSelectionRequested;
+
+    /// <summary>Запрос перечитать список при открытии меню пространства.</summary>
+    public event Action? SpaceMenuRefreshRequested;
 
     /// <summary>Переключение режима роутера: isPinned=true — «Закреплено»
     /// (автопереключения выключены), false — «Авто».</summary>
@@ -72,7 +76,7 @@ public partial class OverlayWindow
     public event Action? CompactThreadRequested;
 
     /// <summary>Цель треда сохранена из панели редактора (пустая строка = цель снята).</summary>
-    public event Action<string>? ThreadGoalSaved;
+    public event Func<string, IReadOnlyList<string>, Task<bool>>? ThreadGoalSaved;
 
     // ── Внутреннее состояние ─────────────────────────────────────────────────
 
@@ -100,13 +104,22 @@ public partial class OverlayWindow
     {
         _spaceMenu = new ContextMenu();
         AutomationProperties.SetAutomationId(_spaceMenu, "SpacePickerMenu");
-        _spaceMenu.Opened += (_, _) => RebuildSpaceMenu();
+        _spaceMenu.Opened += (_, _) =>
+        {
+            RebuildSpaceMenu();
+            SpaceMenuRefreshRequested?.Invoke();
+        };
         SpaceChipButton.ContextMenu = _spaceMenu;
 
         _threadsMenu = new ContextMenu();
-        _threadsMenu.MaxWidth = 320; // длинные заголовки тредов — многоточие, не выпадание за край
         AutomationProperties.SetAutomationId(_threadsMenu, "ThreadsMenu");
-        _threadsMenu.Opened += (_, _) => RebuildThreadsMenu();
+        _threadsMenu.Opened += (_, _) =>
+        {
+            // Ширина — от рабочей области: реальные заголовки видны целиком,
+            // очень длинные режутся многоточием, но меню не шире экрана.
+            _threadsMenu.MaxWidth = Math.Clamp(SystemParameters.WorkArea.Width * 0.45, 300, 640);
+            RebuildThreadsMenu();
+        };
         ThreadsMenuButton.ContextMenu = _threadsMenu;
     }
 
@@ -117,6 +130,7 @@ public partial class OverlayWindow
     {
         RunOnUi(() =>
         {
+            var previous = _spaceState;
             _spaceState = state;
             _spacePinned = _spaceState.IsPinned;
 
@@ -136,6 +150,10 @@ public partial class OverlayWindow
                 : UiText.Tr("Закрепить пространство (выкл. автопереключения)",
                             "Pin space (disables auto switching)");
             UpdatePinToggleVisual();
+            if (_spaceMenu?.IsOpen == true && (previous.ActiveProjectId != state.ActiveProjectId
+                || previous.IsPinned != state.IsPinned || !previous.Spaces.SequenceEqual(state.Spaces)))
+                RebuildSpaceMenu();
+            if (_threadsMenu?.IsOpen == true && !previous.RecentThreads.SequenceEqual(state.RecentThreads)) RebuildThreadsMenu();
         });
     }
 
@@ -147,11 +165,11 @@ public partial class OverlayWindow
             _threadGoal = string.IsNullOrWhiteSpace(goalMarkdown) ? null : goalMarkdown.Trim();
             bool has = _threadGoal != null;
 
-            // Активная цель: спокойная подложка SelectedRowBrush + акцентная рамка и чёткий текст
-            // (AccentSoftBrush — яркий foreground-цвет, как фон превращает пилюлю в синее пятно).
+            // Активная цель отмечена золотой рамкой без яркой фоновой заливки.
+            ThreadGoalButton.Tag = has ? "ActiveGoal" : null;
             if (has)
             {
-                ThreadGoalButton.SetResourceReference(BorderBrushProperty, "AccentBrush");
+                ThreadGoalButton.SetResourceReference(BorderBrushProperty, "WarnBrush");
                 ThreadGoalButton.SetResourceReference(BackgroundProperty, "SelectedRowBrush");
                 ThreadGoalButton.SetResourceReference(ForegroundProperty, "TextBrightBrush");
             }
@@ -167,7 +185,7 @@ public partial class OverlayWindow
             // Сброс цели извне (+ Новый / свежий старт): редактор сворачиваем,
             // иначе старый текст остаётся висеть после сброса треда.
             if (!has)
-                ThreadGoalPanel.Visibility = Visibility.Collapsed;
+                CloseGoalEditor();
 
             // Не затираем текст, пока пользователь редактирует его в открытой панели.
             if (ThreadGoalPanel.Visibility != Visibility.Visible)
@@ -227,27 +245,22 @@ public partial class OverlayWindow
     /// headerNotice — необязательная строка-тост поверх истории.</summary>
     public void LoadThreadMessages(
         IEnumerable<(string Role, string Text, DateTime? Timestamp,
-                    IReadOnlyList<string>? ImageIds)> messages,
+                    IReadOnlyList<string>? ImageIds, IReadOnlyList<string>? SourceDetails,
+                    IReadOnlyList<BrainstormBuddy.Telegram.TelegramSpoilerBlock>? Spoilers,
+                    string? ImageLayout, IReadOnlyList<string>? ImageCaptions)> messages,
         string? headerNotice = null)
     {
         RunOnUi(() =>
         {
-            // Замена треда: как ClearHistory — сначала гасим взвешенные запросы,
-            // чтобы поздний ответ не долился в чужой тред.
+            CloseGoalEditor();
             History.Clear();
-            foreach (var kv in _pendingRequests)
-            {
-                try { kv.Value.Cts.Cancel(); } catch (ObjectDisposedException) { }
-                catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex.Message); }
-                try { kv.Value.Cts.Dispose(); } catch { }
-            }
-            _pendingRequests.Clear();
+            CancelViewBoundRequests();
             _scrollAnchorItem = null;
             _llmBlink = false;
 
             var restored = new List<QaPair>();
             QaPair? pending = null;
-            foreach (var (role, text, ts, imageIds) in messages)
+            foreach (var (role, text, ts, imageIds, sourceDetails, spoilers, imageLayout, imageCaptions) in messages)
             {
                 bool isQuestion = IsQuestionRole(role);
                 if (isQuestion)
@@ -263,6 +276,9 @@ public partial class OverlayWindow
                         // иначе в загруженном треде картинки не кликаются.
                         ImageTiles = ResolveLoadedImageTiles(imageIds),
                     };
+                    // 2.73.0: Telegram-спойлеры (sp) восстанавливаются из журнала —
+                    // секции файлов не теряются при возврате в тред.
+                    if (spoilers is { Count: > 0 }) pending.SetTelegramSpoilers(spoilers);
                 }
                 else
                 {
@@ -277,7 +293,14 @@ public partial class OverlayWindow
                             ShowMeetingSources = _uiConfig.ShowMeetingSources,
                         };
                     }
-                    ApplyAnswerCharLimit(pending, text);
+                    if (imageIds is { Count: > 0 }) pending.AnswerImages = ResolveLoadedImageTiles(imageIds, imageCaptions);
+                    if (!string.IsNullOrEmpty(imageLayout)) pending.AnswerImageLayout = imageLayout;
+                    // Журнальный текст пачки — машинная запись (склейка подписей +
+                    // «[image] путь»): в пузыре её заменяют подписи под тайлами —
+                    // дубль не показываем. Контекст LLM читает исходную строку.
+                    ApplyAnswerCollapsePolicy(pending,
+                        !string.IsNullOrEmpty(imageLayout) && imageIds is { Count: > 0 } ? "" : text);
+                    pending.SourceDetails = sourceDetails ?? Array.Empty<string>();
                     pending.LlmReceivedAt = ts;
                     restored.Add(pending);
                     pending = null;
@@ -285,6 +308,13 @@ public partial class OverlayWindow
             }
             if (pending != null) { FinalizeLoadedPair(pending); restored.Add(pending); }
 
+            foreach (var req in PendingRequests.Where(r => r.ThreadId != null).OrderBy(r => r.RequestId))
+            {
+                var index = restored.FindLastIndex(row => row.Status != QaStatus.Sending && string.IsNullOrWhiteSpace(row.Answer) &&
+                    (row.Question == req.Question || "[secret] " + row.Question == req.Question));
+                if (index >= 0 && !req.Pair.HasSeparateQuestion) restored.RemoveAt(index);
+                restored.Add(req.Pair);
+            }
             foreach (var item in restored) History.Add(item);
             lock (_fullHistory) { _fullHistory.Clear(); _fullHistory.AddRange(restored); }
             TrimHistory();
@@ -306,20 +336,24 @@ public partial class OverlayWindow
     private static void FinalizeLoadedPair(QaPair pair)
     {
         pair.Status = QaStatus.Answered;
-        pair.IsAnswerTruncated = false;
     }
 
     /// <summary>Плитки вложений из journal imageIds через ChatImageFlow.GetTile
-    /// (thumb подгружается там же). id без тайла в сторе — пропускаем.</summary>
-    private static List<ChatImageTileVm> ResolveLoadedImageTiles(IReadOnlyList<string>? imageIds)
+    /// (thumb подгружается там же). id без тайла в сторе — пропускаем.
+    /// captions — journal imc: подпись по индексу ImageIds (пустые скрыты).</summary>
+    private static List<ChatImageTileVm> ResolveLoadedImageTiles(
+        IReadOnlyList<string>? imageIds, IReadOnlyList<string>? captions = null)
     {
         var tiles = new List<ChatImageTileVm>();
         if (imageIds == null) return tiles;
         var flow = App.Current.ChatImages;
-        foreach (var id in imageIds)
+        for (var i = 0; i < imageIds.Count; i++)
         {
-            var t = flow?.GetTile(id);
-            if (t != null) tiles.Add(t);
+            var t = flow?.GetTile(imageIds[i]);
+            if (t == null) continue;
+            if (captions != null && i < captions.Count && !string.IsNullOrWhiteSpace(captions[i]))
+                t.Caption = captions[i];
+            tiles.Add(t);
         }
         return tiles;
     }
@@ -365,12 +399,18 @@ public partial class OverlayWindow
     {
         if (_threadsMenu == null) return;
         _threadsMenu.PlacementTarget = ThreadsMenuButton;
-        // Кастомное размещение: правый край меню ровно под правым краем кнопки —
-        // меню не вываливается за правый край окна (popupSize известен на момент колбэка).
+        // Кастомное размещение: правый край меню ровно под правым краем кнопки;
+        // левый клампится к рабочей области — широкое меню не уходит за экран
+        // (popupSize известен на момент колбэка, кнопка уже на экране).
         _threadsMenu.Placement = PlacementMode.Custom;
+        var buttonLeft = ThreadsMenuButton.PointToScreen(new System.Windows.Point()).X;
         _threadsMenu.CustomPopupPlacementCallback = (popupSize, targetSize, offset) =>
-            new[] { new CustomPopupPlacement(
-                new System.Windows.Point(targetSize.Width - popupSize.Width, targetSize.Height + 4), PopupPrimaryAxis.Horizontal) };
+        {
+            var x = Math.Max(targetSize.Width - popupSize.Width,
+                             SystemParameters.WorkArea.Left + 4 - buttonLeft);
+            return new[] { new CustomPopupPlacement(
+                new System.Windows.Point(x, targetSize.Height + 4), PopupPrimaryAxis.Horizontal) };
+        };
         _threadsMenu.IsOpen = true;
     }
 
@@ -380,30 +420,29 @@ public partial class OverlayWindow
 
     private void OnThreadGoalClick(object sender, RoutedEventArgs e)
     {
-        bool open = ThreadGoalPanel.Visibility != Visibility.Visible;
-        if (open) ThreadGoalBox.Text = _threadGoal ?? string.Empty;
-        ThreadGoalPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
-        if (open)
-        {
-            ThreadGoalBox.CaretIndex = ThreadGoalBox.Text.Length;
-            Keyboard.Focus(ThreadGoalBox);
-        }
-    }
-    private void OnThreadGoalSaveClick(object sender, RoutedEventArgs e)
-    {
-        var text = ThreadGoalBox.Text.Trim();
-        ThreadGoalSaved?.Invoke(text);
-        ApplyThreadGoal(text); // мгновенное обновление UI; App может эхом повторить ApplyThreadGoal
-        ThreadGoalPanel.Visibility = Visibility.Collapsed;
+        if (ThreadGoalPanel.IsVisible) CloseGoalEditor();
+        else OpenThreadGoalPanel();
     }
 
-    private void OnThreadGoalClearClick(object sender, RoutedEventArgs e)
+    public void OpenThreadGoalPanel() => RunOnUi(() =>
     {
-        ThreadGoalBox.Text = string.Empty;
-        ThreadGoalSaved?.Invoke(string.Empty);
-        ApplyThreadGoal(null);
-        ThreadGoalPanel.Visibility = Visibility.Collapsed;
-    }
+        if (!ThreadGoalPanel.IsVisible)
+        {
+            ThreadGoalBox.Text = _threadGoal ?? string.Empty;
+            LoadGoalImageDraft();
+            ThreadGoalPanel.Visibility = Visibility.Visible;
+        }
+        ThreadGoalBox.CaretIndex = ThreadGoalBox.Text.Length;
+        Keyboard.Focus(ThreadGoalBox);
+    });
+
+    private async void OnThreadGoalSaveClick(object sender, RoutedEventArgs e)
+        => await SubmitGoalEditorAsync(clear: false);
+
+    private async void OnThreadGoalClearClick(object sender, RoutedEventArgs e)
+        => await SubmitGoalEditorAsync(clear: true);
+
+    private void OnThreadGoalPanelClose(object sender, RoutedEventArgs e) => CloseGoalEditor();
 
     private void OnCompactionBannerRun(object sender, RoutedEventArgs e)
     {
@@ -434,19 +473,32 @@ public partial class OverlayWindow
     // ── Меню чипа пространства и меню тредов ─────────────────────────────────
 
     private static MenuItem MakeMenuItem(string header, string automationId, Action onClick,
-        bool isChecked = false, bool isEnabled = true)
+        bool isChecked = false, bool isEnabled = true,
+        double textMaxWidth = 280, UIElement? leading = null)
     {
-        // TextBlock-заголовок: MaxWidth+многоточие держат меню компактным,
-        // а AutomationProperties.Name сохраняет полный текст для UIA/поиска по тексту.
+        // TextBlock-заголовок: многоточие держит меню компактным,
+        // а AutomationProperties.Name сохраняет полный текст для UIA/поиска.
+        // leading — бейдж статуса внутри Header: колонка Icon у checkable-айтема
+        // зарезервирована шаблоном под галку и глушит иконку (потерянные «часики»).
+        var text = new TextBlock
+        {
+            Text = header,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap,
+        };
+        if (!double.IsNaN(textMaxWidth)) text.MaxWidth = textMaxWidth;
+        object headerContent = text;
+        if (leading != null)
+        {
+            var panel = new DockPanel { LastChildFill = true };
+            DockPanel.SetDock(leading, Dock.Left);
+            panel.Children.Add(leading);
+            panel.Children.Add(text);
+            headerContent = panel;
+        }
         var mi = new MenuItem
         {
-            Header = new TextBlock
-            {
-                Text = header,
-                MaxWidth = 280,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                TextWrapping = TextWrapping.NoWrap,
-            },
+            Header = headerContent,
             ToolTip = header.Length > 40 ? header : null,
             IsCheckable = isChecked,
             IsChecked = isChecked,
@@ -475,8 +527,8 @@ public partial class OverlayWindow
         _spaceMenu.Items.Add(MakeMenuItem(UiText.Tr("Общий чат", "General chat"), "SpaceMenuGeneralItem",
             () => SpaceSelectionRequested?.Invoke(null, true), isChecked: st.ActiveProjectId == null));
 
-        // Сферы жизни: все 6 системных сфер доступны в меню всегда (пустые — со счётчиком 0).
-        var areas = st.Spaces.Where(s => s.IsSystemArea).ToList();
+        // Include both built-in and user-created life areas, even with no threads.
+        var areas = st.Spaces.Where(s => s.Kind == "area").ToList();
         if (areas.Count > 0)
         {
             _spaceMenu.Items.Add(MakeMenuItem(UiText.Tr("Сферы", "Life areas"), "SpaceMenuAreasHeader", () => { }, isEnabled: false));
@@ -492,7 +544,7 @@ public partial class OverlayWindow
         }
 
         // Рабочие проекты (замок у NDA/изолированных).
-        var projects = st.Spaces.Where(s => !s.IsSystemArea && s.ProjectId != null).ToList();
+        var projects = st.Spaces.Where(s => s.Kind == "project").ToList();
         if (projects.Count > 0)
         {
             _spaceMenu.Items.Add(MakeMenuItem(UiText.Tr("Проекты", "Projects"), "SpaceMenuProjectsHeader", () => { }, isEnabled: false));
@@ -530,8 +582,20 @@ public partial class OverlayWindow
                 var header = string.IsNullOrWhiteSpace(t.Subtitle)
                     ? t.Title
                     : $"{t.Title}  ·  {t.Subtitle}";
-                _threadsMenu.Items.Add(MakeMenuItem(header, $"ThreadItem_{id}",
-                    () => OpenThreadRequested?.Invoke(id), isChecked: t.IsActive));
+                // Статус работы — бейджом внутри заголовка: в колонке Icon у
+                // отмеченного (активного) треда шаблон рисует галку и прячет
+                // иконку, поэтому «часики» активного треда терялись.
+                var badge = t.WorkStatus != BrainstormBuddy.Transcription.ThreadWorkStatus.Idle
+                    ? new Controls.ThreadWorkBadge { Status = t.WorkStatus }
+                    : null;
+                var item = MakeMenuItem(header, $"ThreadItem_{id}",
+                    () => OpenThreadRequested?.Invoke(id), isChecked: t.IsActive,
+                    textMaxWidth: double.NaN, leading: badge);
+                // Усечённый длинный заголовок читается полностью в тултипе.
+                item.ToolTip = badge?.ToolTip is string state ? $"{state} — {header}" : header;
+                if (badge != null)
+                    AutomationProperties.SetHelpText(item, badge.ToolTip?.ToString() ?? "");
+                _threadsMenu.Items.Add(item);
             }
         }
 

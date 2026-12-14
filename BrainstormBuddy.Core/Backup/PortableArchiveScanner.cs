@@ -34,7 +34,9 @@ public static class PortableArchiveScanner
     /// <summary>Каталоги верхнего уровня, не являющиеся пользовательскими данными.</summary>
     private static readonly HashSet<string> ExcludedTopDirs = new(StringComparer.OrdinalIgnoreCase)
     {
-        "logs", "tmp", "temp", "dumps",
+        // stealth\ — зеркало каталога установки для стелс-режима процесса:
+        // артефакт рантайма, а не данные пользователя (копия exe+deps, сотни МБ).
+        "logs", "tmp", "temp", "dumps", "stealth",
     };
     /// <summary>Временные каталоги на любой глубине (attachments/tmp — scratch импорта).</summary>
     private static readonly HashSet<string> ExcludedDirNames = new(StringComparer.OrdinalIgnoreCase)
@@ -320,6 +322,20 @@ public static class PortableArchiveScanner
             dirFull += Path.DirectorySeparatorChar;
         var fileFull = Path.GetFullPath(filePath);
         return fileFull.StartsWith(dirFull, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Путь внутри каталога или равен ему. cwd процесса, совпадающий с
+    /// каталогом, тоже блокирует переименование каталога на Windows.
+    /// </summary>
+    internal static bool IsAtOrUnderDirectory(string? path, string dir)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        var dirFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir));
+        var pathFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        return string.Equals(pathFull, dirFull, StringComparison.OrdinalIgnoreCase) ||
+            pathFull.StartsWith(dirFull + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>Полный путь назначения внутри корня или null при выходе за границу.</summary>

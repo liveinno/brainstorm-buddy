@@ -81,6 +81,8 @@ public sealed class WasapiVoiceAudioPipeline : IVoiceAudioPipeline
     private volatile bool _isOutputPlaying;
 
     private double _enqueuedBytesTotal;             // под _outputStateSync; байты текущего ответа
+    private long _captionEnqueuedBytes;             // same lock; monotonic until output is discarded
+    private int _captionEpoch;                      // also bumps on overflow, without changing native enqueue semantics
     private int _outputEpoch;                       // под _outputStateSync; clear/stop/новый буфер → ++
     private volatile int _unsupportedFormatLogged;  // одноразовый warn о неизвестном формате захвата
     private int _oddChunkWarned;                    // одноразовый warn о битом (нечётном) PCM-чанке
@@ -154,6 +156,7 @@ public sealed class WasapiVoiceAudioPipeline : IVoiceAudioPipeline
     public float CurrentOutputLevel => _outputLevel;
 
     public bool IsOutputPlaying => _isOutputPlaying;
+    public long? BufferedOutputBytes => _outputBuffer?.BufferedBytes;
 
     /// <summary>Микрофонный захват жив: контур стартовал и держит устройство
     /// (WaveIn или WASAPI+DSP). false — старт не удался либо захват отвалился
@@ -177,6 +180,20 @@ public sealed class WasapiVoiceAudioPipeline : IVoiceAudioPipeline
                 var buffered = _outputBuffer?.BufferedBytes ?? 0;
                 var playedMs = (_enqueuedBytesTotal - buffered) / (OutputSampleRateHz * 2.0 / 1000.0);
                 return (int)Math.Max(0, Math.Min(playedMs, int.MaxValue));
+            }
+        }
+    }
+
+    public VoicePlaybackClock OutputPlaybackClock
+    {
+        get
+        {
+            lock (_outputStateSync)
+            {
+                if (_outputBuffer is not { } buffer || _player == null) return default;
+                const double bytesPerMs = OutputSampleRateHz * 2.0 / 1000.0;
+                return new(_captionEpoch, Math.Max(0, _captionEnqueuedBytes - buffer.BufferedBytes) / bytesPerMs,
+                    _captionEnqueuedBytes / bytesPerMs, IsAvailable: true);
             }
         }
     }
@@ -281,6 +298,8 @@ public sealed class WasapiVoiceAudioPipeline : IVoiceAudioPipeline
             outputBuffer = _outputBuffer;
             _outputBuffer = null;
             _enqueuedBytesTotal = 0;
+            _captionEnqueuedBytes = 0;
+            _captionEpoch++;
         }
 
         // Блокирующая часть — фоном с дедлайном: StopRecording ждёт capture-нитку,
@@ -391,6 +410,8 @@ public sealed class WasapiVoiceAudioPipeline : IVoiceAudioPipeline
                         var droppedMs = buffer.BufferedBytes / (OutputSampleRateHz * 2.0 / 1000.0);
                         _enqueuedBytesTotal = Math.Max(0, _enqueuedBytesTotal - buffer.BufferedBytes);
                         buffer.ClearBuffer();
+                        _captionEpoch++;
+                        _captionEnqueuedBytes = 0;
                         var now = Environment.TickCount64;
                         if (now - _lastOverflowWarnTicks > 5000)
                         {
@@ -405,6 +426,7 @@ public sealed class WasapiVoiceAudioPipeline : IVoiceAudioPipeline
                         _enqueuedBytesTotal = 0;
                     buffer.AddSamples(pooled, 0, dataLen);
                     _enqueuedBytesTotal += dataLen;
+                    _captionEnqueuedBytes += dataLen;
                     committed = true;
                     // Уровень двигаем только у принятого чанка: дропнутый чанк
                     // умирающей сессии не должен «застревать» в индикаторе выхода.
@@ -442,6 +464,8 @@ public sealed class WasapiVoiceAudioPipeline : IVoiceAudioPipeline
             // а не продолжал сумму по сессии (регресс: played=26..75с на
             // коротких ответах -> truncate улетал дальше реального хвоста).
             _enqueuedBytesTotal = 0;
+            _captionEnqueuedBytes = 0;
+            _captionEpoch++;
         }
         _outputLevel = 0f;
         SetOutputPlaying(false);
@@ -926,6 +950,8 @@ public sealed class WasapiVoiceAudioPipeline : IVoiceAudioPipeline
         {
             _outputEpoch++; // чанки старой эпохи/буфера не должны дописываться в новый
             _enqueuedBytesTotal = 0;
+            _captionEnqueuedBytes = 0;
+            _captionEpoch++;
             _outputBuffer = buffer;
         }
         lock (_captureLock)

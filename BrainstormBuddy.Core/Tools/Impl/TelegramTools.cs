@@ -108,7 +108,7 @@ public abstract class TelegramToolBase : BuddyToolBase
         : base(stableId, name, description, BuddyToolGroup.Web, risk, parametersJsonSchema,
             requiresConfirmation: true, limitations:
             "Telegram bot must be enabled (Settings → Telegram); sending requires AllowMediaSend; "
-            + "file_path must be inside configured file roots")
+            + "file_path must be inside configured file roots or owner-consented")
         => Tg = support;
 
     protected TelegramSendSupport Tg { get; }
@@ -131,6 +131,17 @@ public abstract class TelegramToolBase : BuddyToolBase
         return UnavailableResult(message);
     }
 
+    internal long? PrivateRecipientForShortcut(JsonElement args)
+    {
+        if (args.TryGetProperty("force_split", out var split) && split.ValueKind != JsonValueKind.False) return null;
+        long? target = Tg.Gateway?.LastAdminChatId;
+        if (args.TryGetProperty("chat_id", out var id))
+        {
+            if (id.ValueKind != JsonValueKind.Number || !id.TryGetInt64(out var explicitId)) return null;
+            target = explicitId;
+        }
+        return target is > 0 && Tg.Config?.ParseAdminIds().Contains(target.Value) == true ? target : null;
+    }
     /// <summary>long-аргумент (chat_id бывает > int32).</summary>
     protected static long? GetLong(JsonElement args, string name)
         => args.ValueKind == JsonValueKind.Object
@@ -150,36 +161,31 @@ public abstract class TelegramToolBase : BuddyToolBase
         return false;
     }
 
-    /// <summary>file_path через FileRootsGuard → абсолютный существующий файл или отказ.</summary>
-    protected bool TryResolveFile(JsonElement args, out string path, out BuddyToolResult? error)
+    /// <summary>file_path через единый гард (roots/WorkspacePath) + ленивую
+    /// карточку согласия владельца вне корней (BB-2.62, операция Send) →
+    /// абсолютный существующий файл или отказ. Согласие применимо только если
+    /// host передал FileConsentHandler в контекст вызова.</summary>
+    protected async Task<(string? Path, BuddyToolResult? Error)> TryResolveFileAsync(
+        JsonElement args, BuddyToolContext context, CancellationToken ct)
     {
-        path = "";
-        error = null;
         var raw = GetString(args, "file_path");
         if (string.IsNullOrWhiteSpace(raw))
-        {
-            error = InvalidArgs("argument \"file_path\" is required");
-            return false;
-        }
+            return (null, InvalidArgs("argument \"file_path\" is required"));
         var roots = Tg.Roots;
-        if (roots is null || !roots.HasRoots)
+        if (roots is null)
         {
-            error = UnavailableResult(
+            return (null, UnavailableResult(
                 "file_path requires configured file roots (Settings → Buddy Tools → File roots). "
-                + "For a screenshot use capture_screen instead.");
-            return false;
+                + "For a screenshot use capture_screen instead."));
         }
-        if (!roots.TryResolve(raw, out path, out var deny))
-        {
-            error = SafetyDenied("path-outside-roots", deny);
-            return false;
-        }
-        if (!File.Exists(path))
-        {
-            error = Fail("file-not-found", "File does not exist: " + path);
-            return false;
-        }
-        return true;
+        var res = await FileAccessConsent.TryResolveAsync(roots, context, raw,
+            BuddyFileConsentOperation.Send, Descriptor.StableId, ct).ConfigureAwait(false);
+        if (!res.Ok)
+            return (null, SafetyDenied("path-outside-roots", res.DenyReason,
+                FileRootsSettingsTarget));
+        if (!File.Exists(res.Path))
+            return (null, Fail("file-not-found", "File does not exist: " + res.Path));
+        return (res.Path, null);
     }
 
     protected static string? Str(JsonElement args, string name) => GetString(args, name);
@@ -252,6 +258,7 @@ public sealed class TelegramSendMessageTool : TelegramToolBase
     {
     }
 
+
     public override async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments, BuddyToolContext context, CancellationToken ct)
     {
@@ -277,16 +284,19 @@ public sealed class TelegramSendMessageTool : TelegramToolBase
             });
         }
         var gw = Tg.Gateway!;
+        var recipient = context.PrivateTelegramRecipient ?? GetLong(arguments, "chat_id");
+        if (context.PrivateTelegramRecipient is { } pinned && Tg.Config?.ParseAdminIds().Contains(pinned) != true)
+            return SafetyDenied("telegram-admin-changed", "The administrator changed. Request delivery again.");
         try
         {
-            await gw.SendFormattedTextToAdminAsync(text, GetLong(arguments, "chat_id"), parseMode, ct)
+            await gw.SendFormattedTextToAdminAsync(text, recipient, parseMode, ct)
                 .ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             return Fail("telegram-send-failed", "Telegram send failed: " + ex.Message);
         }
-        return Sent(gw, GetLong(arguments, "chat_id"));
+        return Sent(gw, recipient);
     }
 
     /// <summary>Учёт отправки: вернуть ПРЕДЫДУЩЕЕ число сообщений в рамках ключа
@@ -330,9 +340,11 @@ public sealed class TelegramSendPhotoTool : TelegramToolBase
         : base("telegram.send_photo", "telegram_send_photo",
             "Отправить изображение в Telegram-чат администратора: файл по file_path "
             + "(png/jpg/jpeg/webp/bmp внутри file roots) ИЛИ свежий скриншот экрана "
-            + "(capture_screen=true — не требует file_path). Подпись caption — Markdown.",
+            + "(capture_screen=true). Для снимка браузера передай capture_id из результата browser_screenshot. Для последнего снимка можно передать browser_capture=true. Не ищи снимки в Pictures и не запускай shell. Подпись caption — Markdown.",
             Schema(new JsonObject
             {
+                ["browser_capture"] = Prop("boolean", "Send the latest browser_screenshot from this request; no file_path or desktop capture."),
+                ["capture_id"] = Prop("string", "Exact capture_id returned by browser_screenshot in this task. Use this for albums and earlier captures."),
                 ["file_path"] = Prop("string", "Путь к файлу изображения (внутри file roots). "
                     + "Не нужен при capture_screen=true."),
                 ["capture_screen"] = Prop("boolean", "Снять и отправить скриншот экрана сейчас "
@@ -350,10 +362,28 @@ public sealed class TelegramSendPhotoTool : TelegramToolBase
         if (PreflightResult() is { } deny)
             return deny;
         var gw = Tg.Gateway!;
-        var chatId = GetLong(arguments, "chat_id");
+        var chatId = context.PrivateTelegramRecipient ?? GetLong(arguments, "chat_id");
+        if (context.PrivateTelegramRecipient is { } recipient && Tg.Config?.ParseAdminIds().Contains(recipient) != true)
+            return SafetyDenied("telegram-admin-changed", "The administrator changed. Request delivery again.");
         var caption = GetString(arguments, "caption");
 
         string path;
+        var captureReceipt = context.TurnState?.ResolveCapture(arguments);
+        if (context.PrivateTelegramRecipient.HasValue && captureReceipt == null)
+            return SafetyDenied("capture-expired", "Take a new browser screenshot before sending the photo.");
+        if (captureReceipt != null || GetBool(arguments, "browser_capture") || arguments.TryGetProperty("capture_id", out _))
+        {
+            if (captureReceipt == null || GetBool(arguments, "capture_screen"))
+                return InvalidArgs("Take a browser_screenshot in this request first. Do not mix screenshot sources.");
+            var temp = Path.Combine(Path.GetTempPath(), $"buddy-capture-{Guid.NewGuid():N}.png");
+            try
+            {
+                await File.WriteAllBytesAsync(temp, captureReceipt.Png, ct).ConfigureAwait(false);
+                await gw.SendMediaToAdminAsync(TelegramMediaKind.Photo, temp, caption, chatId, ct: ct).ConfigureAwait(false);
+                return Sent(gw, chatId, Path.GetFileName(captureReceipt.Path));
+            }
+            finally { File.Delete(temp); }
+        }
         if (GetBool(arguments, "capture_screen"))
         {
             var capture = Tg.CaptureScreen;
@@ -370,8 +400,11 @@ public sealed class TelegramSendPhotoTool : TelegramToolBase
         }
         else
         {
-            if (!TryResolveFile(arguments, out path, out var fileErr))
-                return fileErr!;
+            var (resolved, fileErr) = await TryResolveFileAsync(arguments, context, ct)
+                .ConfigureAwait(false);
+            if (fileErr != null)
+                return fileErr;
+            path = resolved!;
             if (!PhotoExts.Contains(Path.GetExtension(path)))
                 return InvalidArgs("file_path is not a supported image "
                     + "(png/jpg/jpeg/webp/bmp): " + Path.GetFileName(path)
@@ -411,14 +444,16 @@ public abstract class TelegramSendFileToolBase : TelegramToolBase
     {
         if (PreflightResult() is { } deny)
             return deny;
-        if (!TryResolveFile(arguments, out var path, out var fileErr))
-            return fileErr!;
+        var (path, fileErr) = await TryResolveFileAsync(arguments, context, ct)
+            .ConfigureAwait(false);
+        if (fileErr != null)
+            return fileErr;
         var (title, performer, streaming) = ReadMediaArgs(arguments);
         var gw = Tg.Gateway!;
         var chatId = GetLong(arguments, "chat_id");
         try
         {
-            await gw.SendMediaToAdminAsync(Kind, path, GetString(arguments, "caption"),
+            await gw.SendMediaToAdminAsync(Kind, path!, GetString(arguments, "caption"),
                 chatId, title, performer, streaming, ct).ConfigureAwait(false);
         }
         catch (Exception ex)

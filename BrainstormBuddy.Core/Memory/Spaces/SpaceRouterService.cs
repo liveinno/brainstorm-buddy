@@ -123,6 +123,13 @@ public sealed class SpaceRouterService
         string spaceRoutingMode = "auto",
         CancellationToken ct = default)
     {
+        // Канальная метка ручного вопроса («[secret] привет») не несёт темы —
+        // снимаем её ДО классификации: иначе слово «secret» делает служебное
+        // приветствие «содержательным» и слой 0 его пропускает. Снимаем ТОЛЬКО
+        // известную метку в начале — «[screen] …», «как дела у Анны?» и прочий
+        // контент проходят без усечения.
+        userUtterance = StripChannelLabel(userUtterance);
+
         // ---------------- Слой 0 (0 мс) ----------------
         if (IsMetaUtterance(userUtterance))
             return SpaceRouteResult.StayResult(0, "meta-utterance");
@@ -225,7 +232,7 @@ public sealed class SpaceRouterService
         MemoryProject targetSpace, MemoryProject? wrongSpace, string userUtterance)
     {
         ArgumentNullException.ThrowIfNull(targetSpace);
-        var keywords = SpaceTextScoring.ExtractLearnedKeywords(userUtterance);
+        var keywords = SpaceTextScoring.ExtractLearnedKeywords(StripChannelLabel(userUtterance));
         if (keywords.Count == 0) return;
 
         var targetRules = SpaceTextScoring.ParseRules(targetSpace.AutoMatchRulesJson);
@@ -256,11 +263,28 @@ public sealed class SpaceRouterService
             LogCategory);
     }
 
+    /// <summary>Снимает известную канальную метку в начале реплики («[secret] …»)
+    /// — только для классификации/обучения; сама реплика в истории хранит метку.
+    /// Неизвестные метки и текст внутри не трогаем.</summary>
+    private static string StripChannelLabel(string? text)
+    {
+        var s = text ?? "";
+        // Метки могут идти цепочкой/с пробелами — снимаем в цикле.
+        for (var i = 0; i < 4; i++)
+        {
+            var t = s.TrimStart();
+            if (!t.StartsWith("[secret]", StringComparison.OrdinalIgnoreCase))
+                return t;
+            s = t[8..];
+        }
+        return s.TrimStart();
+    }
+
     /// <summary>Слой 0: короткая служебная/мета-реплика — не несёт темы.</summary>
     internal static bool IsMetaUtterance(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return true;
-        var normalized = QueryText.NormalizeForPhrase(text);
+        var normalized = QueryText.NormalizeForPhrase(QueryText.StripServiceMarkers(text));
         if (normalized.Length == 0) return true;
         // <4 содержательных символов («ок», «да», «hi») — не тема.
         if (normalized.Replace(" ", "").Length < 4) return true;

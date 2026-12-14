@@ -29,7 +29,7 @@ namespace BrainstormBuddy;
 /// VoiceSessionController.PushExternalTurnContextAsync (дедуп там же,
 /// WasOriginatedByVoice).
 /// </summary>
-public partial class App : IVoiceMainLlmHost
+public partial class App : IVoiceMainLlmHost, IVoiceMainGoalHost
 {
     private VoiceWindow? _voiceWindow;
     private VoiceSessionController? _voiceSession;
@@ -74,6 +74,7 @@ public partial class App : IVoiceMainLlmHost
         Volatile.Write(ref _voiceSessionDesired, desiredOn ? 1 : 0);
         if (!desiredOn)
         {
+            if (Dispatcher.CheckAccess()) _voiceWindow?.ClearParticlePresentation();
             // Stop-интент действует в момент постановки в очередь, а не когда
             // stop-шаг дошёл до исполнения: летящий StartAsync держит
             // lifecycle-гейт на весь handshake и сериализованный StopAsync
@@ -260,10 +261,12 @@ public partial class App : IVoiceMainLlmHost
         Config.Voice.TransportMode, Config.Voice.BaseUrl, Config.Voice.Protocol,
         Config.Voice.VoiceApiKey, Config.Voice.Model, Config.Voice.VoiceName,
         Config.Voice.ContextBudgetTokens,
+        Config.Voice.ParticleMode,
         SystemInstructions = Config.Voice.ResolveEffectiveSystemInstructions(),
         Config.Voice.LoadStartupMemory,
         Config.Voice.StartupMemoryFactsCount,
         Config.Voice.StartupRecentMeetingsCount,
+        ThreadFactReadEnabled, Config.Memory.MeetingSearchEnabled,
         Config.Voice.MicDeviceId, Config.Voice.ListenMode,
         Config.Voice.LoopbackGateEnabled, Config.Voice.LoopbackGateTailMs,
         Config.Voice.BargeInEnabled, Config.Voice.BargeInRmsThreshold,
@@ -456,8 +459,23 @@ public partial class App : IVoiceMainLlmHost
             // инструменты через BuddyVoiceToolAdapter, вызов идёт общим gate.
             EnsureBuddyToolInfra();
             var tools = new VoiceToolRegistry(Logger, _toolCatalog, _toolDispatcher);
-            tools.Register(new DelegateToMainLlmTool(_voiceBrain));
+            tools.Register(new DelegateToMainLlmTool(_voiceBrain, AttachOmniClarificationAsync));
             tools.Register(new PeekMeetingStateTool(_voiceBrain));
+            tools.Register(new CancelDelegatedTaskTool(_voiceBrain));
+            // Цель основного чата: голос только читает статус и просит отмену —
+            // жизненным циклом владеет App.ThreadGoal (реализация ниже,
+            // partial-члены IsThreadGoalRunning/InterruptOwnerGoalAsync).
+            tools.Register(new MainGoalStatusTool(this));
+            tools.Register(new MainGoalCancelTool(this));
+            // BB-2.63: ПРЯМОЕ чтение memory.db для Omni (минуя recall-ранкер —
+            // стор читается лениво в момент вызова): «нет доступа к памяти»
+            // больше не ответ. Идёт через общий gate (IBuddyTool-фасад,
+            // MemoryMeetings); видимость — ThreadFactReadEnabled + изоляция сфер.
+            tools.Register(new VoiceMemoryLookupTool(
+                () => MemoryStore,
+                () => ThreadFactReadEnabled,
+                () => ActiveSpaceProjectId));
+            _toolCatalog?.Register(new VoiceShowWordsTool(ShowVoiceParticleRequestAsync));
 
             _voiceSession = new VoiceSessionController(
                 getConfig: () => Config.Voice,
@@ -482,10 +500,20 @@ public partial class App : IVoiceMainLlmHost
                 // BB-079: карточка approval в оверлее для AskEach-политик,
                 // пользовательские голосовые команды и capability-блок промпта.
                 approvalHandler: RequestBuddyApprovalAsync,
+                fileConsentHandler: RequestFileConsentAsync,
+                activeSpacePolicy: () =>
+                {
+                    var space = ActiveSpaceProject();
+                    var generation = MeetingJournal?.ThreadGeneration;
+                    return (space?.Id, space?.ToolAllowlistJson, WorkspaceForThread(space, BoundJournalId),
+                        () => !_shuttingDown && generation == MeetingJournal?.ThreadGeneration && space?.Id == ActiveSpaceProjectId);
+                },
                 getVoiceCommands: () => Config.BuddyTools.VoiceCommands,
+                corePromptProvider: () => BuiltinPrompts.EffectiveCorePrompt(Config.Advanced),
+                toolsPromptAddendumProvider: () => Config.Advanced.ToolsPromptAddendum,
                 capabilityPromptProvider: () => _toolCatalog == null || _toolPolicyProvider == null
                     ? null
-                    : BuildActiveSpacePromptContext() + "\n" + BrainstormBuddy.Memory.Extraction.MemoryPrompts.MetadataRules + "\n" + BuddyCapabilityPromptBuilder.Build(
+                    : BuildActiveSpacePromptContext(includeThread: ThreadFactReadEnabled) + "\n" + BrainstormBuddy.Memory.Extraction.MemoryPrompts.MetadataRules + "\n" + BuddyCapabilityPromptBuilder.Build(
                         _toolCatalog, _toolPolicyProvider, BuddyToolActor.Voice,
                         BuddyToolScope.Full, compact: true,
                         runtimeHint: (_browserClient as IBrowserRelayDiagnostics)?.ExtensionHint),
@@ -494,19 +522,24 @@ public partial class App : IVoiceMainLlmHost
                 // «нет доступа»/спам desktop_open_folder.
                 declaredCapabilityPromptProvider: declared => _toolCatalog == null || _toolPolicyProvider == null
                     ? null
-                    : BuildActiveSpacePromptContext() + "\n" + BrainstormBuddy.Memory.Extraction.MemoryPrompts.MetadataRules + "\n" + BuddyCapabilityPromptBuilder.Build(
+                    : BuildActiveSpacePromptContext(includeThread: ThreadFactReadEnabled) + "\n" + BrainstormBuddy.Memory.Extraction.MemoryPrompts.MetadataRules + "\n" + BuddyCapabilityPromptBuilder.Build(
                         _toolCatalog, _toolPolicyProvider, BuddyToolActor.Voice,
                         BuddyToolScope.Full, compact: true,
                         runtimeHint: (_browserClient as IBrowserRelayDiagnostics)?.ExtensionHint,
                         declaredToolNames: declared.Select(t => t.Name).ToHashSet(StringComparer.Ordinal)),
-                // BB-083: свежие реплики основного чата для стартового блока —
+                // BB-2.63: свежие реплики основного чата для стартового блока —
                 // Omni после открытия видит, о чём только что говорили с Main LLM.
+                // Источник — ПОЛНЫЙ архив текущей встречи (_meetingContext):
+                // legacy-история trim'ится и после compaction Omni видел
+                // «пустой» разговор. Архив изолирован по треду — чужие чаты сюда
+                // не попадают. Берём с запасом ×2: строки, не влезшие в бюджет,
+                // Build пропускает.
                 getRecentChatTurns: () =>
                 {
-                    lock (_historyLock)
-                        return _conversationHistory
-                            .TakeLast(VoiceRecentChatContext.MaxTurns * 2)
-                            .ToList();
+                    // Текущий чат ≠ сохранённые факты: живой тред читается
+                    // всегда (standalone chat_read_messages тоже безусловен) —
+                    // иначе Omni открывался «в вакууме» при выключенной памяти.
+                    return RecentMainChatTurns(VoiceRecentChatContext.MaxTurns * 2);
                 });
 
             _voiceSession.LiveSubtitleUpdated += OnVoiceLiveSubtitle;
@@ -515,6 +548,14 @@ public partial class App : IVoiceMainLlmHost
             _voiceSession.TransportStateChanged += OnVoiceTransportState;
             _voiceSession.DiagnosticReceived += OnVoiceDiagnostic;
             _voiceSession.BargeInObserved += OnVoiceBargeIn;
+            // «Выключись» — детерминированный стоп: контроллер распознал фразу
+            // на финальной user-реплике БЕЗ LLM; здесь — полный stop сессии и
+            // закрытие головы через серийную очередь (как кнопка «Завершить»).
+            _voiceSession.SessionStopRequested += () =>
+            {
+                Logger.Info("Voice stop command recognized — stopping session and closing face", "Voice");
+                _ = EnqueueVoiceToggle(StopVoiceSessionUiAsync, desiredOn: false);
+            };
             _voiceSession.UsageUpdated += OnVoiceUsage;
             _voiceSession.ReconnectProgressChanged += OnVoiceReconnectProgress;
             _voiceSession.AudioCaptureActiveChanged += (active, ticks) =>
@@ -522,6 +563,23 @@ public partial class App : IVoiceMainLlmHost
 
             return _voiceSession;
         }
+    }
+
+    private void RegisterVoiceCaptionStyleTool(IBuddyToolCatalog catalog) =>
+        catalog.Register(new VoiceSetCaptionStyleTool(
+            () => Volatile.Read(ref _voiceSessionDesired) == 1
+                && Volatile.Read(ref _voiceSession)?.CanSetParticleCaptionStyle == true,
+            (style, ct) => Volatile.Read(ref _voiceSessionDesired) == 1
+                && Volatile.Read(ref _voiceSession)?.TrySetParticleCaptionStyle(style, ct) == true));
+
+    private Task<bool> ShowVoiceParticleRequestAsync(VoiceParticlePhraseRequest request, CancellationToken ct)
+    {
+        var epoch = Volatile.Read(ref _voiceUiEpoch);
+        return Dispatcher.InvokeAsync(() =>
+            epoch == Volatile.Read(ref _voiceUiEpoch) && Volatile.Read(ref _voiceSessionDesired) != 0
+            && _voiceSession?.IsActive == true && _voiceWindow is { IsVisible: true } w
+            && w.WindowState != WindowState.Minimized && w.ShowParticlePhrase(request.Text, request.Style),
+            DispatcherPriority.Normal, ct).Task;
     }
 
     /// <summary>Подписывает гейт воспроизведения voice-пайплайна на дедуп-гейт:
@@ -554,7 +612,8 @@ public partial class App : IVoiceMainLlmHost
             }
             return new VoiceStartupMemoryPackBuilder(
                 store, () => host.Config.Voice, host.Logger,
-                getActiveProjectId: () => host.Config.Memory.ActiveProjectId).Build(excludeCurrentMeetingId);
+                getActiveProjectId: () => host.ActiveSpaceProjectId).Build(excludeCurrentMeetingId,
+                    readThreadFacts: host.ThreadFactReadEnabled, readMeetings: host.Config.Memory.MeetingSearchEnabled);
         }
     }
 
@@ -567,12 +626,14 @@ public partial class App : IVoiceMainLlmHost
     {
         try
         {
+            if (!Config.Voice.LoadStartupMemory || !Config.Memory.MeetingSearchEnabled) return null;
             var worker = _memoryWorker;
             if (worker != null)
                 await worker.WaitForPendingJobsAsync(timeout, ct).ConfigureAwait(false);
+            if (!Config.Voice.LoadStartupMemory || !Config.Memory.MeetingSearchEnabled) return null;
             var store = MemoryStore;
             var m = store?.GetMeeting(meetingId);
-            if (m == null) return null;
+            if (m == null || m.ProjectId != ActiveSpaceProjectId || m.Id == _currentMemoryMeetingId) return null;
             return new VoiceStartupMeetingEntry(m.Id, m.StartedAtUtc, m.Title, m.Summary);
         }
         catch (OperationCanceledException) { return null; }
@@ -728,6 +789,83 @@ public partial class App : IVoiceMainLlmHost
         }
     }
 
+    /// <summary>Зеркало <see cref="TryHandleVoiceLaunchCommand"/>: детерминированная
+    /// команда «выключить Omni» из ФИНАЛЬНОЙ реплики основного mic-STT. Реплика в
+    /// LLM не уходит — пузырь получает конкретный исход. Двусмысленные фразы
+    /// («выключить» без цели) при живой сессии тоже гасят Omni; без сессии — просто
+    /// съедаются с пояснением: они НЕ должны доезжать до tool-loop, где модель
+    /// принимала их за просьбу встать на паузу и дёргала capture_pause (инцидент:
+    /// mic STT дал «Выключить» → req-20 → capture_pause). Хвост финальной
+    /// транскрипции, дошедший уже после остановки Omni, накрывается веткой
+    /// «сессия не жива» — он тоже не доезжает до LLM.
+    /// true → команда распознана и обработана; false → обычная реплика.</summary>
+    private bool TryHandleVoiceStopCommand(string text, QaPair? pair)
+    {
+        // Тот же канальный гейт, что у запуска: пауза записи/выключенный
+        // микрофон → не команда (тест-инъекция/хвост буфера), обычный путь.
+        if (IsPaused || Config.Ui.MicMuted || !Config.Audio.CaptureMic) return false;
+        var intent = VoiceSessionStopCommand.ClassifyStopIntent(text);
+        if (intent == VoiceStopIntent.None) return false;
+
+        var session = _voiceSession;
+        var desiredOn = Volatile.Read(ref _voiceSessionDesired) == 1;
+        var live = desiredOn
+            && (session?.IsActive == true || Volatile.Read(ref _voiceStartPending) > 0);
+        if (live)
+        {
+            // Живой путь как у нижней кнопки и SessionStopRequested: сериализованный
+            // stop-шаг в общей toggle-очереди (захват встречи он не трогает —
+            // выключается только сессия Omni). Итог домаршалится в пузырь.
+            Logger.Info("Voice stop command recognized from main mic STT — enqueueing session stop", "Voice");
+            ReportVoiceLaunchResult(pair, TT("L_VoiceStop_Stopping", "Выключаю голосовой режим…"), failed: false);
+            var stopTask = EnqueueVoiceToggle(StopVoiceSessionUiAsync, desiredOn: false);
+            _ = stopTask.ContinueWith(
+                t => ReportVoiceStopOutcome(pair, t),
+                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            return true;
+        }
+
+        // Сессия не жива: либо не запускалась, либо уже остановлена — тогда это
+        // хвост финальной транскрипции той же команды (или повтор «выключить»).
+        // Гасить нечего, но и в LLM фразу не отпускаем: двусмысленное
+        // «выключить» не должно ставить запись встречи на паузу.
+        var message = intent == VoiceStopIntent.Explicit
+            ? TT("L_VoiceStop_AlreadyOff", "Голосовой режим уже выключен")
+            : TT("L_VoiceStop_Clarify", "Что выключить? Скажите «выключи омни» — голосовой режим, «пауза встречи» — паузу записи, «выключи микрофон» — микрофон");
+        ReportVoiceLaunchResult(pair, message, failed: false);
+        Logger.Info($"Voice stop phrase with no live session swallowed (intent={intent})", "Voice");
+        return true;
+    }
+
+    /// <summary>Итог сериализованного stop-шага в пузырь команды: сессия
+    /// погашена / намерение отменено новым start / ещё жива (стейл итог не
+    /// перекрывает фейл — StopAsync сам логирует ошибку).</summary>
+    private void ReportVoiceStopOutcome(QaPair? pair, Task stopTask)
+    {
+        try
+        {
+            var session = _voiceSession;
+            if (session == null || !session.IsActive)
+            {
+                ReportVoiceLaunchResult(pair, TT("L_VoiceStop_Stopped", "Голосовой режим выключен"), failed: false);
+                return;
+            }
+            if (Volatile.Read(ref _voiceSessionDesired) == 1)
+            {
+                ReportVoiceLaunchResult(pair, TT("L_VoiceStop_Cancelled", "Выключение отменено"), failed: false);
+                return;
+            }
+            if (stopTask.IsFaulted)
+                Logger.Warn($"Voice stop step faulted: {stopTask.Exception?.GetBaseException().Message}", "Voice");
+            ReportVoiceLaunchResult(pair, TT("L_VoiceStop_StillActive", "Голосовой режим ещё активен — повторите «выключи омни»"), failed: false);
+        }
+        catch (Exception ex)
+        {
+            Logger.Debug($"Voice stop outcome report failed: {ex.Message}", "Voice");
+        }
+    }
+
     /// <summary>Подстановка исхода команды в пузырь + та же строка в караоке
     /// и журнал встречи (как у обычного ответа — команда видна на ленте).</summary>
     private void ReportVoiceLaunchResult(QaPair? pair, string status, bool failed)
@@ -823,6 +961,10 @@ public partial class App : IVoiceMainLlmHost
         _voiceWindow ??= CreateVoiceWindow();
         _voiceWindow.ApplyConfig(Config.Voice);
         _voiceWindow.ApplyFaceTheme(Config.Voice.FaceTheme);
+        // Первый показ окна — сразу pet-режим (только 3D-голова; двойной клик
+        // по голове разворачивает). Разовый вызов до Show(): геометрия
+        // развёрнутого состояния уже применена из конфига — не 0×0.
+        _voiceWindow.EnterPetModeInitially();
         if (!_voiceWindow.IsVisible) _voiceWindow.Show();
         // Свёрнутое (minimize) окно возвращаем в Normal — иначе Show/Activate
         // оставили бы его на панели свёрнутых borderless-окон.
@@ -957,7 +1099,11 @@ public partial class App : IVoiceMainLlmHost
             s.ListenMode = mode;
             _voiceWindow?.SetListenMode(s.ListenMode);
         };
-        w.InterruptRequested += () => EnsureVoiceController().RequestInterrupt();
+        w.InterruptRequested += () =>
+        {
+            EnsureVoiceController().RequestInterrupt();
+            w.ProjectParticleCaption(null);
+        };
         w.OpenVoiceSettingsRequested += () => OpenSettingsAndHighlight("voice");
         w.ReconnectRequested += () =>
         {
@@ -1044,43 +1190,37 @@ public partial class App : IVoiceMainLlmHost
         // рот «жевал» в тишине до следующего транспортного события.
         s.RefreshVisualState();
         w.SetLevels(s.CurrentInputLevel, s.CurrentOutputLevel);
+        if (w.IsVisible && w.WindowState != WindowState.Minimized)
+            w.ProjectParticleCaption(Volatile.Read(ref _voiceSessionDesired) == 1 ? s.CurrentParticleCaption() : null);
         w.SetBackgroundJobs(_voiceBrain?.ActiveJobCount ?? 0);
     }
 
-    /// <summary>Кольцо-статус кнопки голосового режима в нижней панели оверлея:
-    /// зелёное = сессия жива (Ready/Listening/Thinking/Speaking), золотое =
-    /// подключение, красное = Faulted, без кольца = выкл. Та же техника, что у
-    /// соседних state-кнопок (кольцо по рамке «Bd» шаблона в OverlayWindow);
-    /// дублируем локально — метод там приватный, а состояние транспорта
-    /// известно только здесь.</summary>
+    /// <summary>Индикатор кнопки голосового режима в нижней панели оверлея —
+    /// общее правило toggle: зелёное кольцо = сессия жива (Ready/Listening/
+    /// Thinking/Speaking), золотое = частичное (подключение, «слушает в фоне»
+    /// при спрятанном окне), красное = Faulted, оранжевое + перечёркивание =
+    /// выкл. Приводим через OverlayWindow.ApplyToggleIndicator (общий хелпер
+    /// всех нижних тумблеров — кольцо «Bd» + линия «Strike» шаблона).</summary>
     private void UpdateOverlayVoiceButton(VoiceTransportState state)
     {
-        var btn = _overlay?.VoiceButton;
-        if (btn == null) return;
-        // Окно спрятано/свёрнуто при живой сессии — жёлтое кольцо «слушает в
-        // фоне» и подсказка, что клик вернёт окно (а не остановит сессию).
+        var overlay = _overlay;
+        var btn = overlay?.VoiceButton;
+        if (overlay == null || btn == null) return;
+        // Окно спрятано/свёрнуто при живой сессии — частичное состояние
+        // «слушает в фоне» и подсказка, что клик вернёт окно (не остановит).
         var away = IsVoiceWindowAway() && _voiceSession?.IsActive == true;
-        var brushKey = away ? "WarnBrush" : state switch
+        var visual = away ? OverlayWindow.ToggleIndicatorVisual.Partial : state switch
         {
-            VoiceTransportState.Faulted => "ErrorBrush",
-            VoiceTransportState.Connecting => "WarnBrush",
+            VoiceTransportState.Faulted => OverlayWindow.ToggleIndicatorVisual.Faulted,
+            VoiceTransportState.Connecting => OverlayWindow.ToggleIndicatorVisual.Partial,
             VoiceTransportState.Ready or VoiceTransportState.Listening
-                or VoiceTransportState.Thinking or VoiceTransportState.Speaking => "SuccessBrush",
-            _ => null,
+                or VoiceTransportState.Thinking or VoiceTransportState.Speaking => OverlayWindow.ToggleIndicatorVisual.On,
+            _ => OverlayWindow.ToggleIndicatorVisual.Off,
         };
-        if (btn.Template?.FindName("Bd", btn) is not Border bd) return;
-        if (brushKey == null)
-        {
-            bd.ClearValue(Border.BorderBrushProperty);
-            bd.ClearValue(Border.BorderThicknessProperty);
-        }
-        else
-        {
-            bd.SetResourceReference(Border.BorderBrushProperty, brushKey);
-            bd.BorderThickness = new Thickness(0.75);
-        }
+        overlay.ApplyToggleIndicator(btn, visual);
         btn.SetResourceReference(ToolTipService.ToolTipProperty,
-            away ? "L_Voice_ShowWindowTip" : "L_TT_Voice");
+            away ? "L_Voice_ShowWindowTip"
+                 : visual == OverlayWindow.ToggleIndicatorVisual.Off ? "L_Ovl_VoiceOffTip" : "L_TT_Voice");
     }
 
     /// <summary>Трей-балун при скрытии окна Omni при живой сессии: Omni
@@ -1150,7 +1290,7 @@ public partial class App : IVoiceMainLlmHost
         var text = evt.Text.Trim();
         _ = Dispatcher.InvokeAsync(() =>
         {
-            _overlay?.AddSendingItem($"{label} {text}", 0, DateTime.Now, null, null, 0, transcriptOnly: true);
+            _overlay?.AddSendingItem($"{label} {text}", 0, DateTime.Now, null, null, 0, transcriptOnly: true, omniMirror: true);
             _karaoke?.PushLine(role, $"{label} {text}");
         });
     }
@@ -1209,6 +1349,7 @@ public partial class App : IVoiceMainLlmHost
             if (state == VoiceTransportState.Faulted)
             {
                 if (!showUi) return;
+                w.ClearParticlePresentation();
                 var msg = LocalizeVoiceError("server", _voiceSession?.LastDiagnosticMessage)
                     ?? TT("L_Voice_ConnectionLost", "Соединение голосового канала потеряно");
                 w.ShowError(msg);
@@ -1559,18 +1700,19 @@ public partial class App : IVoiceMainLlmHost
     public VoiceMeetingSnapshot GetMeetingSnapshot(int maxRecentTurns = 8)
     {
         var turns = new List<string>();
-        lock (_historyLock)
+        // Текущий чат — живой разговорный контекст (как chat_read_messages:
+        // читается безусловно), это НЕ чтение сохранённых фактов памяти —
+        // ThreadFactReadEnabled сюда не применяем (BB-2.63 decoupling).
+        foreach (var m in RecentMainChatTurns(Math.Max(1, maxRecentTurns)))
         {
-            foreach (var m in _conversationHistory.TakeLast(Math.Max(1, maxRecentTurns)))
-            {
-                var text = m.Content ?? "";
-                if (text.Length > 240) text = text[..240] + "…";
-                turns.Add($"{m.Role}: {text}");
-            }
+            var text = m.Content ?? "";
+            if (text.Length > 240) text = text[..240] + "…";
+            turns.Add($"{m.Role}: {text}");
         }
 
-        var meetingId = MeetingJournal?.CurrentId;
-        var memId = _currentMemoryMeetingId;
+        var readMeetings = Config.Memory.MeetingSearchEnabled;
+        var meetingId = readMeetings ? MeetingJournal?.CurrentId : null;
+        var memId = readMeetings ? _currentMemoryMeetingId : null;
         var title = "Текущая встреча";
         if (memId != null)
         {
@@ -1609,7 +1751,44 @@ public partial class App : IVoiceMainLlmHost
             AttachedDocuments: docs,
             EnabledMcpServers: mcp,
             MainLlmBusy: (_overlay?.PendingRequests.Count ?? 0) > 0,
-            ActiveBackgroundJobs: _voiceBrain?.ActiveJobCount ?? 0);
+            ActiveBackgroundJobs: _voiceBrain?.ActiveJobCount ?? 0,
+            ActiveDelegatedJobs: _voiceBrain?.ActiveJobs);
+    }
+
+    /// <summary>
+    /// Последние N реплик ОСНОВНОГО чата текущей встречи в хронологии
+    /// (BB-2.63). Источник — полный архив <see cref="_meetingContext"/>: он не
+    /// урезается compaction'ом и изолирован по треду, поэтому Omni видит живой
+    /// чат целиком, а не «пустой» обрезанный хвост. Фолбэк — хвост
+    /// legacy-истории (архив пуст до первой реплики/после рестарта без журнала).
+    /// Текущий живой тред — НЕ чтение сохранённых фактов: вызывается
+    /// безусловно, ThreadFactReadEnabled сюда не применяется (BB-2.63
+    /// decoupling; гейт остался только на memory_lookup).
+    /// </summary>
+    private List<ChatMessage> RecentMainChatTurns(int maxTurns)
+    {
+        // Служебные записи журнала (метки «[Voice]», зеркала «[Omni …]»,
+        // записи цели «Цель:…»/«Goal:…») — НЕ реплики диалога: показывать их
+        // Omni как «свежую историю» провоцирует повторное исполнение старых
+        // целей/поручений (воскрешённая работа). Фильтр — общий с
+        // VoiceRecentChatContext.
+        List<ChatMessage> source;
+        var archive = _meetingContext?.ArchiveSnapshot();
+        if (archive is { Count: > 0 })
+        {
+            source = new List<ChatMessage>(archive.Count);
+            foreach (var e in archive)
+                source.Add(new ChatMessage(e.Role, e.Content ?? "", e.TimestampUnixMs));
+        }
+        else
+        {
+            lock (_historyLock)
+                source = _conversationHistory.ToList();
+        }
+        return source
+            .Where(m => !VoiceRecentChatContext.IsInternalRecord(m.Content ?? ""))
+            .TakeLast(Math.Max(1, maxTurns))
+            .ToList();
     }
 
     /// <summary>
@@ -1633,29 +1812,33 @@ public partial class App : IVoiceMainLlmHost
         // НЕ источник правды: LLM и журнал получают голый request.TaskPrompt,
         // origin/scope едут структурным gateContext.
         var question = $"[Voice] {request.TaskPrompt}";
+        // Длинная делегация вяжется к треду входа: Bound* (журнал/встреча/
+        // сфера) и gateContext держат снапшот исходного треда на всю задачу —
+        // смена открытого треда в полёте не утаскивает thread_rename,
+        // scoped-поиск и запись ответа на чужой тред. AsyncLocal живёт на
+        // этом async-потоке и течёт внутрь RunManualAskAsync и tool-вызовов.
+        using var owner = SafeBindDelegatedTurn();
+        if (owner == null || request.MeetingKey != owner.Meeting?.ToString())
+            return new VoiceDelegationCompleted(request.JobId, request.TaskPrompt, "", "",
+                request.OutputMode, Success: false, Error: "originating_thread_unavailable");
         QaPair? pair = null;
         await Dispatcher.InvokeAsync(() =>
-            pair = _overlay?.AddSendingItem(question, 0, DateTime.Now, null, null, 0));
-        // Делегированная задача юзера — тоже журнальная user-реплика с
-        // источником «omni» (иначе в истории встречи остаётся только ответ).
-        AppendJournalWithMemory("user", question, source: "omni");
+        {
+            if (owner.Viewed && !ct.IsCancellationRequested)
+                pair = _overlay?.AddSendingItem(question, 0, DateTime.Now, null, null, 0);
+        });
         if (pair == null)
         {
             return new VoiceDelegationCompleted(request.JobId, request.TaskPrompt, "", "",
-                request.OutputMode, Success: false, Error: "overlay_unavailable");
+                request.OutputMode, Success: false, Error: ct.IsCancellationRequested ? "cancelled" : "overlay_unavailable");
         }
+        AppendJournalWithMemory("user", question, source: "omni");
 
-        // Отмена от bridge (CancelAll/стоп сессии) → рвём CTS запроса оверлея.
-        using var reg = ct.Register(() =>
-        {
-            try
-            {
-                var req = _overlay?.PendingRequests.FirstOrDefault(r => r.Pair == pair);
-                req?.Cts.Cancel();
-            }
-            catch { /* запрос мог уже завершиться */ }
-        });
-
+        // Ответ после смены треда уходит в исходный журнал через
+        // AppendOwnedResult (пузырь в невидимом треде не маркируется) —
+        // текст приходит tuple'ом; без него делегация получила бы фальшивый
+        // no_answer при успешно записанном ответе.
+        string? askAnswer = null, askError = null;
         try
         {
             // BB-079: дочерний вызов единого gate — Origin=Delegation с
@@ -1671,9 +1854,9 @@ public partial class App : IVoiceMainLlmHost
                     ParentActor: BuddyToolActor.Voice,
                     JobId: request.JobId,
                     CallId: request.OriginCallId),
-                delegationScope);
-            await RunManualAskAsync(pair, request.TaskPrompt, isScreen: false, isManual: true,
-                    gateContext: gateContext)
+                delegationScope, request.TurnState);
+            (askAnswer, askError) = await RunManualAskAsync(pair, request.TaskPrompt, isScreen: false, isManual: true,
+                    gateContext: gateContext, externalCt: ct)
                 .ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -1682,14 +1865,43 @@ public partial class App : IVoiceMainLlmHost
                 request.OutputMode, Success: false, Error: ex.Message);
         }
 
-        var answered = pair.Status == QaStatus.Answered && !string.IsNullOrWhiteSpace(pair.Answer);
-        var full = answered ? pair.Answer.Trim() : "";
+        var answered = pair.Status == QaStatus.Answered && !string.IsNullOrWhiteSpace(pair.FullAnswer);
+        var full = answered ? pair.FullAnswer.Trim() : (askAnswer?.Trim() ?? "");
+        answered = full.Length > 0;
         var brief = answered
             ? Voice.Tools.VoiceSpeechSanitizer.ToSpokenBrief(full, null, request.OutputMode)
             : "";
         return new VoiceDelegationCompleted(
             request.JobId, request.TaskPrompt, full, brief, request.OutputMode,
             Success: answered,
-            Error: answered ? null : (string.IsNullOrWhiteSpace(pair.Answer) ? "no_answer" : pair.Answer));
+            Error: answered ? null : (string.IsNullOrWhiteSpace(pair.FullAnswer)
+                ? askError ?? "no_answer" : pair.FullAnswer));
+    }
+
+    /// <summary>Привязка делегированной задачи; без журнала задача не запускается.</summary>
+    private OwnedTurn? SafeBindDelegatedTurn()
+    {
+        try { return BindOwnerTurn(); }
+        catch (Exception ex)
+        {
+            Logger.Warn($"delegated turn bind failed: {ex.Message}", "Voice");
+            return null;
+        }
+    }
+
+    // ── IVoiceMainGoalHost: статус/отмена цели основного чата ─────────
+    // Жизненным циклом цели владеет App.ThreadGoal (_goalStop/_goalTask,
+    // InterruptOwnerGoalAsync); голосовой контракт только читает и просит
+    // отмену. Text/steps цели хост сюда не выносит — честный статус
+    // «бежит/нет», обогащение — за владельцем lifecycle.
+
+    public Task<VoiceMainGoalStatus> GetMainGoalStatusAsync(CancellationToken ct)
+        => Task.FromResult(new VoiceMainGoalStatus(Running: IsThreadGoalRunning));
+
+    public async Task<bool> RequestMainGoalCancelAsync(CancellationToken ct)
+    {
+        if (!IsThreadGoalRunning) return false;
+        await InterruptOwnerGoalAsync().ConfigureAwait(false);
+        return true;
     }
 }

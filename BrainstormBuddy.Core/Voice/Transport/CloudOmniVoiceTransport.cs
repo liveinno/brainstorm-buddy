@@ -21,6 +21,7 @@ internal sealed class VoiceProtocolContext
     public required Action<VoiceAudioOutputChunk> EmitAudio { get; init; }
     public required Action<VoiceTranscriptEvent> EmitTranscriptDelta { get; init; }
     public required Action<VoiceTranscriptEvent> EmitTranscriptCompleted { get; init; }
+    public Action<VoiceCaptionBoundary>? EmitCaptionBoundary { get; init; }
     public required Action<VoiceToolCallRequest> EmitToolCall { get; init; }
     public required Action<VoiceUsageReport> EmitUsage { get; init; }
     public required Action<VoiceDiagnosticEvent> EmitDiagnostic { get; init; }
@@ -149,7 +150,7 @@ internal static class VoicePcm16
 /// Все исходящие кадры сериализуются через <see cref="SemaphoreSlim"/>,
 /// состояние и события соответствуют <see cref="IVoiceTransport"/>.
 /// </summary>
-public sealed class CloudOmniVoiceTransport : IVoiceTransport, IVoiceDisconnectDiagnostics
+public sealed class CloudOmniVoiceTransport : IVoiceTransport, IVoiceDisconnectDiagnostics, IVoiceCaptionBoundaries
 {
     private readonly LoggingService? _logger;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
@@ -226,6 +227,7 @@ public sealed class CloudOmniVoiceTransport : IVoiceTransport, IVoiceDisconnectD
     public event Action<VoiceAudioOutputChunk>? AudioOutputReceived;
     public event Action<VoiceTranscriptEvent>? TranscriptDelta;
     public event Action<VoiceTranscriptEvent>? TranscriptCompleted;
+    public event Action<VoiceCaptionBoundary>? CaptionBoundary;
     public event Action<VoiceToolCallRequest>? ToolCallRequested;
     public event Action<VoiceUsageReport>? UsageReported;
     public event Action<VoiceDiagnosticEvent>? DiagnosticReceived;
@@ -842,6 +844,7 @@ public sealed class CloudOmniVoiceTransport : IVoiceTransport, IVoiceDisconnectD
         EmitAudio = chunk => AudioOutputReceived?.Invoke(chunk),
         EmitTranscriptDelta = e => TranscriptDelta?.Invoke(e),
         EmitTranscriptCompleted = e => TranscriptCompleted?.Invoke(e),
+        EmitCaptionBoundary = e => CaptionBoundary?.Invoke(e),
         EmitToolCall = r => ToolCallRequested?.Invoke(r),
         EmitUsage = r => UsageReported?.Invoke(r),
         EmitDiagnostic = d => DiagnosticReceived?.Invoke(d),

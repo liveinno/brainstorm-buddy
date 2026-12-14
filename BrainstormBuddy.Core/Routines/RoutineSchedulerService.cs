@@ -25,6 +25,8 @@ public sealed class RoutineSchedulerService : IDisposable
     private readonly SemaphoreSlim _tickGate = new(1, 1);
     private readonly object _intervalGate = new();
     private readonly Dictionary<long, DateTime> _intervalNextUtc = new();
+    private readonly object _runGatesLock = new();
+    private readonly Dictionary<long, SemaphoreSlim> _runGates = new();
     private readonly CancellationTokenSource _shutdown = new();
     private Task? _loop;
     private bool _disposed;
@@ -44,15 +46,18 @@ public sealed class RoutineSchedulerService : IDisposable
     /// учётом <c>MaxSteps</c>/<c>SpaceId</c>/<c>AllowedToolsJson</c>). null →
     /// Custom-рутины завершаются статусом error «runner не настроен».
     /// </summary>
-    public Func<ScheduledRoutine, CancellationToken, Task<string>>? IsolatedRunner { get; set; }
+    public Func<ScheduledRoutine, RoutineRunContext, CancellationToken, Task<string>>? IsolatedRunner { get; set; }
 
+    /// <summary>Read the shared search ledger for the same root used by IsolatedRunner.</summary>
+    public Func<RoutineRunContext, RoutinePaidSearchUsage>? ReadPaidSearchUsage { get; set; }
     /// <summary>
-    /// Доставка результата: (название рутины, текст, канал, spaceId, ct).
-    /// Внутри делегат сам раскладывает Buddy/Telegram по <see cref="RoutineDeliveryChannel"/>.
-    /// Ошибка доставки логируется, но НЕ переводит запуск в error — результат
-    /// уже сохранён в тред и память.
+    /// Доставка результата: (название рутины, текст, канал, spaceId, runContext, ct).
+    /// Внутри делегат сам раскладывает Buddy/Telegram по <see cref="RoutineDeliveryChannel"/>
+    /// и фиксирует исход по каналам через <see cref="RoutineRunContext.RecordDelivery"/>
+    /// ("ok"/"failed"/"off"). «failed» по запрошенному каналу переводит прогон
+    /// в error; dedup «reported once» гейтится ВСЕМИ запрошенными каналами.
     /// </summary>
-    public Func<string, string, RoutineDeliveryChannel, long?, CancellationToken, Task>? Deliver { get; set; }
+    public Func<string, string, RoutineDeliveryChannel, long?, RoutineRunContext, CancellationToken, Task>? Deliver { get; set; }
 
     /// <summary>Событие по завершении любого запуска (UI «Расписания», логи).</summary>
     public event EventHandler<RoutineRunCompletedEventArgs>? RoutineRunCompleted;
@@ -60,14 +65,6 @@ public sealed class RoutineSchedulerService : IDisposable
     /// <summary>Маркер «новых элементов нет» (экран 08): рутина возвращает его
     /// отдельной строкой — прогон журналируется «skipped», отправка пропускается.</summary>
     public const string NoNewItemsMarker = "NO_NEW_ITEMS";
-
-    /// <summary>
-    /// Элементы, которые ТЕКУЩИЙ прогон реально отправил (кандидат на запись в
-    /// routine_seen_items). Исполнитель (IsolatedRunner/тест) складывает сюда
-    /// <see cref="RoutineSeenItem"/>; планировщик сбрасывает список в начале
-    /// прогона и фиксирует его через MarkItemsSeenAsync после успешной доставки.
-    /// </summary>
-    internal static List<RoutineSeenItem> SentItems { get; } = new();
 
     public RoutineSchedulerService(RoutineStore routines, IMemoryStore memory,
         LoggingService? log = null, Func<DateTime>? localClock = null)
@@ -222,19 +219,56 @@ public sealed class RoutineSchedulerService : IDisposable
     /// Кнопка «Запустить сейчас»: manual-запуск с уникальным идемпотентным
     /// ключом — разрешён даже после успешного scheduled-запуска в эти сутки.
     /// </summary>
-    public async Task<RoutineRun?> RunNowAsync(long routineId, CancellationToken ct = default)
+    public Task<RoutineRun?> RunNowAsync(long routineId, CancellationToken ct = default) =>
+        RunNowCoreAsync(routineId, agentInitiated: false, ct);
+
+    /// <summary>A tool-triggered manual run has no authority to spend.</summary>
+    public Task<RoutineRun?> RunNowFromAgentAsync(long routineId, CancellationToken ct = default) =>
+        RunNowCoreAsync(routineId, agentInitiated: true, ct);
+
+    private async Task<RoutineRun?> RunNowCoreAsync(long routineId, bool agentInitiated, CancellationToken ct)
     {
         var routine = await _routines.GetRoutineAsync(routineId, ct).ConfigureAwait(false);
         if (routine is null) return null;
         var localDate = RoutineStore.LocalDateKey(_localClock());
-        return await ExecuteAsync(routine, localDate, RoutineTriggerKind.Manual, ct)
+        return await ExecuteAsync(routine, localDate, RoutineTriggerKind.Manual, ct, agentInitiated)
             .ConfigureAwait(false);
     }
 
     // ---------------- исполнение ----------------
 
+    /// <summary>Сериализованная обёртка исполнения: запуски ОДНОЙ рутины (тик +
+    /// ручной «Запустить сейчас») выполняются строго последовательно — иначе
+    /// два параллельных manual-ключа пройдут TryBeginRunAsync и продублируют
+    /// доставку и дедуп-отметки.</summary>
     private async Task<RoutineRun?> ExecuteAsync(ScheduledRoutine routine, string localDate,
-        RoutineTriggerKind trigger, CancellationToken outerCt)
+        RoutineTriggerKind trigger, CancellationToken outerCt, bool agentInitiated = false)
+    {
+        var gate = RunGateFor(routine.Id);
+        await gate.WaitAsync(outerCt).ConfigureAwait(false);
+        try
+        {
+            return await ExecuteCoreAsync(routine, localDate, trigger, outerCt, agentInitiated)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private SemaphoreSlim RunGateFor(long routineId)
+    {
+        lock (_runGatesLock)
+        {
+            if (!_runGates.TryGetValue(routineId, out var gate))
+                _runGates[routineId] = gate = new SemaphoreSlim(1, 1);
+            return gate;
+        }
+    }
+
+    private async Task<RoutineRun?> ExecuteCoreAsync(ScheduledRoutine routine, string localDate,
+        RoutineTriggerKind trigger, CancellationToken outerCt, bool agentInitiated = false)
     {
         var run = await _routines.TryBeginRunAsync(routine.Id, localDate, trigger, outerCt)
             .ConfigureAwait(false);
@@ -244,6 +278,7 @@ public sealed class RoutineSchedulerService : IDisposable
             return null;
         }
 
+        var runContext = new RoutineRunContext(run, agentInitiated);
         var status = RoutineRunResult.Error;
         var output = "";
         string? error = null;
@@ -251,21 +286,14 @@ public sealed class RoutineSchedulerService : IDisposable
         long? memoryItemId = null;
         var timeoutSec = ResolveTimeoutSec(routine.TimeoutSec);
 
-        // Дедуп: список «что этот прогон отправил» живёт в пределах одного запуска.
-        SentItems.Clear();
-
         try
         {
             using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(outerCt, timeoutCts.Token);
-            var runTask = ProduceAsync(routine, linked.Token);
-            var finished = await runTask.ConfigureAwait(false);
+            var finished = await ProduceAsync(routine, runContext, linked.Token).ConfigureAwait(false);
             linked.Token.ThrowIfCancellationRequested();
             output = finished.Text;
-            status = string.Equals(finished.Status, RoutineDbNames.FallbackStatus,
-                StringComparison.OrdinalIgnoreCase)
-                ? RoutineRunResult.Fallback
-                : RoutineRunResult.Ok;
+            status = RoutineDbNames.ResultFromDb(finished.Status);
             error = finished.Error;
         }
         catch (OperationCanceledException) when (!outerCt.IsCancellationRequested)
@@ -283,6 +311,15 @@ public sealed class RoutineSchedulerService : IDisposable
             error = ex.Message;
             status = RoutineRunResult.Error;
         }
+        // Терминальный исход исполнителя (Blocked — шлюз LLM: выкл/пауза/нет
+        // ключа/модели; Error — явный сбой провайдера) приоритетнее текстового
+        // статуса; текст при этом остаётся частичным результатом в журнале.
+        if (runContext.OutcomeStatus is { } outcomeStatus)
+        {
+            status = outcomeStatus;
+            error = runContext.OutcomeError ?? error;
+        }
+
 
         // Дедупликация экрана 08: рутина вернула маркер «новых элементов нет» —
         // статус skipped, ничего не персистим и не доставляем.
@@ -293,6 +330,25 @@ public sealed class RoutineSchedulerService : IDisposable
             output = "skipped: no new items";
             error = null;
             _log?.Info($"routine «{routine.Name}»: новых элементов нет — пропуск отправки", Category);
+        }
+
+        // Детерминированная дедупликация элементов (opt-in dedup_enabled):
+        // разбираем дайджест на элементы по каноническому публичному URL,
+        // отбрасываем уже присланные (routine_seen_items) и доставляем только
+        // свежие строки — повтор не уходит, даже если модель проигнорировала
+        // инструкцию. Нарушение формата — Error с actionable-текстом и без
+        // доставки/отметок; dry/failed receipt seen-отметок не создаёт.
+        if (status is RoutineRunResult.Ok or RoutineRunResult.Fallback
+            && routine.Kind == RoutineKind.Custom && routine.DedupEnabled)
+        {
+            var dedup = await ApplyItemDedupAsync(routine, output, runContext, outerCt)
+                .ConfigureAwait(false);
+            output = dedup.Output;
+            if (dedup.Status is { } forced)
+            {
+                status = forced;
+                error = dedup.Error;
+            }
         }
 
         // Результат — в тред пространства и долговременную память (виден из
@@ -310,14 +366,72 @@ public sealed class RoutineSchedulerService : IDisposable
             }
         }
 
+        // A failed, skipped or cancelled run can still have sent a paid query.
+        if (routine.Kind == RoutineKind.Custom && ReadPaidSearchUsage is { } readUsage)
+        {
+            try { run.PaidSearchUsage = readUsage(runContext); }
+            catch (Exception ex) { _log?.Warn($"routine #{routine.Id}: search accounting unavailable: {ex.Message}", Category); }
+        }
+
+        // Доставка — ДО записи журнала: факт «ушло/не ушло» по каналам
+        // (runContext.Deliveries) попадает в строку журнала, а «reported once»
+        // гейтится реальным успехом — при сбое всех каналов элементы останутся
+        // «новыми» и уйдут следующим прогоном.
+        if (Deliver != null && status is RoutineRunResult.Ok or RoutineRunResult.Fallback)
+        {
+            try
+            {
+                await Deliver(routine.Name, output, routine.DeliveryChannel,
+                    routine.SpaceId, runContext, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _log?.Warn($"routine «{routine.Name}»: доставка не удалась: {ex.Message}", Category);
+                runContext.MarkDeliveryFailed(routine.DeliveryChannel);
+            }
+        }
+
+        // «failed» по запрошенному каналу (в т.ч. упавший Telegram при
+        // channel=Both + buddy ok) — прогон Error: результат сохранён выше,
+        // но пользователь должен видеть сбой доставки. «off» — не ошибка.
+        if (runContext.FailedDeliveryChannels(routine.DeliveryChannel) is { } failedChannels)
+        {
+            status = RoutineRunResult.Error;
+            error = UiText.Tr("доставка не удалась: ", "delivery failed: ") + failedChannels;
+        }
+
         try
         {
             await _routines.CompleteRunAsync(run.Id, status, output, error,
-                threadId, memoryItemId, CancellationToken.None).ConfigureAwait(false);
+                threadId, memoryItemId, run.PaidSearchUsage,
+                new RoutineRunTelemetry(runContext.ToolUses, runContext.PromptTokens,
+                    runContext.CompletionTokens, runContext.Deliveries),
+                CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             _log?.Warn($"routine «{routine.Name}»: журнал не обновлён: {ex.Message}", Category);
+        }
+
+        // Дедуп: реально ушедшие элементы фиксируем ТОЛЬКО после подтверждённой
+        // доставки («reported once», а не «seen once») по ВСЕМ запрошенным
+        // каналам — «buddy ok» не дедупит упавший telegram. Делегат без отметок
+        // (Deliveries==null) считаем успешным — старое поведение.
+        if (status is RoutineRunResult.Ok or RoutineRunResult.Fallback
+            && Deliver != null
+            && runContext.SentItems is { Count: > 0 } sentItems
+            && runContext.DeliverySatisfied(routine.DeliveryChannel))
+        {
+            try
+            {
+                var rid = routine.Id.ToString(CultureInfo.InvariantCulture);
+                await _routines.MarkItemsSeenAsync(rid, sentItems,
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _log?.Warn($"routine «{routine.Name}»: seen-отметки не записаны: {ex.Message}", Category);
+            }
         }
 
         run.Status = status;
@@ -325,35 +439,14 @@ public sealed class RoutineSchedulerService : IDisposable
         run.ErrorText = error;
         run.ThreadId = threadId;
         run.MemoryItemId = memoryItemId;
+        run.ToolsUsed = runContext.ToolUses;
+        run.PromptTokens = runContext.PromptTokens;
+        run.CompletionTokens = runContext.CompletionTokens;
+        run.Deliveries = runContext.Deliveries;
         run.FinishedUtc = DateTime.UtcNow;
 
         if (routine.ScheduleKind == RoutineScheduleKind.IntervalMinutes)
             MarkIntervalExecuted(routine);
-
-        // Доставка — после сохранения, отдельным guard'ом (UI/Telegram могут
-        // быть недоступны; результат уже в журнале и памяти).
-        if (Deliver != null && status is RoutineRunResult.Ok or RoutineRunResult.Fallback)
-        {
-            try
-            {
-                await Deliver(routine.Name, output, routine.DeliveryChannel,
-                    routine.SpaceId, CancellationToken.None).ConfigureAwait(false);
-
-                // Дедуп: реально ушедшие элементы фиксируем ТОЛЬКО после
-                // успешной доставки — при сбое они останутся «новыми» и уйдут
-                // следующим прогоном («reported once», а не «seen once»).
-                if (SentItems.Count > 0)
-                {
-                    var rid = routine.Id.ToString(CultureInfo.InvariantCulture);
-                    await _routines.MarkItemsSeenAsync(rid, SentItems.ToArray(),
-                        CancellationToken.None).ConfigureAwait(false);
-                }
-            }
-            catch (Exception ex)
-            {
-                _log?.Warn($"routine «{routine.Name}»: доставка не удалась: {ex.Message}", Category);
-            }
-        }
 
         RoutineRunCompleted?.Invoke(this, new RoutineRunCompletedEventArgs
         {
@@ -365,7 +458,7 @@ public sealed class RoutineSchedulerService : IDisposable
 
     /// <summary>Текст результата: бриф — через BriefRunner, custom — через IsolatedRunner.</summary>
     private async Task<MorningBriefResult> ProduceAsync(ScheduledRoutine routine,
-        CancellationToken ct)
+        RoutineRunContext runContext, CancellationToken ct)
     {
         if (routine.Kind == RoutineKind.MorningBrief)
         {
@@ -376,7 +469,7 @@ public sealed class RoutineSchedulerService : IDisposable
         if (IsolatedRunner is null)
             return new MorningBriefResult("", RoutineDbNames.ErrorStatus,
                 Array.Empty<MorningBriefFact>(), "IsolatedRunner не настроен");
-        var text = await IsolatedRunner(routine, ct).ConfigureAwait(false);
+        var text = await IsolatedRunner(routine, runContext, ct).ConfigureAwait(false);
         return new MorningBriefResult(text ?? "", RoutineDbNames.OkStatus,
             Array.Empty<MorningBriefFact>(), null);
     }
@@ -431,6 +524,75 @@ public sealed class RoutineSchedulerService : IDisposable
         return (threadId, itemId);
     }
 
+    /// <summary>
+    /// Хостовая дедупликация для рутин с <see cref="ScheduledRoutine.DedupEnabled"/>:
+    /// парсит вывод исполнителя по контракту «одна строка — один linked-элемент»,
+    /// фильтрует элементы через routine_seen_items и возвращает дайджест только
+    /// из свежих (ограниченный <see cref="RoutineDigestItems.MaxDeliveredItems"/>).
+    /// Все элементы уже присланы → Skipped; нарушение формата → Error с
+    /// actionable-текстом; свежие элементы записываются в runContext.SentItems —
+    /// пометка «отправлено» коммитится только после подтверждённой доставки,
+    /// поэтому dry/failed receipt ничего не помечает.
+    /// </summary>
+    private async Task<(string Output, RoutineRunResult? Status, string? Error)> ApplyItemDedupAsync(
+        ScheduledRoutine routine, string output, RoutineRunContext runContext, CancellationToken ct)
+    {
+        var parse = RoutineDigestItems.Parse(output);
+        if (parse.HasViolations)
+        {
+            var reason = UiText.Tr(
+                "дедуп-дайджест: нарушен формат ответа (",
+                "dedup digest: response format violation (")
+                + RoutineDigestItems.DescribeViolations(parse.Violations)
+                + UiText.Tr(
+                    ") — каждая непустая строка должна быть элементом '- [название](https://url)' либо единственной строкой NO_NEW_ITEMS; отправка отменена, элементы не отмечены",
+                    ") — every non-empty line must be an item '- [title](https://url)' or the sole NO_NEW_ITEMS line; delivery cancelled, nothing marked sent");
+            _log?.Warn($"routine «{routine.Name}»: dedup format violation — {reason}", Category);
+            return (output, RoutineRunResult.Error, reason);
+        }
+        if (parse.Items.Count == 0)
+        {
+            var reason = UiText.Tr(
+                "дедуп-дайджест: ответ не содержит элементов — пришлите список '- [название](https://url)' или ровно одну строку NO_NEW_ITEMS; отправка отменена",
+                "dedup digest: response contains no items — send a '- [title](https://url)' list or exactly one NO_NEW_ITEMS line; delivery cancelled");
+            _log?.Warn($"routine «{routine.Name}»: dedup output empty — {reason}", Category);
+            return (output, RoutineRunResult.Error, reason);
+        }
+
+        var rid = routine.Id.ToString(CultureInfo.InvariantCulture);
+        List<RoutineSeenItem> fresh;
+        try
+        {
+            fresh = await _routines.FilterNewItemsAsync(rid,
+                parse.Items.Select(i => i.ToSeenItem()), ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // Без seen-списка фильтровать нельзя — не доставляем, иначе возможны повторы.
+            _log?.Warn($"routine «{routine.Name}»: dedup filter unavailable: {ex.Message}", Category);
+            return (output, RoutineRunResult.Error,
+                UiText.Tr("дедуп-дайджест: не удалось прочитать список присланного — ",
+                    "dedup digest: cannot read the seen-items list — ") + ex.Message);
+        }
+
+        if (fresh.Count == 0)
+        {
+            _log?.Info($"routine «{routine.Name}»: все {parse.Items.Count} элементов уже присланы — пропуск отправки", Category);
+            return ("skipped: no new items", RoutineRunResult.Skipped, null);
+        }
+
+        // Граница длины отчёта: сверх лимита свежие элементы НЕ отмечаются seen —
+        // они не были доставлены и уйдут следующим прогоном.
+        var deliverable = fresh.Take(RoutineDigestItems.MaxDeliveredItems).ToList();
+        var freshKeys = new HashSet<string>(deliverable.Select(i => i.ItemKey), StringComparer.Ordinal);
+        var deliveredItems = parse.Items.Where(i => freshKeys.Contains(i.ItemKey)).ToList();
+        foreach (var item in deliveredItems)
+            runContext.RecordSentItem(item.ToSeenItem());
+        var rebuilt = RoutineDigestItems.BuildDigest(deliveredItems);
+        _log?.Info($"routine «{routine.Name}»: dedup digest {deliveredItems.Count} новых из {parse.Items.Count} (всего свежих {fresh.Count})", Category);
+        return (rebuilt, null, null);
+    }
+
     // ---------------- дедупликация отправленного (routine_seen_items) ----------------
 
     /// <summary>
@@ -448,6 +610,13 @@ public sealed class RoutineSchedulerService : IDisposable
           .Append("ДЕДУПЛИКАЦИЯ: отправляй ТОЛЬКО новые элементы, которых нет в списке ")
           .Append("«уже прислано» ниже; если новых нет — ответь ровно одной строкой '")
           .Append(NoNewItemsMarker).Append("' и ничего не отправляй.");
+        if (routine.Kind == RoutineKind.Custom && routine.DedupEnabled)
+            sb.Append(" ФОРМАТ ОТВЕТА (обязателен для этой рутины): только Markdown-список, ")
+              .Append("одна строка — один элемент вида '- [название](полный https-URL элемента) — детали'. ")
+              .Append("Ссылка — канонический публичный URL элемента: хост сам нормализует регистр и ")
+              .Append("utm/fbclid/gclid-трекеры, отбрасывает повторы и считает строки без ссылки ")
+              .Append("ошибкой формата (прогон проваливается, ничего не отправляется). Без вступлений, ")
+              .Append("заголовков и итоговых абзацев.");
         List<RoutineSeenItem> seen;
         try
         {

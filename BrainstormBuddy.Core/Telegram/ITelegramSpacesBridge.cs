@@ -2,20 +2,21 @@ namespace BrainstormBuddy.Telegram;
 
 /// <summary>
 /// Вариант пространства для меню /space в Telegram-боте (BB-083).
-/// </summary>
 /// <param name="ProjectId">Id проекта/сферы из mem_project; null — только для нейтрального «Общего чата» (если хост отдаёт его отдельной строкой).</param>
-/// <param name="Name">Отображаемое имя пространства.</param>
+/// <param name="Name">Отображаемое имя пространства (то же, что в UI-меню оверлея).</param>
 /// <param name="Kind">"project" | "life_area" (или "general" для нейтрального чата).</param>
 /// <param name="IsIsolated">Изолированное (NDA) пространство — подсвечивается замком, авто-роутер его обходит.</param>
 /// <param name="ThreadCount">Число тредов в пространстве (бейдж и анти-шум фильтр пустых сфер).</param>
 /// <param name="IsActive">Пространство сейчас активно — кнопка помечается ✅.</param>
+/// <param name="WorkspacePath">Полный путь рабочей папки пространства (корень; треды — внутри threads\).</param>
 public sealed record TelegramSpaceChoice(
     long? ProjectId,
     string Name,
     string Kind,
     bool IsIsolated,
     int ThreadCount,
-    bool IsActive);
+    bool IsActive,
+    string? WorkspacePath = null);
 
 /// <summary>
 /// Снимок активного пространства и треда для /space и /status.
@@ -25,12 +26,16 @@ public sealed record TelegramSpaceChoice(
 /// <param name="RoutingMode">"auto" (Авто) | "pinned" (Закреплено).</param>
 /// <param name="ThreadTitle">Заголовок активного треда, если известен.</param>
 /// <param name="PinnedGoal">Закреплённая цель треда (PinnedGoalMarkdown), если задана.</param>
+/// <param name="WorkspacePath">Полный путь рабочей папки пространства (корень).</param>
+/// <param name="ThreadWorkspacePath">Полный путь рабочей папки активного треда (…\threads\&lt;journal id&gt;).</param>
 public sealed record TelegramActiveSpaceStatus(
     long? ProjectId,
     string Name,
     string RoutingMode,
     string? ThreadTitle,
-    string? PinnedGoal);
+    string? PinnedGoal,
+    string? WorkspacePath = null,
+    string? ThreadWorkspacePath = null);
 
 /// <summary>
 /// Краткая карточка треда/встречи для команды /threads.
@@ -41,13 +46,15 @@ public sealed record TelegramActiveSpaceStatus(
 /// <param name="SpaceName">Имя пространства треда.</param>
 /// <param name="StartedUtc">Время начала треда (UTC).</param>
 /// <param name="Preview">Короткое превью (первые реплики) — для подписи в списке.</param>
+/// <param name="WorkspacePath">Полный путь рабочей папки треда (…\threads\&lt;journal id&gt;).</param>
 public sealed record TelegramThreadSummary(
     long MeetingId,
     string Title,
     long? ProjectId,
     string SpaceName,
     DateTime StartedUtc,
-    string Preview);
+    string Preview,
+    string? WorkspacePath = null);
 
 /// <summary>
 /// Мост между <see cref="TelegramBotService"/> (Core) и пространствами/тредами Buddy (BB-083).

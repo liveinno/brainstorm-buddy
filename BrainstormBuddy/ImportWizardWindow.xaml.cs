@@ -1,16 +1,18 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Threading;
 using BrainstormBuddy.Core.Import;
 using BrainstormBuddy.Memory;
 using BrainstormBuddy.Tools.Host;
-
 namespace BrainstormBuddy;
 
 /// <summary>
@@ -38,6 +40,34 @@ public partial class ImportWizardWindow : Window
     private ImportResult? _lastResult;
     private bool _running;
 
+    // Проекция прогресса на шаге 3 — связанная и прореженная:
+    // отчёты сервиса копятся в очередях и сбрасываются таймером.
+    private const int MaxLogLines = 400;
+    private const int MaxFactGroups = 60;
+    private const int MaxFactRowsPerGroup = 40;
+    private readonly ObservableCollection<FactGroupVm> _factGroups = new();
+    private readonly List<string> _pendingLog = new();
+    private readonly List<FactGroupVm> _pendingGroups = new();
+    private ImportProgress? _pendingProgress;
+    private readonly DispatcherTimer _flushTimer;
+    private readonly Stopwatch _runClock = new();
+    private string? _lastLoggedStage;
+
+    /// <summary>Строка факта в списке IW_FactsList.</summary>
+    private sealed class FactRowVm
+    {
+        public required string Glyph { get; init; }
+        public required System.Windows.Media.Brush GlyphBrush { get; init; }
+        public required string Text { get; init; }
+    }
+
+    /// <summary>Группа фактов одного диалога (заголовок + строки).</summary>
+    private sealed class FactGroupVm
+    {
+        public required string Header { get; init; }
+        public required List<FactRowVm> Facts { get; init; }
+    }
+
     /// <summary>
     /// Конструктор мастера. Подключение в MemoryCenterWindow/SettingsWindow:
     /// <code>
@@ -62,7 +92,11 @@ public partial class ImportWizardWindow : Window
         _relay = relay;
 
         PreviewList.ItemsSource = _items;
-        var spaces = new List<SpaceItem> { new(null, "— Без пространства —") };
+        FactsList.ItemsSource = _factGroups;
+        var spaces = new List<SpaceItem>
+        {
+            new(null, UiText.Tr("— Без пространства —", "— No space —"))
+        };
         try
         {
             if (projectsProvider != null)
@@ -72,6 +106,24 @@ public partial class ImportWizardWindow : Window
         catch { /* проектный список — некритично */ }
         SpaceCombo.ItemsSource = spaces;
         SpaceCombo.SelectedIndex = 0;
+
+        // RU/EN для динамических областей шага 3 (статичные подписи мастера
+        // намеренно литеральные RU-first — см. XAML).
+        RunStage.Text = UiText.Tr("Подготовка…", "Preparing…");
+        FactsHeader.Text = UiText.Tr("Извлечённые факты", "Extracted facts");
+        FactsEmpty.Text = UiText.Tr(
+            "Факты появятся здесь по мере обработки диалогов.",
+            "Facts will appear here as dialogs are processed.");
+        PlaybookHeader.Text = UiText.Tr(
+            "Предложенное дополнение к Playbook — текст можно отредактировать. Применится только по кнопке ниже:",
+            "Proposed Playbook addition — the text is editable. Applied only via the button below:");
+        ApplyPlaybookBtn.Content = UiText.Tr("Применить в Playbook пространства",
+            "Apply to the space Playbook");
+        PauseBtn.Content = UiText.Tr("Пауза", "Pause");
+        StopBtn.Content = UiText.Tr("Остановить", "Stop");
+
+        _flushTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+        _flushTimer.Tick += (_, _) => FlushUi();
 
         DetectSources();
         UpdateStepUi();
@@ -233,9 +285,19 @@ public partial class ImportWizardWindow : Window
             = SrcClaudeCode.IsEnabled = SrcOmp.IsEnabled = SrcBrowser.IsEnabled = enabled;
     }
 
+    private void OnPreviewItemPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(ImportPreviewItem.Selected))
+            UpdatePreviewCount();
+    }
+
     private void FillPreview(IReadOnlyList<ImportPreviewItem> items)
     {
+        foreach (var old in _allItems)
+            old.PropertyChanged -= OnPreviewItemPropertyChanged;
         _allItems.Clear();
+        foreach (var item in items)
+            item.PropertyChanged += OnPreviewItemPropertyChanged;
         _allItems.AddRange(items);
         ApplyFilter();
     }
@@ -337,10 +399,22 @@ public partial class ImportWizardWindow : Window
         _cts = new CancellationTokenSource();
         UpdateStepUi();
         RunLog.Items.Clear();
-        PlaybookPanel.Visibility = Visibility.Collapsed;
+        _factGroups.Clear();
+        _pendingLog.Clear();
+        _pendingGroups.Clear();
+        _pendingProgress = null;
+        _lastLoggedStage = null;
+        _lastResult = null;
+        HideDetailPanel();
+        if (CurrentMode == ImportMode.MemoryFacts)
+            ShowDetailPanel(FactsPanel); // факты пополнятся по мере отчётов
         SummaryText.Text = "";
+        RunProgress.IsIndeterminate = false;
         RunProgress.Value = 0;
-        RunProgress.Maximum = selected.Count;
+        RunProgress.Maximum = Math.Max(1, selected.Count);
+        RunStage.Text = UiText.Tr("Запуск импорта…", "Starting import…");
+        _runClock.Restart();
+        _flushTimer.Start();
 
         var options = new ImportOptions
         {
@@ -361,13 +435,9 @@ public partial class ImportWizardWindow : Window
             };
         }
 
-        var progress = new Progress<ImportProgress>(p =>
-        {
-            RunProgress.Maximum = Math.Max(1, p.Total);
-            RunProgress.Value = Math.Min(p.Current, p.Total);
-            RunStage.Text = p.Message;
-            if (p.Stage is "error" or "done") Log(p.Message);
-        });
+        // Прогресс копится и сбрасывается таймером — бар и списки не дёргаются
+        // чаще 120 мс даже на длинных прогонах.
+        var progress = new Progress<ImportProgress>(OnImportProgress);
 
         try
         {
@@ -376,7 +446,7 @@ public partial class ImportWizardWindow : Window
         }
         catch (OperationCanceledException)
         {
-            _lastResult = new ImportResult { Canceled = true };
+            _lastResult ??= new ImportResult { Canceled = true };
         }
         catch (Exception ex)
         {
@@ -389,46 +459,208 @@ public partial class ImportWizardWindow : Window
             _running = false;
             _cts?.Dispose();
             _cts = null;
+            _flushTimer.Stop();
+            FlushUi(); // последняя порция отчётов
+            RunElapsed.Text = _runClock.Elapsed.ToString("mm\\:ss");
         }
 
         var r = _lastResult;
         SummaryText.Text =
-            $"Импортировано: {r.Imported} · Пропущено (дубликаты): {r.SkippedDuplicates}"
-            + (r.SkippedEmpty > 0 ? $" · Пустых: {r.SkippedEmpty}" : "")
-            + (r.FactsSaved > 0 ? $" · Фактов: {r.FactsSaved}" : "")
-            + (r.FactsDuplicates > 0 ? $" · Фактов-дубликатов: {r.FactsDuplicates}" : "")
-            + (r.Errors > 0 ? $" · Ошибок: {r.Errors}" : "")
+            UiText.Tr($"Импортировано: {r.Imported} · Пропущено (дубликаты): {r.SkippedDuplicates}",
+                      $"Imported: {r.Imported} · Skipped (duplicates): {r.SkippedDuplicates}")
+            + (r.SkippedEmpty > 0 ? UiText.Tr($" · Пустых: {r.SkippedEmpty}",
+                $" · Empty: {r.SkippedEmpty}") : "")
+            + (r.FactsSaved > 0 ? UiText.Tr($" · Фактов: {r.FactsSaved}",
+                $" · Facts: {r.FactsSaved}") : "")
+            + (r.FactsDuplicates > 0 ? UiText.Tr($" · Фактов-дубликатов: {r.FactsDuplicates}",
+                $" · Duplicate facts: {r.FactsDuplicates}") : "")
+            + (r.FactsInvalid > 0 ? UiText.Tr($" · Отклонено фактов: {r.FactsInvalid}",
+                $" · Rejected facts: {r.FactsInvalid}") : "")
+            + (r.FactsStorageErrors > 0 ? UiText.Tr(
+                $" · Не сохранено (хранилище): {r.FactsStorageErrors}",
+                $" · Not saved (storage): {r.FactsStorageErrors}") : "")
+            + (r.Errors > 0 ? UiText.Tr($" · Ошибок: {r.Errors}",
+                $" · Errors: {r.Errors}") : "")
             + (r.PromptTokens + r.CompletionTokens > 0
-                ? $" · Токенов: {r.PromptTokens + r.CompletionTokens}" : "")
-            + (r.Canceled ? " · ОСТАНОВЛЕНО" : "");
+                ? UiText.Tr($" · Токенов: {r.PromptTokens + r.CompletionTokens}",
+                    $" · Tokens: {r.PromptTokens + r.CompletionTokens}") : "")
+            + (r.Canceled ? UiText.Tr(" · ОСТАНОВЛЕНО", " · STOPPED") : "");
         foreach (var err in r.ErrorDetails.Take(30)) Log($"✗ {err}");
 
         if (r.PlaybookProposal != null)
         {
             PlaybookPreview.Text = r.PlaybookProposal;
-            PlaybookPanel.Visibility = Visibility.Visible;
+            ShowDetailPanel(PlaybookPanel);
         }
         UpdateStepUi();
     }
 
+    // ─────────── Проекция прогресса: очередь → FlushUi (≤ раза в 120 мс) ───────────
+
+    private void OnImportProgress(ImportProgress p)
+    {
+        if (p.Item != null)
+        {
+            // Завершённый диалог: строка исхода в лог + факты в нижнюю область.
+            _pendingLog.Add(UniversalImportService.DescribeItem(p.Item));
+            if (p.Item.Facts is { Count: > 0 })
+                _pendingGroups.Add(BuildFactGroup(p.Item));
+        }
+        else if (p.Indeterminate)
+        {
+            // Точку долгого запроса логируем один раз — тело окна не пустует,
+            // пока идёт вызов модели или загрузка реплик.
+            if (_lastLoggedStage != p.Message)
+            {
+                _pendingLog.Add("→ " + p.Message);
+                _lastLoggedStage = p.Message;
+            }
+        }
+        _pendingProgress = p;
+    }
+
+    private void FlushUi()
+    {
+        if (_pendingProgress != null)
+        {
+            var p = _pendingProgress;
+            _pendingProgress = null;
+            RunProgress.IsIndeterminate = p.Indeterminate;
+            if (!p.Indeterminate)
+            {
+                RunProgress.Maximum = Math.Max(1, p.Total);
+                RunProgress.Value = Math.Clamp(p.Current, 0, Math.Max(1, p.Total));
+            }
+            RunStage.Text = p.Message;
+        }
+        foreach (var line in _pendingLog) AppendLogLine(line);
+        _pendingLog.Clear();
+        foreach (var g in _pendingGroups) _factGroups.Add(g);
+        _pendingGroups.Clear();
+        while (_factGroups.Count > MaxFactGroups) _factGroups.RemoveAt(0);
+        FactsEmpty.Visibility = _factGroups.Count == 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        if (FactsList.Items.Count > 0)
+            FactsList.ScrollIntoView(FactsList.Items[FactsList.Items.Count - 1]);
+        if (_running) RunElapsed.Text = _runClock.Elapsed.ToString("mm\\:ss");
+    }
+
+    private void AppendLogLine(string line)
+    {
+        RunLog.Items.Add(line);
+        while (RunLog.Items.Count > MaxLogLines) RunLog.Items.RemoveAt(0);
+        if (RunLog.Items.Count > 0)
+            RunLog.ScrollIntoView(RunLog.Items[RunLog.Items.Count - 1]);
+    }
+
+    private FactGroupVm BuildFactGroup(ImportItemReport item)
+    {
+        var rows = new List<FactRowVm>();
+        var facts = item.Facts ?? Array.Empty<ImportFactReport>();
+        foreach (var f in facts.Take(MaxFactRowsPerGroup))
+            rows.Add(MakeFactRow(f));
+        if (facts.Count > MaxFactRowsPerGroup)
+            rows.Add(new FactRowVm
+            {
+                Glyph = "…", GlyphBrush = (System.Windows.Media.Brush)FindResource("TextDimBrush"),
+                Text = UiText.Tr($"ещё фактов: {facts.Count - MaxFactRowsPerGroup}",
+                                 $"{facts.Count - MaxFactRowsPerGroup} more facts"),
+            });
+        return new FactGroupVm
+        {
+            Header = UniversalImportService.DescribeItem(item),
+            Facts = rows,
+        };
+    }
+
+    private FactRowVm MakeFactRow(ImportFactReport f)
+    {
+        string glyph; string brushKey; string note;
+        switch (f.Status)
+        {
+            case ImportFactStatus.Duplicate:
+                glyph = "="; brushKey = "TextDimBrush";
+                note = UiText.Tr(" — дубликат", " — duplicate"); break;
+            case ImportFactStatus.Invalid:
+                glyph = "×"; brushKey = "TextMutedBrush";
+                note = UiText.Tr(" — отклонён (невалидный)", " — rejected (invalid)"); break;
+            case ImportFactStatus.StorageError:
+                glyph = "✕"; brushKey = "ErrorBrush";
+                note = UiText.Tr(" — ошибка хранилища", " — storage error"); break;
+            default:
+                glyph = "✓"; brushKey = "SuccessBrush"; note = ""; break;
+        }
+        var type = string.IsNullOrWhiteSpace(f.Type) ? "fact" : f.Type;
+        return new FactRowVm
+        {
+            Glyph = glyph,
+            GlyphBrush = (System.Windows.Media.Brush)FindResource(brushKey),
+            Text = $"[{type}] {f.Content}{note}",
+        };
+    }
+
+    /// <summary>Показать нижнюю область (факты или превью Playbook) в звёздной
+    /// строке с разделителем: регион реально растягивается и ресайзится.</summary>
+    private void ShowDetailPanel(FrameworkElement panel)
+    {
+        FactsPanel.Visibility = ReferenceEquals(panel, FactsPanel)
+            ? Visibility.Visible : Visibility.Collapsed;
+        PlaybookPanel.Visibility = ReferenceEquals(panel, PlaybookPanel)
+            ? Visibility.Visible : Visibility.Collapsed;
+        DetailRow.Height = new GridLength(1.4, GridUnitType.Star);
+        DetailRow.MinHeight = 130;
+        DetailSplitter.Visibility = Visibility.Visible;
+        FactsEmpty.Visibility = panel == FactsPanel && _factGroups.Count == 0
+            ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void HideDetailPanel()
+    {
+        FactsPanel.Visibility = Visibility.Collapsed;
+        PlaybookPanel.Visibility = Visibility.Collapsed;
+        DetailSplitter.Visibility = Visibility.Collapsed;
+        DetailRow.Height = GridLength.Auto;
+        DetailRow.MinHeight = 0;
+    }
+
+
     private async void OnApplyPlaybook(object sender, RoutedEventArgs e)
     {
         var r = _lastResult;
-        if (r?.PlaybookProposal == null || r.PlaybookProjectId == null)
+        var text = PlaybookPreview.Text.Trim();
+        if (r?.PlaybookProjectId == null)
         {
             AppMessageBox.Show(this,
-                "Предложение готово только для выбранного пространства.",
-                "Импорт", MessageBoxButton.OK, MessageBoxImage.Information);
+                UiText.Tr("Предложение готово только для выбранного пространства.",
+                          "A proposal is available only for a selected space."),
+                UiText.Tr("Импорт", "Import"),
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        if (text.Length == 0)
+        {
+            AppMessageBox.Show(this,
+                UiText.Tr("Нечего применять — текст предпросмотра пуст.",
+                          "Nothing to apply — the preview text is empty."),
+                UiText.Tr("Импорт", "Import"),
+                MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
         ApplyPlaybookBtn.IsEnabled = false;
         try
         {
+            // Применяется отредактированный текст предпросмотра, не исходный
+            // ответ модели — пользователь мог его поправить.
             var ok = await _service.ApplyPlaybookAsync(r.PlaybookProjectId.Value,
-                r.PlaybookProposal).ConfigureAwait(true);
-            Log(ok ? "✓ Дополнение применено к Playbook пространства"
-                   : "✗ Пространство не найдено — изменения не применены");
-            SummaryText.Text += ok ? " · Playbook обновлён" : " · Playbook НЕ обновлён";
+                text).ConfigureAwait(true);
+            Log(ok
+                ? UiText.Tr("✓ Дополнение применено к Playbook пространства",
+                            "✓ Addition applied to the space Playbook")
+                : UiText.Tr("✗ Пространство не найдено — изменения не применены",
+                            "✗ Space not found — changes not applied"));
+            SummaryText.Text += ok
+                ? UiText.Tr(" · Playbook обновлён", " · Playbook updated")
+                : UiText.Tr(" · Playbook НЕ обновлён", " · Playbook NOT updated");
         }
         finally
         {
@@ -438,19 +670,21 @@ public partial class ImportWizardWindow : Window
 
     private void OnPause(object sender, RoutedEventArgs e)
     {
+        FlushUi();
         if (_service.IsPaused)
         {
             _service.Resume();
             _extractor?.Resume();
-            PauseBtn.Content = "Пауза";
-            Log("▶ Продолжено");
+            PauseBtn.Content = UiText.Tr("Пауза", "Pause");
+            Log(UiText.Tr("▶ Продолжено", "▶ Resumed"));
         }
         else
         {
             _service.Pause();
             _extractor?.Pause();
-            PauseBtn.Content = "Продолжить";
-            Log("⏸ Пауза — текущий шаг завершится и импорт встанет");
+            PauseBtn.Content = UiText.Tr("Продолжить", "Resume");
+            Log(UiText.Tr("⏸ Пауза — текущий шаг завершится и импорт встанет",
+                          "⏸ Paused — the current step finishes, then import halts"));
         }
     }
 
@@ -460,7 +694,8 @@ public partial class ImportWizardWindow : Window
         _service.Resume();
         _extractor?.Resume();
         StopBtn.IsEnabled = false;
-        Log("■ Остановка…");
+        FlushUi();
+        Log(UiText.Tr("■ Остановка…", "■ Stopping…"));
     }
 
     private void OnClose(object sender, RoutedEventArgs e)
@@ -468,18 +703,22 @@ public partial class ImportWizardWindow : Window
         if (_running)
         {
             var res = AppMessageBox.Show(this,
-                "Импорт ещё идёт. Остановить и закрыть?",
-                "Импорт", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                UiText.Tr("Импорт ещё идёт. Остановить и закрыть?",
+                          "Import is still running. Stop and close?"),
+                UiText.Tr("Импорт", "Import"),
+                MessageBoxButton.YesNo, MessageBoxImage.Question);
             if (res != MessageBoxResult.Yes) return;
             _cts?.Cancel();
         }
+        _flushTimer.Stop();
         Close();
     }
 
+    /// <summary>Строка в журнале окна (RunLog) — только UI, факты/контент
+    /// сюда не отправляются в файловые логи.</summary>
     private void Log(string line)
     {
-        RunLog.Items.Add(line);
-        if (RunLog.Items.Count > 0)
-            RunLog.ScrollIntoView(RunLog.Items[RunLog.Items.Count - 1]);
+        AppendLogLine(line);
     }
 }
+

@@ -211,7 +211,11 @@ public sealed class OnnxLocalTtsEngine : ILocalTtsEngine
             if (!isLast)
                 pcm = [.. pcm, .. gap];
 
-            yield return new LocalTtsAudioChunk(pcm, OutputRate, IsFinalChunk: isLast);
+            yield return new LocalTtsAudioChunk(pcm, OutputRate, IsFinalChunk: isLast)
+            {
+                SpokenText = samples.Length > 0 ? segments[i] : null,
+                TrailingSilenceMs = isLast ? 0 : InterSegmentSilenceMs,
+            };
         }
     }
 

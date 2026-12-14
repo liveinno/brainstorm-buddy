@@ -73,7 +73,7 @@
     <sys:String x:Key="L_CM_CopyAnswer">Copy answer</sys:String>
     <sys:String x:Key="L_CM_Expand">Answer in detail</sys:String>
     <sys:String x:Key="L_CM_ClearExpanded">Clear expanded answer</sys:String>
-    <sys:String x:Key="L_CM_Focus">Focus on this pair</sys:String>
+    <sys:String x:Key="L_CM_Focus">Use this exchange in subsequent chat questions</sys:String>
     <sys:String x:Key="L_CM_ClearFocus">Clear focus from all</sys:String>
 
     <!-- Statuses (from code) -->
@@ -84,10 +84,36 @@
 
     <!-- Settings: sidebar -->
     <sys:String x:Key="L_Tab_Api">API</sys:String>
-    <sys:String x:Key="L_Tab_Llm">LLM</sys:String>
+    <sys:String x:Key="L_Tab_Prompts">Prompts</sys:String>
     <sys:String x:Key="L_Tab_Audio">Audio</sys:String>
     <sys:String x:Key="L_Tab_LocalStt">Speech recognition (STT)</sys:String>
-    <sys:String x:Key="L_Tab_Overlay">Overlay</sys:String>
+    <sys:String x:Key="L_Tab_Overlay">Main window</sys:String>
+    <sys:String x:Key="L_Tab_OverlayAccess">_Main window</sys:String>
+    <sys:String x:Key="L_Tab_Limits">Limits</sys:String>
+    <sys:String x:Key="L_Tab_LimitsAccess">_Limits</sys:String>
+    <sys:String x:Key="L_Tab_TaskManager">Task Manager</sys:String>
+    <sys:String x:Key="L_Tab_TaskManagerAccess">Task Mana_ger</sys:String>
+    <sys:String x:Key="L_Tab_TaskManagerHint">View tasks and their status.</sys:String>
+    <sys:String x:Key="L_Tab_Permissions">Permissions</sys:String>
+    <sys:String x:Key="L_Permission_Intro">Choose which actions Buddy can take. You can set separate rules for the main chat and Omni.</sys:String>
+    <sys:String x:Key="L_MainChatAllTools">Allow all main chat tools</sys:String>
+    <sys:String x:Key="L_MainChatAllToolsHint">Buddy skips routine tool approval prompts only in the main chat, even after reading external data. Explicit blocks and mandatory confirmations still apply. This setting does not enable disabled features or expand access, such as to folders. After reading untrusted data, Buddy blocks sensitive actions without separate authorization instead of prompting for approval.</sys:String>
+    <sys:String x:Key="L_MainChatAllToolsRollback">Only you can change this setting. Your saved rules are unchanged. Select Save to apply this setting. To return to your saved rules, clear the checkbox and select Save again. No restart is needed.</sys:String>
+    <sys:String x:Key="L_ExternalDataShortcuts">Allow text delivery, scrolling, and entering search queries after reading external data</sys:String>
+    <sys:String x:Key="L_ExternalDataShortcutsHint">When policy permits, Buddy can scroll, navigate to web pages and send text or a browser capture from this request to the administrator’s private Telegram chat. This does not authorize arbitrary files or desktop captures. With both settings on, sensitive Omni actions after external input stop without repeated prompts.</sys:String>
+    <sys:String x:Key="L_Tour_MainPermission">Set the main chat’s base rule here. Allow all main chat tools above skips routine prompts without changing this rule or lifting existing blocks.</sys:String>
+    <sys:String x:Key="L_Tour_VoicePermission">This setting controls tools used by the Omni voice assistant. It does not change the main chat policy. Required safety checks still apply.</sys:String>
+    <sys:String x:Key="L_Tour_OsPermission">This switch lets Buddy start programs and use system commands. Keep it off if you do not need those actions. A command may still be limited by a tool or space rule.</sys:String>
+    <sys:String x:Key="L_ToolApproveAlways">Always allow</sys:String>
+    <sys:String x:Key="L_ToolApproveAlwaysTip">Allows this assistant to use this tool. Revoke this rule under Permissions.</sys:String>
+    <sys:String x:Key="L_ToolApproveReasonAsk">This action is set to Ask each time.</sys:String>
+    <sys:String x:Key="L_ToolApproveReasonSpace">The active space requires confirmation for this action.</sys:String>
+    <sys:String x:Key="L_ToolApproveReasonUntrusted">The assistant used external data. This action needs separate confirmation.</sys:String>
+    <sys:String x:Key="L_AssistantSettings">Let the assistant change settings when I ask</sys:String>
+    <sys:String x:Key="L_AssistantSettingsHint">Buddy can change supported settings, such as the theme. Only you can change access keys and permissions.</sys:String>
+    <sys:String x:Key="L_FirstChatWelcome">Hi! I’m Buddy. I can explain how chat, meetings and voice mode work, and link you directly to a setting. With your permission, I can also change settings when you ask — for example, turn on karaoke. [Assistant permissions](buddy://settings/permissions.assistantsettings)</sys:String>
+    <sys:String x:Key="L_FirstChatGuide">User guide</sys:String>
+    <sys:String x:Key="L_GuideOpenFailed">Could not open the guide. Check that the PDF is installed and that you have a PDF viewer.</sys:String>
     <sys:String x:Key="L_Tab_Karaoke">Karaoke</sys:String>
     <sys:String x:Key="L_Tab_Hotkeys">Hotkeys</sys:String>
     <sys:String x:Key="L_Tab_About">About</sys:String>
@@ -138,20 +164,31 @@
     <sys:String x:Key="L_Mcp_Hint">Incoming and outgoing MCP connections: agents, channels, permissions and chat tools.</sys:String>
     <sys:String x:Key="L_Mcp_ChatLimitsTitle">Chat tool-loop limits</sys:String>
     <sys:String x:Key="L_Mcp_ChatMaxSteps">Max steps</sys:String>
-    <sys:String x:Key="L_Mcp_ChatMaxStepsHint">Tool calls per single chat answer. 0 = no limit. Default 24.</sys:String>
+    <sys:String x:Key="L_Mcp_ChatMaxStepsAccess">Max _steps</sys:String>
+    <sys:String x:Key="L_Mcp_ChatMaxStepsHint">Tool calls per chat answer. 0 = no limit. New profiles: 99.</sys:String>
     <sys:String x:Key="L_Mcp_ChatMaxActiveSeconds">Active seconds</sys:String>
-    <sys:String x:Key="L_Mcp_ChatMaxActiveSecondsHint">Active tool-loop time; pauses and card waits are not counted. 0 = no limit. Default 300 (5 min).</sys:String>
+    <sys:String x:Key="L_Mcp_ChatMaxActiveSecondsAccess">Active s_econds</sys:String>
+    <sys:String x:Key="L_Mcp_ChatMaxActiveSecondsHint">Active tool-loop time, excluding pauses and waits for approval. 0 = no limit. New profiles: 1,200 seconds (20 minutes).</sys:String>
     <sys:String x:Key="L_Mcp_ChatMaxTokens">Max tokens</sys:String>
-    <sys:String x:Key="L_Mcp_ChatMaxTokensHint">Total tool-loop tokens per answer (context is resent on every step). 0 = no limit. Default 2,000,000.</sys:String>
+    <sys:String x:Key="L_Mcp_ChatMaxTokensAccess">Max _tokens</sys:String>
+    <sys:String x:Key="L_Mcp_ChatMaxTokensHint">Total tool-loop tokens per answer. Each step sends context again. 0 = no limit. New profiles: 10,000,000.</sys:String>
     <sys:String x:Key="L_Mcp_ChatLimitsHint">Tool-loop budget per chat answer. 0 in any field = no limit.</sys:String>
 
     <!-- Settings: page titles (wave 03) -->
     <sys:String x:Key="L_SetPt_Api">LLM connection</sys:String>
-    <sys:String x:Key="L_SetPt_Llm">Prompts and responses</sys:String>
+    <sys:String x:Key="L_SetPt_Llm">Prompts</sys:String>
+    <sys:String x:Key="L_SetPt_CoreSystemPrompt">Core system prompt (applies in every mode)</sys:String>
+    <sys:String x:Key="L_SetPt_CoreSystemPromptHint">This block is appended to every request regardless of the selected preset or mode (chat, goals, Omni voice): Buddy's identity and the base rules for tools, web search, browser and files. The field shows the built-in text — edit it to change behavior across all modes; reset restores the original.</sys:String>
+    <sys:String x:Key="L_SetPt_CoreSystemPromptReset">Reset to built-in</sys:String>
+    <sys:String x:Key="L_SetPt_ToolsPromptPreview">Tools &amp; capabilities system prompt (current view)</sys:String>
+    <sys:String x:Key="L_SetPt_ToolsPromptAddendum">Tools prompt addendum (optional)</sys:String>
+    <sys:String x:Key="L_SetPt_ToolsPromptAddendumHint">The addendum is appended after the generated "Available tools" list in every request — e.g. your own calling rules. The list itself is managed on the Permissions tab.</sys:String>
+    <sys:String x:Key="L_SetPt_ToolsPreviewUnavailable">The tool catalog is not initialized yet — the preview appears once Buddy is running.</sys:String>
     <sys:String x:Key="L_SetPt_Audio">Audio</sys:String>
     <sys:String x:Key="L_SetPt_File">File transcription</sys:String>
     <sys:String x:Key="L_SetPt_Stt">Speech recognition</sys:String>
-    <sys:String x:Key="L_SetPt_Overlay">Overlay</sys:String>
+    <sys:String x:Key="L_SetPt_Overlay">Main window</sys:String>
+    <sys:String x:Key="L_SetMain_ChatTitle">Chat behavior</sys:String>
     <sys:String x:Key="L_SetPt_Karaoke">Karaoke</sys:String>
     <sys:String x:Key="L_SetPt_Hotkeys">Hotkeys</sys:String>
     <sys:String x:Key="L_SetPt_Profile">Resume</sys:String>
@@ -171,6 +208,44 @@
     <sys:String x:Key="L_SetSearch_BackupRestore">Restore from archive</sys:String>
     <sys:String x:Key="L_SetSearch_BackupSection">Backup and transfer</sys:String>
     <sys:String x:Key="L_SetSearch_BackupDescription">Move user data between devices.</sys:String>
+    <sys:String x:Key="L_SetNav_Unavailable">This setting is not available in the current mode.</sys:String>
+    <sys:String x:Key="L_SetNav_ListEmpty">Add an item or select one in the list to edit its settings.</sys:String>
+    <sys:String x:Key="L_SetNav_RepeatedEditor">Edit the relevant row in this section. The link does not select a row.</sys:String>
+    <sys:String x:Key="L_SetNav_CustomProvider">Select or add a custom provider to open its editor.</sys:String>
+    <sys:String x:Key="L_SetNav_CustomProviderUrl">Custom provider base URL</sys:String>
+    <sys:String x:Key="L_SetNav_ProviderReasoning">The selected provider does not expose this reasoning control.</sys:String>
+    <sys:String x:Key="L_SetNav_ApiKey">Main chat API key</sys:String>
+    <sys:String x:Key="L_SetNav_ManualEndpoint">This setting is available in Manual audio endpoint mode.</sys:String>
+    <sys:String x:Key="L_SetNav_RmsAuto">The RMS slider is disabled while threshold auto-calibration is on.</sys:String>
+    <sys:String x:Key="L_SetNav_Gigaam">This setting is available when GigaAM is selected.</sys:String>
+    <sys:String x:Key="L_SetNav_GigaamGpu">GigaAM graphics card</sys:String>
+    <sys:String x:Key="L_SetNav_Whisper">This setting is available when Whisper is selected.</sys:String>
+    <sys:String x:Key="L_SetNav_WhisperGpu">Whisper graphics card</sys:String>
+    <sys:String x:Key="L_SetNav_WhisperAccel">Whisper acceleration controls appear when a compatible runtime is detected.</sys:String>
+    <sys:String x:Key="L_SetNav_RemoteStt">This setting is available for the remote speech-recognition engine.</sys:String>
+    <sys:String x:Key="L_SetNav_SttCompat">This setting is available for the Docker and remote speech-recognition engines.</sys:String>
+    <sys:String x:Key="L_SetNav_Diarization">Turn on speaker diarization to choose a backend.</sys:String>
+    <sys:String x:Key="L_SetNav_CloudVoice">This setting is available in Cloud Omni mode.</sys:String>
+    <sys:String x:Key="L_SetNav_LocalVoice">This setting is available in Local cascade mode.</sys:String>
+    <sys:String x:Key="L_SetNav_SeparateVoiceLlm">Choose a separate dialog server to edit this setting.</sys:String>
+    <sys:String x:Key="L_SetNav_VoiceTtsEngine">The active local speech engine does not offer this setting.</sys:String>
+    <sys:String x:Key="L_SetNav_KaraokeFade">Turn on history fade to adjust the opacity of old lines.</sys:String>
+    <sys:String x:Key="L_SetNav_OcrEnabled">Turn on on-screen text recognition to edit this setting.</sys:String>
+    <sys:String x:Key="L_SetNav_SeparateMemory">Choose a separate memory model to edit this setting.</sys:String>
+    <sys:String x:Key="L_SetNav_RemoteEmbeddings">This setting is available with remote embeddings.</sys:String>
+    <sys:String x:Key="L_SetNav_LocalEmbeddings">This setting is available with local embeddings.</sys:String>
+    <sys:String x:Key="L_SetNav_MeetingSearch">Turn on past-meeting search to edit its timeout.</sys:String>
+    <sys:String x:Key="L_SetNav_RetentionDays">Choose custom retention to set the number of days.</sys:String>
+    <sys:String x:Key="L_SetNav_SkipBrief">Skip the pre-call brief in text chat</sys:String>
+    <sys:String x:Key="L_SetNav_SkipBriefHint">Start a new text chat without opening the pre-call brief. Buddy still starts the meeting.</sys:String>
+    <sys:String x:Key="L_SetNav_PinSpace">Pin the current space</sys:String>
+    <sys:String x:Key="L_SetNav_PinSpaceHint">Keep the current space instead of letting Buddy switch spaces automatically.</sys:String>
+    <sys:String x:Key="L_SetNav_RoutineTime">Scheduled run time</sys:String>
+    <sys:String x:Key="L_SetNav_RoutineTimed">This setting is available for schedules that use a time of day.</sys:String>
+    <sys:String x:Key="L_SetNav_RoutineOnce">Choose a one-time schedule to set its date.</sys:String>
+    <sys:String x:Key="L_SetNav_RoutineInterval">Choose an interval schedule to set its interval.</sys:String>
+    <sys:String x:Key="L_SetNav_RoutineWeekdays">Choose a days-of-week schedule to select days.</sys:String>
+    <sys:String x:Key="L_SetNav_RestorePassword">Password for restoring the archive</sys:String>
     <sys:String x:Key="L_Tab_Backup">Backup</sys:String>
     <sys:String x:Key="L_SetPt_Backup">Backup and transfer</sys:String>
 
@@ -185,7 +260,10 @@
     <sys:String x:Key="L_Bak_IncludeLogs">Include diagnostic logs</sys:String>
     <sys:String x:Key="L_Bak_CreateBtn">Create backup…</sys:String>
     <sys:String x:Key="L_Bak_RestoreCardTitle">Restore from archive</sys:String>
-    <sys:String x:Key="L_Bak_RestoreDesc">Restore unpacks the archive into a folder you pick after checking the password and integrity. The current profile is never touched while the app runs — choose a separate folder, then point BUDDY_DATA_DIR at it or swap the profile while the app is closed.</sys:String>
+    <sys:String x:Key="L_Bak_RestoreDesc">Choose a backup file and enter its password. Buddy verifies the archive, restarts and restores your meetings, memory and other backed-up data. Your current data is kept in a separate backup.</sys:String>
+    <sys:String x:Key="L_Bak_ArchiveFile">Backup file (.bbpack)</sys:String>
+    <sys:String x:Key="L_Bak_Browse">Browse…</sys:String>
+    <sys:String x:Key="L_Bak_MissingFile">Backup file not found. Check the path or choose the file again.</sys:String>
     <sys:String x:Key="L_Bak_PasswordRestore">Archive password</sys:String>
     <sys:String x:Key="L_Bak_ValidateBtn">Check archive…</sys:String>
     <sys:String x:Key="L_Bak_RestoreBtn">Restore from archive…</sys:String>
@@ -199,15 +277,10 @@
     <sys:String x:Key="L_Bak_ValidFmt">Archive is valid: {0} files, {1}, created {2:dd.MM.yyyy HH:mm}.{3}</sys:String>
     <sys:String x:Key="L_Bak_ValidTitle">Archive check</sys:String>
     <sys:String x:Key="L_Bak_InvalidTitle">Archive failed validation</sys:String>
-    <sys:String x:Key="L_Bak_PickDestTitle">Choose a folder for the restored profile</sys:String>
-    <sys:String x:Key="L_Bak_ConfirmRestoreFmt">Restore {0} files into:&#x0A;{1}{2}&#x0A;&#x0A;If the folder is not empty, its current contents will be kept as a backup copy. Continue?</sys:String>
+    <sys:String x:Key="L_Bak_ConfirmRestoreFmt">Restore {0} files to Buddy and restart now?&#x0A;{1}{2}&#x0A;&#x0A;Buddy will keep a backup of your current data before replacing it.</sys:String>
     <sys:String x:Key="L_Bak_RestoreTitle">Profile restore</sys:String>
-    <sys:String x:Key="L_Bak_RestoreDoneFmt">Restored {0} files into:&#x0A;{1}{2}{3}</sys:String>
     <sys:String x:Key="L_Bak_Scheduled">Restore is scheduled for next app start — close and reopen the app to apply it.</sys:String>
-    <sys:String x:Key="L_Bak_RestartHint">The archive will be applied to the current profile on the next launch.&#x0A;Close the app now and start it again.</sys:String>
-    <sys:String x:Key="L_Bak_InvalidDest">Choose a separate folder that does not overlap the app's current profile.</sys:String>
-    <sys:String x:Key="L_Bak_ExternalHint">To run BrainstormBuddy with this profile, set the BUDDY_DATA_DIR environment variable or copy the folder to %APPDATA%\BrainstormBuddy while the app is closed.</sys:String>
-    <sys:String x:Key="L_Bak_BackupKeptFmt">Previous contents kept at: {0}</sys:String>
+    <sys:String x:Key="L_Bak_ArchiveInsideProfile">Move this archive outside the folder Buddy is about to replace, for example to Documents, then select it again.</sys:String>
     <sys:String x:Key="L_Bak_Cancelled">Operation cancelled.</sys:String>
     <sys:String x:Key="L_Bak_Failed">The operation failed.</sys:String>
     <sys:String x:Key="L_Bak_CreateDoneFmt">Archive created: {0} files, {1}.&#x0A;{2}{3}</sys:String>
@@ -240,6 +313,7 @@
     <sys:String x:Key="L_Theme">Theme:</sys:String>
 
     <sys:String x:Key="L_StreamLlm">Stream answer (letters appear as generated)</sys:String>
+    <sys:String x:Key="L_StreamLlmAccess">Stream _answer (letters appear as generated)</sys:String>
     <sys:String x:Key="L_StreamLlmHint">Show the LLM answer as it is generated; off — whole block at once</sys:String>
 
     <sys:String x:Key="L_About_Site">Program website:&#160;</sys:String>
@@ -379,6 +453,10 @@
     <sys:String x:Key="L_PB_DeltaNewOpenFmt">New open items: {0}</sys:String>
     <sys:String x:Key="L_PB_DeltaCarriedFmt">Still open from the last meeting: {0}</sys:String>
     <sys:String x:Key="L_PB_SkipForTextChat">Do not show before a new text chat</sys:String>
+    <sys:String x:Key="L_PB_FactIrrelevant">Irrelevant</sys:String>
+    <sys:String x:Key="L_PB_TT_FactIrrelevant">Mark the fact as irrelevant — it will stop feeding into answers</sys:String>
+    <sys:String x:Key="L_PB_FactDelete">Delete</sys:String>
+    <sys:String x:Key="L_PB_TT_FactDelete">Permanently delete the fact from memory</sys:String>
     <sys:String x:Key="L_MCS_TabTitle">Spaces &amp; Areas</sys:String>
     <sys:String x:Key="L_MCS_SpaceLabel">Space:</sys:String>
     <sys:String x:Key="L_MCS_AutoOrganize">Auto-organize</sys:String>
@@ -431,8 +509,8 @@
     <sys:String x:Key="L_MCS_ToolWorkMeeting">Work meeting</sys:String>
     <sys:String x:Key="L_MCS_ToolPersonalCopilot">Personal copilot</sys:String>
     <sys:String x:Key="L_MCS_ToolCustom">Personal copilot (custom list)</sys:String>
-    <sys:String x:Key="L_MCS_AllowlistLabel">Tool allowlist (JSON)</sys:String>
-    <sys:String x:Key="L_MCS_AllowlistTt">JSON list of tools allowed in this space</sys:String>
+    <sys:String x:Key="L_MCS_AllowlistLabel">Tool access rules (JSON)</sys:String>
+    <sys:String x:Key="L_MCS_AllowlistTt">Set allowed tools (allowed_tools), blocked tools (denied_tools), and tools that always require confirmation (confirm_tools). Allow all main chat tools does not override a space’s blocks or required confirmations.</sys:String>
     <sys:String x:Key="L_MCS_PlaybookLabel">Space rules (AGENTS.md)</sys:String>
     <sys:String x:Key="L_MCS_PlaybookTt">Markdown instructions injected into this space's meeting context</sys:String>
     <sys:String x:Key="L_MCS_PlaybookImport">Import AGENTS.md...</sys:String>
@@ -581,6 +659,11 @@
     <sys:String x:Key="L_Mem_MeetingSearchHint">Searches past-meeting journals for relevant snippets before answering. When off, answers do not use meeting history.</sys:String>
     <sys:String x:Key="L_Mem_MeetingSearchTimeout">Meeting search timeout:</sys:String>
     <sys:String x:Key="L_Mem_MeetingSearchTimeoutHint">How long to wait for the search before answering without it. On timeout, exact word matches are preserved — only semantic matches may be missing.</sys:String>
+    <sys:String x:Key="L_Mem_MeetingSearchScope">Meeting search scope:</sys:String>
+    <sys:String x:Key="L_Mem_ScopeActive">Current space / project only (and general)</sys:String>
+    <sys:String x:Key="L_Mem_ScopeAll">All spaces and projects (except isolated)</sys:String>
+    <sys:String x:Key="L_Mem_ScopeGlobal">General chat only</sys:String>
+    <sys:String x:Key="L_Mem_MeetingSearchScopeHint">Which past-meeting journals are checked before answering: only the current space plus the general chat, every space and project except isolated ones, or the General chat only.</sys:String>
     <sys:String x:Key="L_Mem_RecallMaxTokens">Max memory tokens in context:</sys:String>
     <sys:String x:Key="L_Mem_AutoBudget">Memory budget for auto answers:</sys:String>
     <sys:String x:Key="L_Mem_ExtraSearchBudget">Extra search budget:</sys:String>
@@ -671,20 +754,38 @@
     <sys:String x:Key="L_Msg_Yes">Yes</sys:String>
     <sys:String x:Key="L_Msg_No">No</sys:String>
     <sys:String x:Key="L_Msg_Cancel">Cancel</sys:String>
-    <sys:String x:Key="L_Ui_MaxAnswerChars">Answer length limit in overlay (chars)</sys:String>
-    <sys:String x:Key="L_Ui_MaxAnswerCharsHint">Longer answers are truncated with an ellipsis. 0 — no limit.</sys:String>
+    <sys:String x:Key="L_Ui_AnswerCollapseLines">Collapse long answers after (lines)</sys:String>
+    <sys:String x:Key="L_Ui_AnswerCollapseLinesHint">An answer longer than this shows collapsed — the first N lines plus an "expand full text" toggle; clicking it expands/collapses the answer. 0 — never collapse, show everything. Default 100.</sys:String>
     <sys:String x:Key="L_Ui_BubblePadding">Text padding inside bubbles (px)</sys:String>
     <sys:String x:Key="L_Ui_BubblePaddingHint">Inner padding around question and answer text in the overlay.</sys:String>
-    <sys:String x:Key="L_Answer_Truncated">… answer truncated — increase the char limit</sys:String>
+    <sys:String x:Key="L_Ui_MessageGap">Message gap (px)</sys:String>
+    <sys:String x:Key="L_Ui_MessageGapAccess">Message ga_p (px)</sys:String>
+    <sys:String x:Key="L_Ui_MessageGapHint">Vertical space between user and agent messages. The preview and chat update as you move the slider.</sys:String>
+    <sys:String x:Key="L_Ui_MessageGapPreviewUser">Your message</sys:String>
+    <sys:String x:Key="L_Ui_MessageGapPreviewAgent">Agent reply</sys:String>
+    <sys:String x:Key="L_Answer_SourceDetailsFmt">Sources ({0})</sys:String>
     <sys:String x:Key="L_Sum_PromptLabel">Meeting summary prompt</sys:String>
-    <sys:String x:Key="L_Sum_PromptHint">Empty = built-in protocol prompt. Field accepts a full system prompt.</sys:String>
+    <sys:String x:Key="L_Sum_PromptHint">The field shows the built-in protocol prompt — edit the text to tune the summary; the reset button restores the original (text matching the default is saved as "no override").</sys:String>
     <sys:String x:Key="L_Sum_PromptReset">Reset to default</sys:String>
     <sys:String x:Key="L_Tex_RememberRulesHint">Rules are saved to settings and applied to future extractions of this and other files.</sys:String>
     <sys:String x:Key="L_Mem_WhenWritesHint">When memory is written: the LLM decides from its prompt — an explicit "remember …" request or a durable fact (name, decision, deadline) in the talk. No coaxing needed; there is no scheduled background write. SaveMode below only sets the meeting save format, not fact-write frequency.</sys:String>
     <!-- ===== Settings window (bug #56) ===== -->
     <sys:String x:Key="L_SetAbout_Desc">Invisible AI assistant for live calls, meetings and interviews. It listens to the call audio and your microphone, transcribes speech and suggests answers in a transparent overlay on top of all windows. It can also read your screen (OCR) and remember meeting facts.</sys:String>
-    <sys:String x:Key="L_SetAg_Enable">Enable multi-agents</sys:String>
-    <sys:String x:Key="L_SetAg_Scenario">Scenario:</sys:String>
+    <sys:String x:Key="L_SetAg_Enable">Allow specialists to answer</sys:String>
+    <sys:String x:Key="L_SetAg_Off">Off. Check the box to let your selected roles answer. Each role request uses tokens, even if the role stays silent.</sys:String>
+    <sys:String x:Key="L_SetAg_On">On. Each checked role in the selected scenario uses tokens, even if it stays silent.</sys:String>
+    <sys:String x:Key="L_SetAg_Help">Choose a scenario and check the roles you need. New roles start off. Save to keep your choices.</sys:String>
+    <sys:String x:Key="L_SetAg_Scope">Specialists receive text only. They have no tools or main assistant permissions.</sys:String>
+    <sys:String x:Key="L_SetAg_Scenario">Specialist scenario:</sys:String>
+    <sys:String x:Key="L_SetAg_Roles">Roles in this scenario</sys:String>
+    <sys:String x:Key="L_SetAg_AddHint">The new role is off. Add instructions and check the role when it is ready.</sys:String>
+    <sys:String x:Key="L_Agent_Add">Add specialist</sys:String>
+    <sys:String x:Key="L_Agent_Edit">Edit role</sys:String>
+    <sys:String x:Key="L_Agent_Name">Name</sys:String>
+    <sys:String x:Key="L_Agent_When">When to answer and when to stay silent</sys:String>
+    <sys:String x:Key="L_Agent_Prompt">Specialist instructions</sys:String>
+    <sys:String x:Key="L_Agent_Model">Model at the current provider (blank: main model)</sys:String>
+    <sys:String x:Key="L_Agent_Remove">Remove from scenario</sys:String>
     <sys:String x:Key="L_SetApi_AddHeader">+ header</sys:String>
     <sys:String x:Key="L_SetApi_AddProviderHint">Add a custom provider</sys:String>
     <sys:String x:Key="L_SetApi_ApiKeyHint">Provider API key (for cloud). Local Ollama/LM Studio need no key.</sys:String>
@@ -720,6 +821,10 @@
     <sys:String x:Key="L_SetApi_EffortInherit">(from profile)</sys:String>
     <sys:String x:Key="L_SetApi_EffortNone">(do not send)</sys:String>
     <sys:String x:Key="L_SetApi_FetchModelsHint">Fetch provider model list</sys:String>
+    <sys:String x:Key="L_SetApi_ScanLocalBtn">Scan local</sys:String>
+    <sys:String x:Key="L_TT_ScanLocalModels">Query the local endpoint's model list — click only, no network scanning</sys:String>
+    <sys:String x:Key="L_SetApi_SavedProviders">Configured profiles (click to switch):</sys:String>
+    <sys:String x:Key="L_TT_SavedProviderChip">Switch to this profile — key and model are restored from the saved state</sys:String>
     <sys:String x:Key="L_SetApi_HeadersLabel">Additional headers (for gateways; {session} — auto-substituted):</sys:String>
     <sys:String x:Key="L_SetApi_KeyToggleHint">Hide/show key</sys:String>
     <sys:String x:Key="L_SetApi_ModelExample">Example: tencent/hy3:free (OpenRouter) · openai/gpt-oss-120b (Groq) · deepseek-v4.1-flash (OpenCode Go). Model ID is on the provider’s model page. The ↻ button loads the model list.</sys:String>
@@ -821,12 +926,15 @@
     <sys:String x:Key="L_SetKar_Wrap">Word wrap</sys:String>
     <sys:String x:Key="L_SetLlm_DeletePreset">Delete preset</sys:String>
     <sys:String x:Key="L_SetLlm_HistorySizeLabel">Chat history size (messages):</sys:String>
+    <sys:String x:Key="L_SetLlm_HistorySizeAccess">Chat _history size (messages):</sys:String>
     <sys:String x:Key="L_SetLlm_HistorySizeNote">(messages are not deleted — this is only the context size for the LLM; the full history goes to the transcript and export)</sys:String>
     <sys:String x:Key="L_SetLlm_MaxTokensHint">Increase if truncated (finish_reason=length)</sys:String>
     <sys:String x:Key="L_SetLlm_MaxTokensLabel">Max response tokens:</sys:String>
+    <sys:String x:Key="L_SetLlm_MaxTokensAccess">Max response _tokens:</sys:String>
     <sys:String x:Key="L_SetLlm_MaxTokensText">Response length limit. ~180 = a short teleprompter hint. Reasoning models (deepseek-r*/v*, o*, qwq) burn tokens on hidden thinking — set 600–1000 or answers may come out empty.</sys:String>
     <sys:String x:Key="L_Llm_MaxTokens_Hint">Response length limit. ~180 = a short teleprompter hint. Reasoning models (deepseek-r*/v*, o*, qwq) burn tokens on hidden thinking — set 600–1000 or answers may come out empty.</sys:String>
     <sys:String x:Key="L_SetLlm_MergeMicLoop">Merge [Speaker] and [Microphone] into one LLM request</sys:String>
+    <sys:String x:Key="L_SetLlm_MergeMicLoopAccess">Merge [_Speaker] and [Microphone] into one LLM request</sys:String>
     <sys:String x:Key="L_SetLlm_NewEmpty">+ New empty</sys:String>
     <sys:String x:Key="L_SetLlm_PresetNameLabel">Preset name:</sys:String>
     <sys:String x:Key="L_SetLlm_PresetsTitle">Prompt presets</sys:String>
@@ -861,9 +969,11 @@
     <sys:String x:Key="L_SetOvl_EngineerMode">Engineer mode (fine-tuning on the main screen)</sys:String>
     <sys:String x:Key="L_SetOvl_EngineerModeHint">Shows pause/chunk sliders, speech-rate presets and an equalizer on the overlay. Off — main screen stays clean. Applied on «Save».</sys:String>
     <sys:String x:Key="L_SetOvl_FontSizeLabel">Overlay font size (pt):</sys:String>
-    <sys:String x:Key="L_SetOvl_OpacityLabel">Opacity (0.2 — almost transparent, 1.0 — opaque):</sys:String>
+    <sys:String x:Key="L_SetOvl_OpacityLabel">Whole-window opacity (0.2 — almost transparent, 1.0 — opaque):</sys:String>
     <sys:String x:Key="L_SetOvl_PositionLabel">Screen position:</sys:String>
     <sys:String x:Key="L_SetOvl_RememberGeometry">Remember window position and size</sys:String>
+    <sys:String x:Key="L_SetOvl_AlwaysOnTop">Always on top</sys:String>
+    <sys:String x:Key="L_SetOvl_AlwaysOnTopHint">Applies immediately and is saved for the main window.</sys:String>
     <sys:String x:Key="L_Set_PosCustom">Custom (remembered)</sys:String>
     <sys:String x:Key="L_SetOvl_StealthHint">Example: FocusCoach — the process shows as FocusCoach.exe. Applies on next launch.</sys:String>
     <sys:String x:Key="L_SetOvl_StealthLabel">Stealth mode — process name in Task Manager (without «.exe», empty = off):</sys:String>
@@ -877,9 +987,16 @@
     <sys:String x:Key="L_SetOvl_SessionStats">Show the stats line (tokens / context / clock) at the bottom of the overlay</sys:String>
     <sys:String x:Key="L_SetOvl_ShowMeetingSources">Show past-meeting sources under the answer</sys:String>
     <sys:String x:Key="L_SetOvl_ShowMeetingSourcesHint">Links to past-meeting snippets are shown in one compact horizontal line. Clear the checkbox to hide the block entirely.</sys:String>
+    <sys:String x:Key="L_SetOvl_Steering">Mix my speech into the answer being written</sys:String>
+    <sys:String x:Key="L_SetOvl_SteeringHint">While Buddy is composing an answer or running a goal, your mic phrases and input-field text join the same request — the model sees them before its next call. Speaker (loopback) speech is never mixed in.</sys:String>
+    <sys:String x:Key="L_SetOvl_LiveTokenRate">Show generation speed (tok/s) in main window</sys:String>
+    <sys:String x:Key="L_SetOvl_LiveTokenRateHint">Speed label in the answer bubble: while streaming and on tool-loop steps it shows the current generation rate, and the final "N tok/s" stays on the finished answer.</sys:String>
     <sys:String x:Key="L_SetProf_AvoidLabel">Can’t do / avoid:</sys:String>
     <sys:String x:Key="L_SetProf_Save">Save profile</sys:String>
     <sys:String x:Key="L_SetProf_SummaryLabel">Brief summary (facts, figures, projects — the assistant takes data strictly from here):</sys:String>
+    <sys:String x:Key="L_SetProf_AllScenarios">Use the profile in all scenarios</sys:String>
+    <sys:String x:Key="L_SetProf_AllScenariosHint">Cleared — the assistant sees the profile only in the Interview scenario. Works even with chat tools off. An empty profile is never injected.</sys:String>
+    <sys:String x:Key="L_TT_ProfileAllScenarios">Checked — the profile goes into context under any scenario; cleared — Interview only</sys:String>
     <sys:String x:Key="L_SetScr_FailFmt">Recognition failed: {0}</sys:String>
     <sys:String x:Key="L_SetScr_MonitorFmt">Monitor {0}</sys:String>
     <sys:String x:Key="L_SetScr_MonitorPrimary">Primary</sys:String>
@@ -1015,6 +1132,7 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_Set_ModelsCountFmt">✓ Models: {0} — pick from the list.</sys:String>
     <sys:String x:Key="L_Set_ModelsLoading">Loading model list…</sys:String>
     <sys:String x:Key="L_Set_ModelsUnavailable">Model list unavailable — enter the model ID manually.</sys:String>
+    <sys:String x:Key="L_Set_ModelsNotLocal">Endpoint is not local — model discovery works for local addresses (localhost/LAN) only.</sys:String>
     <sys:String x:Key="L_Set_OnboardingBtn">Start tutorial</sys:String>
     <sys:String x:Key="L_Set_OnboardingHint">Interactive tour of settings and the main screen</sys:String>
     <sys:String x:Key="L_Set_OpenLogsFolder">Open logs folder</sys:String>
@@ -1030,6 +1148,7 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_Set_PresetDeleteTitle">Delete</sys:String>
     <sys:String x:Key="L_Set_PresetDeletedTitle">Preset deleted</sys:String>
     <sys:String x:Key="L_Set_PresetNameHint">Enter preset name</sys:String>
+    <sys:String x:Key="L_Set_PresetNameConflict">Enter a name that is not already in the preset list.</sys:String>
     <sys:String x:Key="L_Set_PresetNameTitle">Preset name</sys:String>
     <sys:String x:Key="L_Set_PresetNewName">New preset </sys:String>
     <sys:String x:Key="L_Set_PresetSavedTitle">Preset saved</sys:String>
@@ -1052,7 +1171,9 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_Set_ThemeDark">Dark theme</sys:String>
     <sys:String x:Key="L_Set_ThemeLight">Light theme</sys:String>
     <sys:String x:Key="L_Set_Title">Settings</sys:String>
-    <sys:String x:Key="L_Set_UnitChars">chars</sys:String>
+    <sys:String x:Key="L_Set_UnitChars"> chars</sys:String>
+    <sys:String x:Key="L_Set_UnitTokens"> tokens</sys:String>
+    <sys:String x:Key="L_Set_UnitFacts"> facts</sys:String>
     <sys:String x:Key="L_Set_UnitMs">ms</sys:String>
     <sys:String x:Key="L_Set_UnitS">s</sys:String>
     <sys:String x:Key="L_Set_Version">Version:</sys:String>
@@ -1234,13 +1355,16 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_Ovl_CloakOff">Click-through mode: off (clicks are handled)</sys:String>
     <sys:String x:Key="L_Ovl_CloakOn">Click-through mode: on (clicks pass through)</sys:String>
     <sys:String x:Key="L_Ovl_CloakBannerTitle">Click-through mode: mouse clicks pass through</sys:String>
-    <sys:String x:Key="L_Ovl_CloakBannerFmt">To disable: {0} (or tray icon → Settings) → "Overlay" tab → uncheck "Click-through mode" and press Save.</sys:String>
+    <sys:String x:Key="L_Ovl_CloakBannerFmt">To disable: {0} (or tray icon → Settings) → Main window → uncheck Click-through mode and press Save.</sys:String>
     <sys:String x:Key="L_Ovl_ScreenshotOff">Window is visible in screen capture — click to hide (Ctrl+Shift+C)</sys:String>
     <sys:String x:Key="L_Ovl_ScreenshotOn">Screenshot mode: show window in capture (Ctrl+Shift+C)</sys:String>
     <sys:String x:Key="L_Ovl_AutoScrollOn">Autoscroll: ON (click to disable)</sys:String>
     <sys:String x:Key="L_Ovl_AutoScrollOff">Autoscroll: OFF (click to enable)</sys:String>
     <sys:String x:Key="L_Ovl_MicMuted">Microphone off — audio is not transcribed (click to enable)</sys:String>
     <sys:String x:Key="L_Ovl_SpeakerMuted">Speaker off — system audio is not transcribed (click to enable)</sys:String>
+    <sys:String x:Key="L_Ovl_CapturePausedTip">Capture paused — microphone and system audio are not transcribed (Ctrl+Shift+P to resume)</sys:String>
+    <sys:String x:Key="L_Ovl_LlmPausedTip">LLM paused — questions are buffered (Ctrl+Shift+Y to resume)</sys:String>
+    <sys:String x:Key="L_Ovl_VoiceOffTip">Omni off — click to start voice mode</sys:String>
     <sys:String x:Key="L_Ovl_LlmOffActive">LLM off — pure transcriber (click to enable)</sys:String>
     <sys:String x:Key="L_Ovl_ErrorFmt">[error] {0}</sys:String>
     <sys:String x:Key="L_Ovl_OpenSettingsHint">Open settings →</sys:String>
@@ -1267,8 +1391,8 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_Kar_Demo7">Ask in return which speech-recognition stack they use now — it shows expertise.</sys:String>
     <sys:String x:Key="L_Kar_Demo8">Wrap up the topic: offer a live demo right on this call.</sys:String>
     <sys:String x:Key="L_Kar_PrevQ">Tell me about your experience working with asynchronous systems?</sys:String>
-    <sys:String x:Key="L_Kar_PrevA1">Mention message queues, retry/backoff patterns, and a concrete project with Kafka/RabbitMQ.</sys:String>
-    <sys:String x:Key="L_Kar_PrevA2">A number lands well: "processing N messages/sec with at-least-once delivery".</sys:String>
+    <sys:String x:Key="L_Kar_PrevA1">**Message queue:** the worker retries the request after a temporary failure.</sys:String>
+    <sys:String x:Key="L_Kar_PrevA2">For example, `retry` returns a message to the queue and *backoff* increases the delay.</sys:String>
 
     <!-- App.xaml.cs: tray menu and balloon -->
     <sys:String x:Key="L_Tray_Show">Show overlay</sys:String>
@@ -1392,8 +1516,8 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_Status_Expanding">Expanding answer…</sys:String>
     <sys:String x:Key="L_Status_Expanded">Answer expanded</sys:String>
     <sys:String x:Key="L_Status_ExpandFailedFmt">Expansion failed: {0}</sys:String>
-    <sys:String x:Key="L_Status_MemoryOn">Memory: on</sys:String>
-    <sys:String x:Key="L_Status_MemoryOff">Memory: off</sys:String>
+    <sys:String x:Key="L_Status_MemoryOn">Fact reading: on</sys:String>
+    <sys:String x:Key="L_Status_MemoryOff">Fact reading: off</sys:String>
 
     <!-- App.xaml.cs: STT/LLM health banner, speaker labels, export, bubbles -->
     <sys:String x:Key="L_Banner_BothErrTitle">Recognition and AI errors</sys:String>
@@ -1710,6 +1834,8 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_ImgMenu_Open">Open image</sys:String>
     <sys:String x:Key="L_ImgMenu_SaveAs">Save as...</sys:String>
     <sys:String x:Key="L_ImgMenu_Copy">Copy image</sys:String>
+    <sys:String x:Key="L_ImgViewerCopy">Copy</sys:String>
+    <sys:String x:Key="L_ImgViewerSave">Save</sys:String>
     <sys:String x:Key="L_ImgMenu_AddToMsg">Add to message</sys:String>
     <sys:String x:Key="L_ImgMenu_Remove">Remove from message</sys:String>
     <sys:String x:Key="L_ImgCopied">Image copied</sys:String>
@@ -1778,14 +1904,194 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_SetVoice_OpenPromptsTip">Open the Prompts section and go to the Omni system instruction (task delegation)</sys:String>
     <sys:String x:Key="L_SetVoice_SysInstructionsSection">Voice mode: system instruction</sys:String>
     <sys:String x:Key="L_SetBuddyTools_Section">Tools and policy</sys:String>
+    <sys:String x:Key="L_Web_Title">Web search</sys:String>
+    <sys:String x:Key="L_Web_Intro">Built-in search works without a key. XMLStock adds pay-per-request Google and Yandex search.</sys:String>
+    <sys:String x:Key="L_Web_Connect">Connect XMLStock</sys:String>
+    <sys:String x:Key="L_Web_Privacy">Paste a personal URL from your XMLStock account here, not in chat. Buddy stores the user ID and key in Windows, outside the profile and its exports. XMLStock receives the search query and region, not chat history or documents.</sys:String>
+    <sys:String x:Key="L_Web_Url">Personal service URL</sys:String>
+    <sys:String x:Key="L_Web_SaveUrl">Save connection</sys:String>
+    <sys:String x:Key="L_Web_Tariffs">XMLStock pricing</sys:String>
+    <sys:String x:Key="L_Web_ManageKey">Enter or remove a key</sys:String>
+    <sys:String x:Key="L_Web_KeySource">Service for this key</sys:String>
+    <sys:String x:Key="L_Web_ServiceChoose">Choose a service</sys:String>
+    <sys:String x:Key="L_Web_UserId">User ID</sys:String>
+    <sys:String x:Key="L_Web_Key">API key</sys:String>
+    <sys:String x:Key="L_Web_SaveKey">Save or replace key</sys:String>
+    <sys:String x:Key="L_Web_RemoveKey">Remove key</sys:String>
+    <sys:String x:Key="L_Web_NoCredentials">No XMLStock services are connected.</sys:String>
+    <sys:String x:Key="L_Web_ConnVerifiedFmt">{0} — access verified</sys:String>
+    <sys:String x:Key="L_Web_ConnUnverifiedFmt">{0} — key saved, access unchecked</sys:String>
+    <sys:String x:Key="L_Web_CredentialSavedFmt">{0}: format accepted; no network check was made.</sys:String>
+    <sys:String x:Key="L_Web_CredentialFirstFmt">{0}: format accepted; no network check was made. Paid search mode is now On request.</sys:String>
+    <sys:String x:Key="L_Web_CredentialRemovedFmt">Key removed for {0} only.</sys:String>
+    <sys:String x:Key="L_Web_InvalidUrl">Enter an HTTPS personal URL from xmlstock.com for a supported service.</sys:String>
+    <sys:String x:Key="L_Web_InvalidPair">Choose the exact service and enter a valid user ID and key.</sys:String>
+    <sys:String x:Key="L_Web_CredentialFailed">Could not update the XMLStock credentials in Windows.</sys:String>
+    <sys:String x:Key="L_Web_CredentialSavedModeErrorFmt">{0}: key saved locally. Buddy could not save the on-request mode.</sys:String>
+    <sys:String x:Key="L_Web_CredentialReplaceFmt">Replace the key for {0}? Buddy will clear the confirmed prices and add-on permission for this service.</sys:String>
+    <sys:String x:Key="L_Web_RemoveConfirmFmt">Remove only the saved key for {0}?</sys:String>
+    <sys:String x:Key="L_Web_TariffsFailed">Could not open the XMLStock pricing page.</sys:String>
+    <sys:String x:Key="L_Web_Google">Google</sys:String>
+    <sys:String x:Key="L_Web_Live">Yandex Live</sys:String>
+    <sys:String x:Key="L_Web_Proxy">Yandex XML Proxy</sys:String>
+    <sys:String x:Key="L_Web_Wordstat">Yandex Wordstat</sys:String>
+    <sys:String x:Key="L_Web_Mode">Paid search</sys:String>
+    <sys:String x:Key="L_Web_ModeOff">Off</sys:String>
+    <sys:String x:Key="L_Web_ModeRequest">On request</sys:String>
+    <sys:String x:Key="L_Web_ModeAuto">Automatic within budget</sys:String>
+    <sys:String x:Key="L_Web_ModeOffHint">Buddy does not send paid searches while this mode is off.</sys:String>
+    <sys:String x:Key="L_Web_ModeRequestHint">Choose a paid source in chat or ask for paid search. General web searches remain free.</sys:String>
+    <sys:String x:Key="L_Web_ModeAutoHint">Buddy may spend the saved budget without a new request for a paid source. This does not authorize spending by scheduled tasks.</sys:String>
+    <sys:String x:Key="L_Web_AutoConfirmFmt">Allow paid search automatically? The limits are {0} requests per task, {1} requests or {2} ₽ per day, and {3} requests or {4} ₽ per month. Scheduled tasks still need separate consent.</sys:String>
+    <sys:String x:Key="L_Web_Source">Web search source</sys:String>
+    <sys:String x:Key="L_Web_SourceAuto">Auto-select</sys:String>
+    <sys:String x:Key="L_Web_Stop">Stop paid search now</sys:String>
+    <sys:String x:Key="L_Web_Stopped">Paid search is off. A request already sent may still be billed.</sys:String>
+    <sys:String x:Key="L_Web_StoppedSessionOnly">Paid search stopped for this session. Buddy could not save this change. Check the setting before searching after a restart.</sys:String>
+    <sys:String x:Key="L_Web_SaveHint">Use Save to apply the mode, source, and limits. Saving does not contact XMLStock.</sys:String>
+    <sys:String x:Key="L_Web_SaveFailed">Could not save the XMLStock settings.</sys:String>
+    <sys:String x:Key="L_Web_Budget">Paid search budget</sys:String>
+    <sys:String x:Key="L_Web_BudgetHint">These are local limits across Buddy channels. The first limit reached stops paid requests; 0 forbids them. In XMLStock’s account settings, 0 means unlimited. Set provider limits separately.</sys:String>
+    <sys:String x:Key="L_Web_TaskRequests">Requests per task</sys:String>
+    <sys:String x:Key="L_Web_DayRequests">Requests per day</sys:String>
+    <sys:String x:Key="L_Web_MonthRequests">Requests per month</sys:String>
+    <sys:String x:Key="L_Web_DayRubles">Rubles per day</sys:String>
+    <sys:String x:Key="L_Web_MonthRubles">Rubles per month</sys:String>
+    <sys:String x:Key="L_Web_InvalidCount">Enter a non-negative whole number of requests.</sys:String>
+    <sys:String x:Key="L_Web_InvalidMoney">Enter a non-negative amount with up to six decimal places, at most 1,000,000,000 ₽.</sys:String>
+    <sys:String x:Key="L_Web_UsageDayFmt">Today: {0}/{1} requests; used or reserved {2}/{3} ₽. Remaining: {4} requests, {5} ₽.</sys:String>
+    <sys:String x:Key="L_Web_UsageMonthFmt">This month: {0}/{1} requests; used or reserved {2}/{3} ₽. Remaining: {4} requests, {5} ₽.</sys:String>
+    <sys:String x:Key="L_Web_UsageZoneFmt">Dates: {0} / {1} ({2}). Uncertain: {3} ₽ today / {4} ₽ this month.</sys:String>
+    <sys:String x:Key="L_Web_UsageNear">A local limit has reached 80%.</sys:String>
+    <sys:String x:Key="L_Web_UsageExhausted">A local limit is exhausted or set to zero.</sys:String>
+    <sys:String x:Key="L_Web_UsageUnknown">Local usage unavailable. Do not assume that the whole budget remains.</sys:String>
+    <sys:String x:Key="L_Web_BalanceLabel">Provider balance</sys:String>
+    <sys:String x:Key="L_Web_BalanceUnknown">Provider balance: unknown. See your XMLStock account for actual charges.</sys:String>
+    <sys:String x:Key="L_Web_BalanceFmt">Provider balance: {0} ₽ (updated {1:g}).</sys:String>
+    <sys:String x:Key="L_Web_BalanceLoading">Checking provider balance…</sys:String>
+    <sys:String x:Key="L_Web_BalanceRefresh">Check provider balance</sys:String>
+    <sys:String x:Key="L_Web_Probe">Paid test search</sys:String>
+    <sys:String x:Key="L_Web_ProbeHint">Choose a service — Buddy shows the test plan and exact maximum price before you send. One click sends one public query under your saved limits; no filters, retries or add-ons.</sys:String>
+    <sys:String x:Key="L_Web_ProbeSource">Exact test service</sys:String>
+    <sys:String x:Key="L_Web_ProbePlanFmt">{0} — {1}&#10;At most 1 request · up to {2} ₽. No AI Overview, Turbo, or fallback.</sys:String>
+    <sys:String x:Key="L_Web_ProbeConfirm">Send once</sys:String>
+    <sys:String x:Key="L_Web_ProbeRunningFmt">{0}: testing access…</sys:String>
+    <sys:String x:Key="L_Web_ProbeUnavailable">The test is unavailable.</sys:String>
+    <sys:String x:Key="L_Web_ProbeSuccessFmt">{0}: access checked. Results: {1}.</sys:String>
+    <sys:String x:Key="L_Web_ProbeNoResultsFmt">{0} accepted the query but returned no results. The request may have been billed.</sys:String>
+    <sys:String x:Key="L_Web_ProbePendingFmt">{0} queued the query. Access is not yet verified. The test does not poll for results.</sys:String>
+    <sys:String x:Key="L_Web_ProbeUnauthorizedFmt">{0} did not accept the credentials.</sys:String>
+    <sys:String x:Key="L_Web_ProbeMissingFmt">Save a key for {0} first.</sys:String>
+    <sys:String x:Key="L_Web_ProbeNoPriceFmt">Confirm a current price ceiling for {0} before sending a test.</sys:String>
+    <sys:String x:Key="L_Web_ProbeBudget">The saved budget does not allow this test request.</sys:String>
+    <sys:String x:Key="L_Web_ProbeDisabled">Paid search is off. Save an enabled mode before running a test.</sys:String>
+    <sys:String x:Key="L_Web_ProbePolicy">Your tool policy does not allow this test.</sys:String>
+    <sys:String x:Key="L_Web_ProbeUnsupported">The saved options do not support this test.</sys:String>
+    <sys:String x:Key="L_Web_ProbeRejectedFmt">{0} rejected the test.</sys:String>
+    <sys:String x:Key="L_Web_ProbeProxyUnresolved">Windows could not resolve a route to XMLStock. Check the system proxy settings. Buddy did not send a request.</sys:String>
+    <sys:String x:Key="L_Web_ProbeUncertain">The test outcome is unknown. The request may have been billed. Buddy did not retry.</sys:String>
+    <sys:String x:Key="L_Web_ProbePlanChanged">The test plan changed. Preview it again before sending.</sys:String>
+    <sys:String x:Key="L_Web_ProbeEstimateFmt">Local estimate: {0} ₽.</sys:String>
+    <sys:String x:Key="L_Web_Rates">Prices and paid add-ons</sys:String>
+    <sys:String x:Key="L_Web_RateHint">Buddy uses XMLStock’s published basic rates for standard Google and Yandex searches. Set a manual ceiling for a custom rate, add-ons, or Wordstat. Enter the total for one request, not 1,000.</sys:String>
+    <sys:String x:Key="L_Web_RateOperation">Operation to price</sys:String>
+    <sys:String x:Key="L_Web_MaxPrice">Maximum rubles per request</sys:String>
+    <sys:String x:Key="L_Web_RateValidFor">Valid for</sys:String>
+    <sys:String x:Key="L_Web_RateOneDay">1 day</sys:String>
+    <sys:String x:Key="L_Web_RateWeek">7 days</sys:String>
+    <sys:String x:Key="L_Web_RateMonth">30 days</sys:String>
+    <sys:String x:Key="L_Web_SaveRate">Confirm price ceiling</sys:String>
+    <sys:String x:Key="L_Web_RemoveRate">Clear price ceiling</sys:String>
+    <sys:String x:Key="L_Web_RateUnset">No price ceiling confirmed.</sys:String>
+    <sys:String x:Key="L_Web_RatePublishedFmt">{0} ₽ per request on XMLStock’s basic plan · estimate valid until {1:g}.</sys:String>
+    <sys:String x:Key="L_Web_RateFmt">{0} ₽ per request · confirmed manually {1:g} · valid until {2:g}.</sys:String>
+    <sys:String x:Key="L_Web_RateExpired">The confirmed price is not current.</sys:String>
+    <sys:String x:Key="L_Web_RateInvalid">Enter a positive price with up to six decimal places, at most 1,000,000,000 ₽.</sys:String>
+    <sys:String x:Key="L_Web_RateSaved">Price ceiling saved locally.</sys:String>
+    <sys:String x:Key="L_Web_RateRemoved">Price ceiling cleared.</sys:String>
+    <sys:String x:Key="L_Web_RateConfirmFmt">Confirm a ceiling of {0} ₽ per request for {1} until {2:g}? Check that it covers the full price in your XMLStock account.</sys:String>
+    <sys:String x:Key="L_Web_AddOnConfirmFmt">Allow {0} only when you explicitly ask for it? The current maximum is {1} ₽ per request. This does not send a request.</sys:String>
+    <sys:String x:Key="L_Web_AddOnNoRateFmt">Confirm a current full price ceiling for {0} first. Google AI Overview also requires a current standard Google price.</sys:String>
+    <sys:String x:Key="L_Web_GoogleAi">Google with AI Overview</sys:String>
+    <sys:String x:Key="L_Web_LiveTurbo">Yandex Live Turbo</sys:String>
+    <sys:String x:Key="L_Web_WordstatWords">Wordstat — top phrases</sys:String>
+    <sys:String x:Key="L_Web_WordstatHistory">Wordstat — trends</sys:String>
+    <sys:String x:Key="L_Web_WordstatRegions">Wordstat — regional statistics</sys:String>
+    <sys:String x:Key="L_Web_WordstatRegionsTree">Wordstat — region directory</sys:String>
+    <sys:String x:Key="L_Web_AllowAi">Allow AI Overview on request</sys:String>
+    <sys:String x:Key="L_Web_AiHint">Google’s AI answer is not a primary source. XMLStock charges extra only if Google returns an overview.</sys:String>
+    <sys:String x:Key="L_Web_AllowTurbo">Allow Turbo on request</sys:String>
+    <sys:String x:Key="L_Web_TurboHint">Turbo is faster and costs more. It does not return more links.</sys:String>
+    <sys:String x:Key="L_Web_Filters">Search filters</sys:String>
+    <sys:String x:Key="L_Web_FilterHint">Type a place name to select a region. Google uses different region IDs than Yandex. Specify a country rather than a city for Google Images. Filters vary by source and search type.</sys:String>
+    <sys:String x:Key="L_Web_GoogleRegion">Google region</sys:String>
+    <sys:String x:Key="L_Web_LiveRegion">Yandex Live region</sys:String>
+    <sys:String x:Key="L_Web_ProxyRegion">Yandex XML Proxy region</sys:String>
+    <sys:String x:Key="L_Web_GoogleLanguage">Google interface language (not content)</sys:String>
+    <sys:String x:Key="L_Web_LiveLanguage">Yandex Live content language</sys:String>
+    <sys:String x:Key="L_Web_ImageCountry">Country for Google Images</sys:String>
+    <sys:String x:Key="L_Web_Device">Search device</sys:String>
+    <sys:String x:Key="L_Web_Desktop">Desktop</sys:String>
+    <sys:String x:Key="L_Web_Mobile">Mobile</sys:String>
+    <sys:String x:Key="L_Web_Tablet">Tablet (Yandex XML Proxy)</sys:String>
+    <sys:String x:Key="L_Web_Period">Search period</sys:String>
+    <sys:String x:Key="L_Web_PeriodAny">Any time</sys:String>
+    <sys:String x:Key="L_Web_PeriodDay">Past day</sys:String>
+    <sys:String x:Key="L_Web_PeriodWeek">Past week (Google)</sys:String>
+    <sys:String x:Key="L_Web_PeriodTwoWeeks">Past two weeks (Yandex Live)</sys:String>
+    <sys:String x:Key="L_Web_PeriodMonth">Past month</sys:String>
+    <sys:String x:Key="L_Web_PeriodYear">Past year (Google)</sys:String>
+    <sys:String x:Key="L_Web_SafeSearch">Family filter (Google and Yandex XML Proxy)</sys:String>
+    <sys:String x:Key="L_Web_DefaultFilter">Provider default</sys:String>
+    <sys:String x:Key="L_Web_SavedFilterFmt">Saved value: {0}</sys:String>
+    <sys:String x:Key="L_Web_RegionMoscow">Moscow</sys:String>
+    <sys:String x:Key="L_Web_RegionPetersburg">Saint Petersburg</sys:String>
+    <sys:String x:Key="L_Web_RegionKazan">Kazan</sys:String>
+    <sys:String x:Key="L_Web_RegionYekaterinburg">Yekaterinburg</sys:String>
+    <sys:String x:Key="L_Web_RegionNovosibirsk">Novosibirsk</sys:String>
+    <sys:String x:Key="L_Web_RegionLondon">London</sys:String>
+    <sys:String x:Key="L_Web_RegionNewYork">New York</sys:String>
+    <sys:String x:Key="L_Web_RegionRussia">Russia</sys:String>
+    <sys:String x:Key="L_Web_RegionUs">United States</sys:String>
+    <sys:String x:Key="L_Web_RegionUk">United Kingdom</sys:String>
+    <sys:String x:Key="L_Web_RegionGermany">Germany</sys:String>
+    <sys:String x:Key="L_Web_LangEn">English</sys:String>
+    <sys:String x:Key="L_Web_LangRu">Russian</sys:String>
+    <sys:String x:Key="L_Web_LangDe">German</sys:String>
+    <sys:String x:Key="L_Web_LangFr">French</sys:String>
+    <sys:String x:Key="L_Web_LangEs">Spanish</sys:String>
+    <sys:String x:Key="L_Web_LangUk">Ukrainian</sys:String>
+    <sys:String x:Key="L_Web_LangBe">Belarusian</sys:String>
+    <sys:String x:Key="L_Web_LangId">Indonesian</sys:String>
+    <sys:String x:Key="L_Web_LangKk">Kazakh</sys:String>
+    <sys:String x:Key="L_Web_LangTt">Tatar</sys:String>
+    <sys:String x:Key="L_Web_LangTr">Turkish</sys:String>
+    <sys:String x:Key="L_Web_Fallback">Use free search if paid search is unavailable</sys:String>
+    <sys:String x:Key="L_Web_FallbackHint">Only when the source is auto-selected and tool policy allows it. Buddy does not switch away from a source you explicitly selected.</sys:String>
     <sys:String x:Key="L_SetBuddyTools_VoicePolicy">Voice agent policy</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_MainPolicy">Main LLM policy</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_MainPolicy">Main LLM base policy</sys:String>
     <sys:String x:Key="L_SetBuddyTools_MemoryPolicy">memory_save policy</sys:String>
     <sys:String x:Key="L_SetBuddyTools_PolicyAllow">Allow all</sys:String>
     <sys:String x:Key="L_SetBuddyTools_PolicyAsk">Ask each time</sys:String>
     <sys:String x:Key="L_SetBuddyTools_PolicyDeny">Deny</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileRoots">File tool roots (one per line)</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileRootsTip">file_read/file_write/app_launch are restricted to these folders. Empty = nothing allowed.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileRoots">Allowed folders</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileRootsTip">Buddy can use these folders under the current tool policy. Other paths require separate permission. Removing a folder revokes its saved permission.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_AddFolder">Add folder…</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_RemoveFolder">Remove folder</sys:String>
+    <sys:String x:Key="L_FileConsent_Title">Allow access to this path?</sys:String>
+    <sys:String x:Key="L_FileConsent_OpFmt">Tool: {0}. Operation: {1}.</sys:String>
+    <sys:String x:Key="L_FileConsent_Op_Read">read</sys:String>
+    <sys:String x:Key="L_FileConsent_Op_Write">write or rename</sys:String>
+    <sys:String x:Key="L_FileConsent_Op_Delete">delete</sys:String>
+    <sys:String x:Key="L_FileConsent_Op_Execute">process file</sys:String>
+    <sys:String x:Key="L_FileConsent_Op_Open">open</sys:String>
+    <sys:String x:Key="L_FileConsent_Op_Send">send file</sys:String>
+    <sys:String x:Key="L_FileConsent_AlwaysFmt">Always allows future access to this folder: {0}</sys:String>
+    <sys:String x:Key="L_FileConsent_Hint">Allow applies only to this operation. No does not save a decision.</sys:String>
+    <sys:String x:Key="L_FileConsent_SettingsLink">Manage allowed folders</sys:String>
+    <sys:String x:Key="L_FileConsent_Allow">Allow</sys:String>
+    <sys:String x:Key="L_FileConsent_Deny">No</sys:String>
+    <sys:String x:Key="L_FileConsent_Always">Always</sys:String>
     <sys:String x:Key="L_SetBuddyTools_DesktopObservation">Desktop observation (windows, OCR)</sys:String>
     <sys:String x:Key="L_SetBuddyTools_DesktopObservationTip">desktop_list_windows/desktop_observe: the agent can see window titles and screen content.</sys:String>
     <sys:String x:Key="L_SetBuddyTools_DesktopControl">Windows desktop control (clicks, typing)</sys:String>
@@ -1810,6 +2116,8 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_SetBuddyTools_CmdArgsTip">JSON object of tool arguments, e.g. {"mask":"*.txt"}. Leave empty or "Not required" for tools without args.</sys:String>
     <sys:String x:Key="L_SetBuddyTools_CmdToolUnknown">Unknown tool id — blocks saving (use a catalog StableId)</sys:String>
     <sys:String x:Key="L_SetBuddyTools_EffectivePolicies">Effective tool policies</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_EffectivePoliciesHint">Preview of the rules for Omni and the main chat. The table does not account for current space rules, external data, disabled features, or other limits on a specific tool call.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_InteractiveMain">Main chat</sys:String>
     <sys:String x:Key="L_SetBuddyTools_ActorScope">Rule scope: both actors or voice/main LLM only ("Voice:group"-style key in config)</sys:String>
     <sys:String x:Key="L_SetBuddyTools_ActorBoth">both</sys:String>
     <sys:String x:Key="L_SetBuddyTools_ActorVoice">voice</sys:String>
@@ -1829,17 +2137,17 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_SetBuddyTools_OsCommandsWarn">Warning: the assistant will be able to launch applications and run commands on this PC.</sys:String>
     <!-- bb059: os.command/file_read/file_grep limits (previously hardcoded). 0 = no limit. -->
     <sys:String x:Key="L_SetBuddyTools_OsCommandAllowlist">Allowed os.command commands (one per line)</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_OsCommandAllowlistTip">Global allowlist: a line "git status" allows it and continuations ("git status -s"); "python" allows "python script.py". Empty = all commands per policy; with a non-empty list, commands outside it require a confirmation card.</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_OsCommandTimeout">os.command timeout, sec</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_OsCommandOutputLimit">Output limit, chars</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_OsCommandTimeoutTip">Upper bound of the command timeout. 0 = no limit. Default 180.</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_OsCommandOutputLimitTip">Max characters per stream (stdout and stderr separately) of os.command. 0 = no limit. Default 32768.</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileReadMaxLines">file_read: max lines</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileReadMaxLinesTip">Upper bound of the lines argument of file_read. 0 = no limit. Default 200.</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxMatches">file_grep: max matches</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxMatchesTip">Upper bound of the limit argument of file_grep. 0 = no limit. Default 200.</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxFiles">file_grep: max files</sys:String>
-    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxFilesTip">How many files file_grep scans at most. 0 = no limit. Default 500.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_OsCommandAllowlistTip">A line such as “git status” also allows “git status -s”. An empty list adds no command restrictions. When the list is not empty, Buddy blocks commands outside it unless separately confirmed. Allow all main chat tools does not change this limit.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_OsCommandTimeout">OS command timeout (os_command), sec</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_OsCommandOutputLimit">Command output limit (os_command), chars</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_OsCommandTimeoutTip">How many seconds the agent waits for an OS command (os_command) before killing it. Long-running commands are cut off at this timeout. 0 = no limit. Default 180.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_OsCommandOutputLimitTip">Maximum output characters per stream (stdout and stderr separately) of os_command: longer output is truncated and marked as cut. 0 = no limit. Default 32768.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileReadMaxLines">File read: max lines (file_read)</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileReadMaxLinesTip">Upper bound of the lines argument of file_read — how many file lines the agent may read per call; longer files are read in chunks by offset. 0 = no limit. Default 200.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxMatches">File search: max matches (file_grep)</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxMatchesTip">Upper bound of the limit argument of file_grep — how many pattern matches are returned to the model; the rest is marked as truncated. 0 = no limit. Default 200.</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxFiles">File search: max files (file_grep)</sys:String>
+    <sys:String x:Key="L_SetBuddyTools_FileGrepMaxFilesTip">Maximum number of files file_grep scans per call — guards against long walks over large trees; when hit, the search is honestly marked as incomplete. 0 = no limit. Default 500.</sys:String>
     <sys:String x:Key="L_SetBuddyTools_UnknownTool">Unknown tool id — kept as a custom entry</sys:String>
     <sys:String x:Key="L_SetVoice_LoadStartupMemory">Load startup memory when the window opens</sys:String>
     <sys:String x:Key="L_SetVoice_Facts">Active memory facts at start: </sys:String>
@@ -1862,6 +2170,13 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_SetVoice_WindowOpacity">Window opacity (0.25 — almost transparent, 1.0 — opaque): </sys:String>
     <sys:String x:Key="L_SetVoice_WindowOpacityHint">Opacity of the whole voice window, applied at once. Does not affect overlay opacity or stealth.</sys:String>
     <sys:String x:Key="L_SetVoice_FaceTheme">Omni 3D head theme</sys:String>
+    <sys:String x:Key="L_ParticleMode">What to show in the Omni window</sys:String>
+    <sys:String x:Key="L_ParticleClassic">Head and shapes; text on request</sys:String>
+    <sys:String x:Key="L_ParticleMixed">Head, shapes and phrases chosen by Omni</sys:String>
+    <sys:String x:Key="L_ParticleSymbols">Shapes and automatic Omni speech captions, no head</sys:String>
+    <sys:String x:Key="L_ParticlePreviewHint">Preview the animation in the Omni window without starting the microphone or voice model.</sys:String>
+    <sys:String x:Key="L_LlmSpeedBtn">Check LLM speed</sys:String>
+    <sys:String x:Key="L_TT_LlmSpeed">Send a short test without your chat history and measure the selected model’s response speed.</sys:String>
     <sys:String x:Key="L_SetVoice_FaceTheme_Auto">Auto (adapt to backdrop)</sys:String>
     <sys:String x:Key="L_SetVoice_FaceTheme_Dark">Dark ink (for light backdrop)</sys:String>
     <sys:String x:Key="L_SetVoice_FaceTheme_Light">Bright neon (for dark backdrop)</sys:String>
@@ -1938,6 +2253,12 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_VoiceLaunch_Starting">Starting voice mode…</sys:String>
     <sys:String x:Key="L_VoiceLaunch_Started">Voice mode started</sys:String>
     <sys:String x:Key="L_VoiceLaunch_Cancelled">Launch cancelled</sys:String>
+    <sys:String x:Key="L_VoiceStop_Stopping">Stopping voice mode…</sys:String>
+    <sys:String x:Key="L_VoiceStop_Stopped">Voice mode off</sys:String>
+    <sys:String x:Key="L_VoiceStop_AlreadyOff">Voice mode already off</sys:String>
+    <sys:String x:Key="L_VoiceStop_Cancelled">Stop cancelled</sys:String>
+    <sys:String x:Key="L_VoiceStop_StillActive">Voice mode still active — say “turn off Omni” again</sys:String>
+    <sys:String x:Key="L_VoiceStop_Clarify">Turn what off? Say “turn off Omni” for voice mode, “pause the meeting” to pause capture, “mute the mic” for the microphone</sys:String>
     <sys:String x:Key="L_VoiceLaunch_NoMainLlmEndpoint">No main LLM address (Api.BaseUrl) configured for the local voice cascade</sys:String>
     <sys:String x:Key="L_VoiceLaunch_NoMainLlmModel">No main LLM model configured for the local voice cascade</sys:String>
     <sys:String x:Key="L_VoiceLaunch_NoLocalLlmEndpoint">No local voice LLM address configured — set it in voice mode settings</sys:String>
@@ -1967,9 +2288,9 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_SetVoiceL_CheckLlm">Check local LLM response</sys:String>
     <sys:String x:Key="L_SetVoiceL_TtsSection">Local speech synthesis (in-process TTS, no Python)</sys:String>
     <sys:String x:Key="L_SetVoiceL_TtsEngine">TTS engine</sys:String>
-    <sys:String x:Key="L_SetVoiceL_TtsAuto">Auto (Qwen3-TTS on GPU → Silero v4 on CPU)</sys:String>
+    <sys:String x:Key="L_SetVoiceL_TtsAuto">Auto (Qwen3-TTS on GPU → Silero 5.6 on CPU)</sys:String>
     <sys:String x:Key="L_SetVoiceL_TtsQwen">Qwen3-TTS 0.6B (ONNX, voice cloning)</sys:String>
-    <sys:String x:Key="L_SetVoiceL_TtsSilero">Silero v4 RU (TorchSharp, CPU only)</sys:String>
+    <sys:String x:Key="L_SetVoiceL_TtsSilero">Silero 5.6 RU (TorchSharp, CPU only)</sys:String>
     <sys:String x:Key="L_SetVoiceL_TtsAccel">TTS ONNX session acceleration</sys:String>
     <sys:String x:Key="L_SetVoiceL_AccelAuto">Auto (CUDA → DirectML → CPU)</sys:String>
     <sys:String x:Key="L_SetVoiceL_AccelCuda">CUDA (NVIDIA)</sys:String>
@@ -1983,8 +2304,8 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_SetVoiceL_RefWav">Reference voice WAV (5–15 s)</sys:String>
     <sys:String x:Key="L_SetVoiceL_RefTranscript">Reference transcript</sys:String>
     <sys:String x:Key="L_SetVoiceL_RefTranscriptTip">Verbatim text of the reference recording — improves voice-cloning accuracy</sys:String>
-    <sys:String x:Key="L_SetVoiceL_SileroSpeaker">Silero v4 speaker</sys:String>
-    <sys:String x:Key="L_SetVoiceL_SileroCpuHint">Silero v4 runs on CPU — the acceleration and GPU options above apply only to Qwen3-TTS</sys:String>
+    <sys:String x:Key="L_SetVoiceL_SileroSpeaker">Silero 5.6 speaker</sys:String>
+    <sys:String x:Key="L_SetVoiceL_SileroCpuHint">Silero 5.6 runs on CPU — the acceleration and GPU options above apply only to Qwen3-TTS</sys:String>
     <sys:String x:Key="L_SetVoiceL_Speed">Speech rate: </sys:String>
     <sys:String x:Key="L_SetVoiceL_LifecycleSection">Lifecycle and status</sys:String>
     <sys:String x:Key="L_SetVoiceL_UnloadOnClose">Unload TTS models when the voice window closes</sys:String>
@@ -2030,7 +2351,7 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_Tg_ShowToken">Show</sys:String>
     <sys:String x:Key="L_Tg_TokenHint">Format 123456:ABC… — issued by @BotFather when creating the bot.</sys:String>
     <sys:String x:Key="L_Tg_AdminsLabel">Admin user IDs (comma-separated)</sys:String>
-    <sys:String x:Key="L_Tg_AdminsHint">Numeric Telegram user_id (e.g. 144423069) — get yours via @userinfobot. Only these users may control Buddy: the whitelist protects your PC from strangers' commands. Empty = nobody.</sys:String>
+    <sys:String x:Key="L_Tg_AdminsHint">Numeric Telegram user_id (e.g. 123456789) — get yours via @userinfobot. Only these users may control Buddy: the whitelist protects your PC from strangers' commands. Empty = nobody.</sys:String>
     <sys:String x:Key="L_Tg_VoiceEngineLabel">Voice recognition engine</sys:String>
     <sys:String x:Key="L_Tg_Engine_Gigaam">Built-in GigaAM (offline)</sys:String>
     <sys:String x:Key="L_Tg_Engine_Whisper">Whisper locally</sys:String>
@@ -2110,7 +2431,7 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_TT_HeaderKey">HTTP header name, e.g. X-Org-Id</sys:String>
     <sys:String x:Key="L_TT_HeaderValue">HTTP header value</sys:String>
     <sys:String x:Key="L_TT_HistDelete">Delete selected meetings from disk</sys:String>
-    <sys:String x:Key="L_TT_HistorySize">How many recent Q&amp;A pairs to keep on screen</sys:String>
+    <sys:String x:Key="L_TT_HistorySize">How many recent chat messages Buddy keeps as context for the model</sys:String>
     <sys:String x:Key="L_TT_Hotkey">Hotkey in Ctrl+Shift+Key format; empty — disabled</sys:String>
     <sys:String x:Key="L_TT_IdleMin">Unload models from memory after this many idle minutes</sys:String>
     <sys:String x:Key="L_TT_KarAlign">Alignment of the line along the chosen edge</sys:String>
@@ -2128,7 +2449,7 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_TT_LocalSttPing">Check connectivity to the local STT server</sys:String>
     <sys:String x:Key="L_TT_LocalSttRemove">Remove the local STT server and its data</sys:String>
     <sys:String x:Key="L_TT_LoopTail">How long to keep system audio after an utterance ends</sys:String>
-    <sys:String x:Key="L_TT_MainPolicy">Buddy tool access policy in the main chat</sys:String>
+    <sys:String x:Key="L_TT_MainPolicy">Base rule for tool access. Allow all main chat tools does not change this rule.</sys:String>
     <sys:String x:Key="L_TT_McpConnEnable">Enable or disable this MCP connection</sys:String>
     <sys:String x:Key="L_TT_McpReport">Report of the last MCP connection check</sys:String>
     <sys:String x:Key="L_TT_Meetings">How many recent meetings to mix into the voice startup context</sys:String>
@@ -2153,7 +2474,7 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_TT_OcrPreview">Preview of what OCR sees on the selected monitor</sys:String>
     <sys:String x:Key="L_TT_OcrThreshold">Screen-change threshold to trigger OCR; lower — more sensitive</sys:String>
     <sys:String x:Key="L_TT_OpenLogs">Open the application logs folder</sys:String>
-    <sys:String x:Key="L_TT_OvlOpacity">Overlay opacity: lower — more transparent</sys:String>
+    <sys:String x:Key="L_TT_OvlOpacity">Opacity of the entire main window, including text and background. A lower value makes the window more transparent.</sys:String>
     <sys:String x:Key="L_TT_OvlPosition">Where on screen the overlay window appears</sys:String>
     <sys:String x:Key="L_TT_PostRoll">How many milliseconds after speech end to keep sending</sys:String>
     <sys:String x:Key="L_TT_PreRoll">How many milliseconds of audio before speech start to keep</sys:String>
@@ -2194,7 +2515,7 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_TT_TgToken">Bot token from @BotFather; stored in config, never logged</sys:String>
     <sys:String x:Key="L_TT_Theme">Application theme</sys:String>
     <sys:String x:Key="L_TT_TtsAccel">Local TTS and ONNX acceleration: CUDA, DirectML or CPU</sys:String>
-    <sys:String x:Key="L_TT_TtsEngine">Speech synthesis engine: Silero v4 (local, CPU)</sys:String>
+    <sys:String x:Key="L_TT_TtsEngine">Speech synthesis engine: Silero 5.6 (local, CPU)</sys:String>
     <sys:String x:Key="L_TT_TtsSpeed">Synthesized speech speed, x0.5–x2.0</sys:String>
     <sys:String x:Key="L_TT_VoiceApiKey">Voice mode API key; never written to logs</sys:String>
     <sys:String x:Key="L_TT_VoiceBaseUrl">Voice API endpoint (OpenAI Realtime / compatible)</sys:String>
@@ -2225,6 +2546,8 @@ You can download it again later.</sys:String>
 
     <!-- Storage (2.56.0) -->
     <sys:String x:Key="L_Tab_Storage">Storage</sys:String>
+    <sys:String x:Key="L_Tab_Vault">Password vault</sys:String>
+    <sys:String x:Key="L_Vault_SettingsHint">Windows encrypts passwords for the current user. Buddy does not share them with the model. Browser Relay fills fields only on an allowed site.</sys:String>
     <sys:String x:Key="L_SetPt_Storage">Storage</sys:String>
     <sys:String x:Key="L_Stor_Summary">Buddy stores incoming Telegram files and voice notes, chat attachments, meeting transcripts, logs, screenshots, models and backups here.</sys:String>
     <sys:String x:Key="L_Stor_Scanning">Scanning storage…</sys:String>
@@ -2265,6 +2588,9 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_Routine_SchedInterval">Interval (min)</sys:String>
     <sys:String x:Key="L_Routine_SchedOneTime">One time</sys:String>
     <sys:String x:Key="L_Routine_DateTip">One-time run date</sys:String>
+    <sys:String x:Key="L_Routine_CalendarOpen">Open calendar</sys:String>
+    <sys:String x:Key="L_Routine_CalendarPrevious">Previous period</sys:String>
+    <sys:String x:Key="L_Routine_CalendarNext">Next period</sys:String>
     <sys:String x:Key="L_Routine_ErrDate">Select a one-time run date.</sys:String>
     <sys:String x:Key="L_Routine_OnceFmt">Once on {0} at {1}</sys:String>
     <sys:String x:Key="L_Routine_TimeTip">Run time HH:mm (local): pick from the list or type an exact time, e.g. 06:17</sys:String>
@@ -2272,11 +2598,15 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_Routine_Min">min</sys:String>
     <sys:String x:Key="L_Routine_CatchUp">Catch up missed run today</sys:String>
     <sys:String x:Key="L_Routine_CatchUpTt">If the PC slept at run time — run the task on wake (at most once a day)</sys:String>
+    <sys:String x:Key="L_Routine_Dedup">Item deduplication (monitoring)</sys:String>
+    <sys:String x:Key="L_Routine_DedupTt">Digest contract 'one line — one - [title](URL) item': already-sent items are never re-delivered; format violations fail the run</sys:String>
     <sys:String x:Key="L_Routine_Space">Target Space</sys:String>
     <sys:String x:Key="L_Routine_SpaceTt">Where to post the result: a space or the common chat</sys:String>
     <sys:String x:Key="L_Routine_Channel">Delivery channel</sys:String>
     <sys:String x:Key="L_Routine_Prompt">Task prompt</sys:String>
     <sys:String x:Key="L_Routine_Tools">Allowed tools</sys:String>
+    <sys:String x:Key="L_Routine_AllowAllTools">Allow all</sys:String>
+    <sys:String x:Key="L_Routine_AllowAllToolsTip">Check every tool in the list — the routine may call any of them without ticking each one</sys:String>
     <sys:String x:Key="L_Routine_MaxSteps">Step limit (from 1, no upper bound)</sys:String>
     <sys:String x:Key="L_Routine_Timeout">Timeout, sec (from 5, no upper bound)</sys:String>
     <sys:String x:Key="L_Routine_SaveBtn">Save task</sys:String>
@@ -2326,6 +2656,19 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_Routine_TriggerCatchUp">Catch-up</sys:String>
     <sys:String x:Key="L_Routine_TriggerManual">Manual</sys:String>
     <sys:String x:Key="L_Routine_TriggerScheduled">Scheduled</sys:String>
+    <sys:String x:Key="L_Routine_Skipped">No new items</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_Title">Paid search (XMLStock)</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_Consent">Allow paid search for this task</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_BudgetHint">These caps apply to each scheduled run and to Run now here. The shared daily and monthly caps still apply. Set either cap to 0 to block paid requests.</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_RequestLimit">Requests per run</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_RubleLimit">Spending cap per run (₽)</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_ReuseCache">Reuse recent results at no charge</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_ErrQueries">Enter a non-negative whole number of requests per run.</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_ErrRubles">Enter an amount from 0 to {0} ₽ with up to six decimal places.</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_Confirm">Allow XMLStock to receive queries for “{0}”? Each run can send up to {1} paid requests, with an estimated cost of up to {2} ₽. Shared limits still apply.</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_Usage">Paid search: {0} requests sent · estimated charge {1} ₽ · cache hits {2}</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_UnknownUsage"> · unconfirmed charge up to {0} ₽</sys:String>
+    <sys:String x:Key="L_RoutinePaidSearch_UsageUnavailable">Paid search: no accounting data for this run.</sys:String>
     <sys:String x:Key="L_Space_GeneralChat">General chat</sys:String>
     <sys:String x:Key="L_Space_ChipDefault">Auto · General chat</sys:String>
     <sys:String x:Key="L_Space_ChipTooltip">Space: selection and mode (Auto / Pinned)</sys:String>
@@ -2337,12 +2680,15 @@ You can download it again later.</sys:String>
     <sys:String x:Key="L_Space_NewThread">New thread</sys:String>
     <sys:String x:Key="L_Space_NewThreadTooltip">New thread in the current space</sys:String>
     <sys:String x:Key="L_Space_Goal">Goal</sys:String>
-    <sys:String x:Key="L_Space_GoalTooltip">Pin a thread goal (1–3 lines, goes into the LLM context)</sys:String>
+    <sys:String x:Key="L_Space_GoalTooltip">Set a task and start it in this chat</sys:String>
     <sys:String x:Key="L_Space_Compact">Compact</sys:String>
     <sys:String x:Key="L_Space_CompactTooltip">Compact into a clean thread (Compact Handoff): digest into a fresh chat</sys:String>
     <sys:String x:Key="L_Space_GoalPreviewTooltip">Thread goal — open editor</sys:String>
-    <sys:String x:Key="L_Space_GoalSave">Save</sys:String>
-    <sys:String x:Key="L_Space_GoalSaveTooltip">Save thread goal</sys:String>
-    <sys:String x:Key="L_Space_GoalClear">Clear</sys:String>
-    <sys:String x:Key="L_Space_GoalClearTooltip">Remove thread goal</sys:String>
+    <sys:String x:Key="L_Space_GoalSave">Start</sys:String>
+    <sys:String x:Key="L_Space_GoalSaveTooltip">Save the goal and start working on it</sys:String>
+    <sys:String x:Key="L_Space_GoalClear">Clear goal</sys:String>
+    <sys:String x:Key="L_Space_GoalClearTooltip">Stop work and clear the thread goal</sys:String>
+    <sys:String x:Key="L_Space_GoalDismissTooltip">Close the editor — the goal stays unchanged</sys:String>
+    <sys:String x:Key="L_Goal_PasteImage">Paste image</sys:String>
+    <sys:String x:Key="L_Goal_PasteImageTip">Paste images from the clipboard into this goal</sys:String>
 </ResourceDictionary>

@@ -7,7 +7,7 @@
 ; ============================================================================
 
 #define MyAppName "BrainstormBuddy"
-#define MyAppVersion "2.61.0"
+#define MyAppVersion "2.77.7"
 #define MyAppPublisher "BrainstormBuddy"
 #define MyAppExeName "BrainstormBuddy.exe"
 ; MCP-хост — отдельный stdio-процесс, который запускают внешние ИИ-агенты
@@ -21,14 +21,13 @@
 ; Опциональный бандл ffmpeg (для webm/mkv). Компонент появляется в мастере ТОЛЬКО если
 ; положить ffmpeg.exe в packaging\inno\ffmpeg\ перед сборкой. Иначе — докачка в приложении.
 #define HaveFfmpeg FileExists(AddBackslash(SourcePath) + "ffmpeg\ffmpeg.exe")
-; Полная «Full»-сборка (со встроенной офлайн-моделью Whisper) собирается ключом ISCC /DIncludeWhisper.
-; Без ключа получается «Lite» (только GigaAM, Whisper докачивается в приложении).
-#ifdef IncludeWhisper
-  #define SetupVariant "Full"
-#else
-  #define SetupVariant "Lite"
+; Единственный вариант дистрибутива — «Full» (с офлайн-моделью Whisper в комплекте).
+; Сборок Lite больше нет: build-installer.sh жёстко требует Whisper перед ISCC.
+#define SetupVariant "Full"
+#define Stage "..\..\publish\app-inno\"
+#if FileSize(AddBackslash(SourcePath) + Stage + "models\ggml-large-v3-turbo-q5_0.bin") <= 0
+  #error Full requires the nonempty staged Whisper model ggml-large-v3-turbo-q5_0.bin
 #endif
-
 [Setup]
 AppId={#MyAppId}
 AppName={#MyAppName}
@@ -73,9 +72,9 @@ ShowLanguageDialog=yes
 ; Быстрая сборка: lzma2/normal вместо max + без solid → жмётся в несколько потоков (все ядра).
 ; Инсталлятор чуть больше (~+10-15%), но сборка в разы быстрее. Для финального релиза
 ; при желании вернуть max + solid ради минимального размера.
-; 2.61.0: Qwen3-TTS (~5.6 ГБ) и ort-cuda (~277 МБ) сняты с установки — обе сборки
-; влезают в лимит одного PE .exe на Windows: DiskSpanning и внешний .bin-том
-; больше не нужны, единый Compression для Lite и Full.
+; 2.61.0: Qwen3-TTS (~5.6 ГБ) и ort-cuda (~277 МБ) сняты с установки — сборка
+; влезает в лимит одного PE .exe на Windows: DiskSpanning и внешний .bin-том
+; больше не нужны.
 Compression=lzma2/normal
 SolidCompression=no
 LZMANumBlockThreads=4
@@ -106,17 +105,10 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
-#ifdef IncludeWhisper
-russian.FullType=Полная установка (GigaAM + офлайн-Whisper и e5-эмбеддинги, ~1.7 ГБ)
-english.FullType=Full installation (GigaAM + offline Whisper and e5 embeddings, ~1.7 GB)
-russian.CompactType=Компактная установка (без Whisper/e5 — докачаются из настроек, ~1.2 ГБ)
-english.CompactType=Compact installation (without Whisper/e5 — downloaded from settings, ~1.2 GB)
-russian.ModelComp=Доп. офлайн-модели: Whisper (англ. речь) + e5-эмбеддинги памяти (~1 ГБ)
-english.ModelComp=Additional offline models: Whisper (English speech) + e5 memory embeddings (~1 GB)
-#else
-russian.FullType=Установка BrainstormBuddy (GigaAM v3 включена, ~1.2 ГБ)
-english.FullType=Install BrainstormBuddy (GigaAM v3 included, ~1.2 GB)
-#endif
+russian.FullType=Полная установка (приложение + офлайн-модели GigaAM и Whisper, ~1.7 ГБ)
+english.FullType=Full installation (application + offline GigaAM and Whisper models, ~1.7 GB)
+russian.ModelComp=Офлайн-модель распознавания речи Whisper large-v3-turbo (обязательная, ~0.6 ГБ) + e5-эмбеддинги памяти, если в бандле
+english.ModelComp=Whisper large-v3-turbo offline speech model (required, ~0.6 GB) + e5 memory embeddings if bundled
 russian.CustomType=Выборочная установка
 english.CustomType=Custom installation
 russian.AppComp=Приложение BrainstormBuddy (включая модель GigaAM v3)
@@ -127,8 +119,8 @@ russian.AutostartTask=Запускать BrainstormBuddy при входе в Wi
 english.AutostartTask=Launch BrainstormBuddy at Windows startup
 russian.AutostartGroup=Автозапуск:
 english.AutostartGroup=Startup options:
-russian.RemovingOld=Удаляю предыдущую версию (Velopack)...
-english.RemovingOld=Removing previous version (Velopack)...
+russian.CloseMcpHostFailed=Не удалось закрыть MCP-хост BrainstormBuddy. Закройте ИИ-агент и повторите установку.
+english.CloseMcpHostFailed=Could not close the BrainstormBuddy MCP host. Close the AI agent and retry setup.
 russian.UpgradeConfirm=Установлена версия %1. Обновить до версии %2?
 english.UpgradeConfirm=Version %1 is installed. Update to version %2?
 russian.ReinstallConfirm=Версия %1 уже установлена. Переустановить (восстановить файлы)?
@@ -141,30 +133,37 @@ russian.CloseAppFailed=Не удалось закрыть BrainstormBuddy. За�
 english.CloseAppFailed=Could not close BrainstormBuddy. Close the application manually and run the installer again.
 russian.CloseMcpHostPrompt=ИИ-агент (Codex/Claude) запустил MCP-хост BrainstormBuddy, и тот держит файл BrainstormBuddy.McpHost.dll — установщик не сможет его заменить. Закрыть MCP-хост и продолжить? Если агент активен, закройте и его: агент сразу запустит хост заново.
 english.CloseMcpHostPrompt=An AI agent (Codex/Claude) started the BrainstormBuddy MCP host, which holds BrainstormBuddy.McpHost.dll, so the installer cannot replace it. Close the MCP host and continue? If the agent is still running, close it too: the agent will start a new host right away.
-russian.CloseMcpHostFailed=Не удалось закрыть MCP-хост BrainstormBuddy. Закройте ИИ-агент (Codex/Claude) и запустите установщик снова.
-english.CloseMcpHostFailed=Could not close the BrainstormBuddy MCP host. Close the AI agent (Codex/Claude) and run the installer again.
+russian.ResetPageCapt=Данные профиля BrainstormBuddy
+english.ResetPageCapt=BrainstormBuddy profile data
+russian.ResetPageDesc=Выберите, сохранять ли данные текущего пользователя.
+english.ResetPageDesc=Choose whether to keep this user's existing profile data.
+russian.ResetPageText=Профиль хранит встречи, транскрипты, память, настройки, журналы, кэш и модели. Сброс необратим. Если есть config.json, мастер сохранит только этот файл в «Документы\BrainstormBuddy». Существующие документы, экспорты и внешние папки останутся на месте.
+english.ResetPageText=The profile contains meetings, transcripts, memory, settings, logs, cache and models. Reset is permanent. If config.json exists, only that file is backed up in Documents\BrainstormBuddy. Existing documents, exports and external folders are kept.
+russian.ResetOptKeep=Сохранить мой профиль (по умолчанию).
+english.ResetOptKeep=Keep my profile (default).
+russian.ResetOptReset=Сбросить профиль (удалятся все данные профиля Buddy, включая встречи и память).
+english.ResetOptReset=Reset profile (all Buddy profile data, including meetings and memory, will be deleted).
+russian.ResetConfirm=Удалить данные стандартного профиля BrainstormBuddy безвозвратно? В резервную копию попадёт только config.json, если он есть. Из этой копии нельзя восстановить встречи, память и журналы.
+english.ResetConfirm=Permanently delete the default BrainstormBuddy profile data? Only config.json, if present, is backed up. Meetings, memory and logs cannot be restored from that backup.
+russian.ResetFailedFmt=Сброс не завершён (код %1). Установка остановлена. Не запускайте приложение. Устраните причину и повторите операцию. Часть данных могла быть удалена.
+english.ResetFailedFmt=Profile reset did not finish (code %1). Setup stopped. Do not launch the app. Resolve the problem before retrying. Some data may already have been deleted.
 
 [Types]
 Name: "full";    Description: "{cm:FullType}"
-#ifdef IncludeWhisper
-; "compact" существует только в Full-сборке: там он выкидывает НЕобязательные
-; Whisper/e5 из компонента model. В Lite (без IncludeWhisper) он был бы бессмысленным
-; дубликатом "full", поэтому скрыт.
-Name: "compact"; Description: "{cm:CompactType}"
-#endif
+; Два типа: «полная» (все компоненты) и «выборочная» (iscustom — там можно
+; снять только НЕфиксированные компоненты, сейчас это опциональный ffmpeg).
 Name: "custom";  Description: "{cm:CustomType}"; Flags: iscustom
 
 [Components]
 ; "app" — фиксированная база: само приложение + ОБЯЗАТЕЛЬНАЯ модель GigaAM v3
-; (дефолтный SttEngine=native3; качать их из настроек нельзя). Никакой тип установки
-; не должен отдавать пользователю приложение без них. Тип "compact" объявлен только
-; под IncludeWhisper — в Lite его имя в Types: нельзя упоминать (ISCC ошибка).
-#ifdef IncludeWhisper
-Name: "app";   Description: "{cm:AppComp}";   Types: full compact custom; Flags: fixed
-Name: "model"; Description: "{cm:ModelComp}"; Types: full
-#else
+; (дефолтный SttEngine=native3; качать их из настроек нельзя).
+; "model" — фиксированный компонент обязательных офлайн-моделей: Whisper
+; large-v3-turbo (транскрибация файлов и английская/смешанная речь) +
+; e5-эмбеддинги памяти, если они в бандле. Flags: fixed — тип «выборочная»
+; не может их снять: без моделей свежая установка молча уходила бы в remote-STT.
 Name: "app";   Description: "{cm:AppComp}";   Types: full custom; Flags: fixed
-#endif
+Name: "model"; Description: "{cm:ModelComp}"; Types: full custom; Flags: fixed
+; Пользователь может снять только ffmpeg.
 #if HaveFfmpeg
 Name: "ffmpeg"; Description: "{cm:FfmpegComp}"; Types: full
 #endif
@@ -180,10 +179,13 @@ Name: "autostart";   Description: "{cm:AutostartTask}"; GroupDescription: "{cm:A
 ; сгенерит дефолты сам. Сюда попадает и THIRD-PARTY-NOTICES.txt — build-installer.sh
 ; кладёт его в publish\app-inno\ (обязательство MIT — приложить копирайты). Отдельная
 ; запись Source не использовалась: при относительном пути ISCC молча не паковал файл.
-Source: "..\..\publish\app-inno\*"; DestDir: "{app}"; Excludes: "models\*,tessdata\*,nemo-speech\*,browser-extension\*,ort-cuda\*,config.json,*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: app
+Source: "..\..\publish\app-inno\*"; DestDir: "{app}"; Excludes: "models\*,tessdata\*,nemo-speech\*,browser-extension\*,docs\*,manuals\*,ort-cuda\*,config.json,*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: app
+Source: "{#Stage}docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion skipifsourcedoesntexist; Components: app
+Source: "{#Stage}manuals\*"; DestDir: "{app}\manuals"; Flags: ignoreversion skipifsourcedoesntexist; Components: app
+Source: "..\..\publish\setup-tools\BBProfileReset.exe"; Flags: dontcopy noencryption
 ; Browser Relay extension (MV3, unpacked): ставится всегда в {app}\browser-extension —
 ; владелец подключает его через chrome://extensions → «Загрузить распакованное».
-Source: "..\..\publish\app-inno\browser-extension\*"; DestDir: "{app}\browser-extension"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: app
+Source: "..\..\publish\app-inno\browser-extension\*"; DestDir: "{app}\browser-extension"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: app
 ; Офлайн-модели GigaAM — в ФИКСИРОВАННОМ компоненте "app": ставятся при ЛЮБОМ типе
 ; установки (включая compact/custom без "model"). Это обязательные файлы:
 ; дефолтный движок — v3 (Audio.SttEngine="native3"), а скачать их из приложения
@@ -205,30 +207,18 @@ Source: "..\..\publish\app-inno\models\Nemotron-3-Diarization.q8_0.gguf"; DestDi
 ; чтобы зависимость OCR была видна в инсталляторе явно, а не «где-то в свипе».
 Source: "..\..\publish\app-inno\tessdata\*"; DestDir: "{app}\tessdata"; Flags: ignoreversion; Components: app
 
-; Локальный TTS-каскад (голос Omni без облака). Silero v4 (~39 МБ) — в ЛЮБОЙ
-; сборке: дешёвый «голос из коробки», CPU-only. Референс-голоса (~1.3 МБ) —
-; тоже везде: нужны Qwen и при докачанном позже движке. skipifsourcedoesntexist:
-; artifacts\tts опционален — при отсутствии первый прогрев докачает модели
-; (LocalTtsModelDownloader, прогресс виден в настройках).
-Source: "..\..\publish\app-inno\models\tts\silero-v4\*"; DestDir: "{app}\models\tts\silero-v4"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: app
+; The official package and its separate model license are required even in custom installs.
+Source: "..\..\publish\app-inno\models\tts\silero-v56\v5_6_ru.pt"; DestDir: "{app}\models\tts\silero-v56"; Flags: ignoreversion; Components: app
+Source: "..\..\publish\app-inno\models\tts\silero-v56\LICENSE.txt"; DestDir: "{app}\models\tts\silero-v56"; Flags: ignoreversion; Components: app
+Source: "..\..\publish\app-inno\models\tts\silero-v56\NOTICE.txt"; DestDir: "{app}\models\tts\silero-v56"; Flags: ignoreversion; Components: app
 Source: "..\..\publish\app-inno\models\tts\voices\*"; DestDir: "{app}\models\tts\voices"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist; Components: app
-#ifdef IncludeWhisper
-; Whisper large-v3-turbo — только в полной «Full»-сборке (офлайн-транскрибация файлов + английский).
+; Whisper обязателен при любом выборе компонентов.
 Source: "..\..\publish\app-inno\models\ggml-large-v3-turbo-q5_0.bin"; DestDir: "{app}\models"; Flags: ignoreversion; Components: model
-#endif
-; 2.61.0: Qwen3-TTS 0.6B ONNX снят с рантайма и из инсталлятора (реализация
-; сохранена в репозитории для ре-энейбла; докачка в рантайме заблокирована —
-; LocalTtsManager._qwenEnabled). Веса не кладём ни в Lite, ни в Full.
-#ifdef IncludeWhisper
-; E5-эмбеддинги памяти (multilingual-e5-small, FP32 ~470 МБ) — только в Full
-; («память из коробки», с 2.16.0). Бандл опционален: если build-installer.sh не
-; положил artifacts\e5 → записи пропускаются, Lite-сценарий «докачать по кнопке»
-; остаётся рабочим (E5ModelDownloader в настройках).
+; E5 — опциональный комплект; при отсутствии доступна загрузка из настроек.
 Source: "..\..\publish\app-inno\models\e5\model.onnx"; DestDir: "{app}\models\e5"; Flags: ignoreversion skipifsourcedoesntexist; Components: model
 Source: "..\..\publish\app-inno\models\e5\sentencepiece.bpe.model"; DestDir: "{app}\models\e5"; Flags: ignoreversion skipifsourcedoesntexist; Components: model
 Source: "..\..\publish\app-inno\models\e5\config.json"; DestDir: "{app}\models\e5"; Flags: ignoreversion skipifsourcedoesntexist; Components: model
 Source: "..\..\publish\app-inno\models\e5\tokenizer_config.json"; DestDir: "{app}\models\e5"; Flags: ignoreversion skipifsourcedoesntexist; Components: model
-#endif
 
 #if HaveFfmpeg
 ; Опциональный бандл ffmpeg (для webm/mkv), если положен в packaging\inno\ffmpeg\.
@@ -256,8 +246,8 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}
 var
   PrevVersion: String;
   UpgradeMode: Boolean;   { True = ставим поверх существующей установки (апгрейд/переустановка) }
-  ConfigResetPage: TInputOptionWizardPage;   { выбор: сбросить настройки или оставить }
-  OldConfigPath: String;                      { %APPDATA%\BrainstormBuddy\config.json }
+  ConfigResetPage: TInputOptionWizardPage;
+  ProfileDir: String;
 
 { --- Процессы, удерживающие файлы установки -------------------------------- }
 { Restart Manager (CloseApplications) умеет закрывать только приложения с окнами.
@@ -495,31 +485,52 @@ begin
   end;
 end;
 
-{ Создаём страницу выбора судьбы старого конфига (показывается только если он есть). }
+{ Keep is the default for upgrades, reinstalls and unattended installations. }
 procedure InitializeWizard();
 begin
   { Подстраховка: если движок успел прочитать легаси bbtest-путь до удаления
     ключа (InitializeSetup), поле каталога возвращаем на дефолт. }
   if IsLegacyBbtestDir(WizardForm.DirEdit.Text) then
     WizardForm.DirEdit.Text := ExpandConstant('{autopf}\{#MyAppName}');
-  OldConfigPath := ExpandConstant('{userappdata}\{#MyAppName}\config.json');
-  ConfigResetPage := CreateInputOptionPage(wpSelectDir,
-    'Настройки предыдущей версии',
-    'Обнаружены настройки от прошлой установки.',
-    'Старый конфиг может конфликтовать с новой версией (устаревшие адреса серверов, дубли пресетов). Что сделать?',
-    True, False);
-  ConfigResetPage.Add('Сбросить к новым настройкам (рекомендуется). Старый конфиг сохранится в резервную копию в «Документах».');
-  ConfigResetPage.Add('Оставить мои старые настройки (режим совместимости).');
+  ProfileDir := ExpandConstant('{userappdata}\{#MyAppName}');
+  ConfigResetPage := CreateInputOptionPage(wpSelectDir, CustomMessage('ResetPageCapt'),
+    CustomMessage('ResetPageDesc'), CustomMessage('ResetPageText'), True, False);
+  ConfigResetPage.Add(CustomMessage('ResetOptKeep'));
+  ConfigResetPage.Add(CustomMessage('ResetOptReset'));
   ConfigResetPage.SelectedValueIndex := 0;
 end;
 
-{ На апгрейде/переустановке пропускаем избыточные страницы — папка и группа уже известны.
-  Страницу сброса конфига показываем только если старый конфиг реально существует. }
+{ A profile can contain meetings even without config.json. }
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   Result := UpgradeMode and ((PageID = wpWelcome) or (PageID = wpSelectDir) or (PageID = wpSelectProgramGroup));
   if PageID = ConfigResetPage.ID then
-    Result := not FileExists(OldConfigPath);
+    Result := not DirExists(ProfileDir);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (CurPageID = ConfigResetPage.ID) and (ConfigResetPage.SelectedValueIndex = 1) then
+    Result := MsgBox(CustomMessage('ResetConfirm'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var Code: Integer;
+begin
+  Result := '';
+  if WizardSilent() or (ConfigResetPage.SelectedValueIndex <> 1) then Exit;
+  if not EnsureProcessesClosed(False) then begin
+    Result := FmtMessage(CustomMessage('ResetFailedFmt'), ['busy']);
+    Exit;
+  end;
+  ExtractTemporaryFile('BBProfileReset.exe');
+  Code := -1;
+  if not ExecAsOriginalUser(ExpandConstant('{tmp}\BBProfileReset.exe'), '"' + ProfileDir + '"',
+      '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    Result := FmtMessage(CustomMessage('ResetFailedFmt'), [IntToStr(Code)])
+  else
+    ConfigResetPage.SelectedValueIndex := 0;
 end;
 
 { Удаляет прежнюю установку через Velopack, чтобы не было двух копий.
@@ -562,7 +573,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  ExportDir, BackupDir, BackupPath: String;
+  ExportDir: String;
 begin
   if CurStep = ssInstall then
   begin
@@ -575,26 +586,6 @@ begin
       RemoveOldVelopack;
     except
       Log('RemoveOldVelopack failed (ignored): ' + GetExceptionMessage);
-    end;
-
-    { Сброс настроек по выбору пользователя: старый config.json → бэкап в «Документы»,
-      оригинал удаляем, чтобы приложение создало свежие дефолты. Резюме/пресеты внутри
-      бэкапа сохранены — восстановимо. При «совместимости» конфиг не трогаем.
-      Под /SILENT страница выбора не показывалась → конфиг юзера НЕ трогаем. }
-    if not WizardSilent() and FileExists(OldConfigPath) and (ConfigResetPage.SelectedValueIndex = 0) then
-    begin
-      BackupDir := ExpandConstant('{userdocs}\{#MyAppName}');
-      ForceDirectories(BackupDir);
-      BackupPath := BackupDir + '\config.backup-' + GetDateTimeString('yyyymmdd_hhnnss', #0, #0) + '.json';
-      if CopyFile(OldConfigPath, BackupPath, False) then
-      begin
-        if DeleteFile(OldConfigPath) then
-          Log('Config reset: бэкап в ' + BackupPath + ', оригинал удалён')
-        else
-          Log('Config reset: ВНИМАНИЕ — оригинал не удалился (залочен?), приложение будет читать старый: ' + OldConfigPath);
-      end
-      else
-        Log('Config reset: не удалось создать бэкап, оставляю старый конфиг');
     end;
   end;
 

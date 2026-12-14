@@ -26,10 +26,12 @@ public sealed class LlmProviderProfile
     public List<string> ModelPresets { get; set; } = new();
     public string PrivacyNote { get; set; } = "";
     public string ReasoningEffort { get; set; } = "low"; // "" = не слать поле reasoning
-    public bool IsBuiltIn { get; set; }
-    // Бэкенд принимает ТОЛЬКО потоковые ответы: stream=false → 400
-    // «Stream must be set to true» (так устроен бэкенд подписки ChatGPT/Codex).
+    /// <summary>Уровни reasoning effort, которые backend провайдера реально
+    /// принимает (null — дефолт протокола: см. ChatProviderSwitcher.EffortOptionsFor).
+    /// Задаётся для провайдеров с нестандартным набором уровней.</summary>
+    public List<string>? EffortLevels { get; set; } = null;
     public bool RequiresStreaming { get; set; }
+    public bool IsBuiltIn { get; set; }
 
     public LlmProviderProfile Clone() => new()
     {
@@ -39,6 +41,7 @@ public sealed class LlmProviderProfile
         DeltaPath = DeltaPath,
         UsagePath = UsagePath, ModelPresets = new List<string>(ModelPresets),
         PrivacyNote = PrivacyNote, ReasoningEffort = ReasoningEffort, IsBuiltIn = IsBuiltIn,
+        EffortLevels = EffortLevels == null ? null : new List<string>(EffortLevels),
         RequiresStreaming = RequiresStreaming
     };
 
@@ -219,9 +222,10 @@ public static class LlmProviderRegistry
 public static class LlmRequestHeaders
 {
     public static void Apply(HttpClient http, ApiConfig api, string sessionId)
+        => Apply(http.DefaultRequestHeaders, LlmProviderRegistry.Resolve(api), api.ApiKey, api.ChatModel, sessionId);
+
+    internal static void Apply(HttpRequestHeaders headers, LlmProviderProfile profile, string apiKey, string? model, string sessionId)
     {
-        var profile = LlmProviderRegistry.Resolve(api);
-        var headers = http.DefaultRequestHeaders;
 
         headers.Authorization = null;
         headers.Remove("x-api-key");
@@ -230,12 +234,12 @@ public static class LlmRequestHeaders
             case "none":
                 break;
             case "x-api-key":
-                if (!string.IsNullOrEmpty(api.ApiKey))
-                    headers.TryAddWithoutValidation("x-api-key", api.ApiKey);
+                if (!string.IsNullOrEmpty(apiKey))
+                    headers.TryAddWithoutValidation("x-api-key", apiKey);
                 break;
             default: // "bearer"
-                if (!string.IsNullOrEmpty(api.ApiKey))
-                    headers.Authorization = new AuthenticationHeaderValue("Bearer", api.ApiKey);
+                if (!string.IsNullOrEmpty(apiKey))
+                    headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
                 break;
         }
 
@@ -245,7 +249,7 @@ public static class LlmRequestHeaders
             headers.Remove(name);
             var v = value.Replace("{session}", sessionId);
             if (v.Contains("{model}", StringComparison.Ordinal))
-                v = v.Replace("{model}", api.ChatModel ?? "");
+                v = v.Replace("{model}", model ?? "");
             headers.TryAddWithoutValidation(name, v);
         }
 

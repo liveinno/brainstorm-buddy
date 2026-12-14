@@ -1,13 +1,13 @@
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Input;
+using Button = System.Windows.Controls.Button;
 
 namespace BrainstormBuddy;
 
 /// <summary>
-/// Модальный диалог в стиле приложения (тёмная тема через DynamicResource),
-/// заменяющий системный MessageBox (бэклог №59). Создаётся только через
-/// <see cref="AppMessageBox.Show"/> — конструкторы недоступны снаружи.
-/// Кнопки локализованы ключами L_Msg_Ok/Yes/No/Cancel с фолбэком на английский.
+/// Модальный диалог в теме Buddy. Создаётся через AppMessageBox.
 /// </summary>
 public partial class StyledMessageBox : Window
 {
@@ -16,11 +16,16 @@ public partial class StyledMessageBox : Window
     /// <summary>Выбранная кнопка (читается AppMessageBox.Show после ShowDialog).</summary>
     internal MessageBoxResult Result => _result;
 
-    internal StyledMessageBox(string text, string caption, MessageBoxButton buttons, MessageBoxImage icon)
+    private StyledMessageBox(string text, string caption)
     {
         InitializeComponent();
         Title = caption;
         MessageText.Text = text;
+    }
+
+    internal StyledMessageBox(string text, string caption, MessageBoxButton buttons, MessageBoxImage icon)
+        : this(text, caption)
+    {
         ApplyIcon(icon);
         BuildButtons(buttons);
 
@@ -28,6 +33,28 @@ public partial class StyledMessageBox : Window
         // OK-диалог → OK, всё остальное → Cancel.
         _result = buttons == MessageBoxButton.OK ? MessageBoxResult.OK : MessageBoxResult.Cancel;
     }
+
+    internal StyledMessageBox(string text, string caption, string acceptText, string automationId, string automationPrefix)
+        : this(text, caption)
+    {
+        WindowStyle = WindowStyle.None;
+        DialogFrame.BorderThickness = new Thickness(1);
+        ConfirmHeader.Visibility = Visibility.Visible;
+        AutomationProperties.SetAutomationId(this, automationId);
+        AutomationProperties.SetAutomationId(MessageText, automationPrefix + "Message");
+        AutomationProperties.SetAutomationId(CloseButton, automationPrefix + "Close");
+
+        _result = MessageBoxResult.Cancel;
+        var cancel = AddButton(App.TT("L_Msg_Cancel", "Cancel"), MessageBoxResult.Cancel, isDefault: true, isCancel: true);
+        var accept = AddButton(acceptText, MessageBoxResult.Yes, isPrimary: true);
+        AutomationProperties.SetAutomationId(cancel, automationPrefix + "Cancel");
+        AutomationProperties.SetAutomationId(accept, automationPrefix + "Accept");
+        FocusManager.SetFocusedElement(this, cancel);
+    }
+
+    private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
+
+    private void OnHeaderMouseDown(object sender, MouseButtonEventArgs e) => DragMove();
 
     private void ApplyIcon(MessageBoxImage icon)
     {
@@ -74,16 +101,21 @@ public partial class StyledMessageBox : Window
 
     private void AddButton(string resourceKey, string fallback, MessageBoxResult result,
                            bool isDefault = false, bool isCancel = false)
+        => AddButton(System.Windows.Application.Current?.TryFindResource(resourceKey) as string ?? fallback,
+            result, isDefault, isCancel, isPrimary: isDefault);
+
+    private Button AddButton(string label, MessageBoxResult result,
+                             bool isDefault = false, bool isCancel = false, bool isPrimary = false)
     {
-        var btn = new System.Windows.Controls.Button
+        var btn = new Button
         {
-            Content = System.Windows.Application.Current?.TryFindResource(resourceKey) as string ?? fallback,
+            Content = label,
             MinWidth = 76,
             IsDefault = isDefault,
             IsCancel = isCancel,
             Margin = new Thickness(ButtonsPanel.Children.Count > 0 ? 8 : 0, 0, 0, 0)
         };
-        if (isDefault && TryFindResource("PrimaryActionButton") is Style style)
+        if (isPrimary && TryFindResource("PrimaryActionButton") is Style style)
             btn.Style = style;
         btn.Click += (_, _) =>
         {
@@ -91,6 +123,7 @@ public partial class StyledMessageBox : Window
             DialogResult = true;
         };
         ButtonsPanel.Children.Add(btn);
+        return btn;
     }
 }
 
@@ -104,8 +137,14 @@ public static class AppMessageBox
     public static MessageBoxResult Show(Window? owner, string text, string caption,
         MessageBoxButton buttons = MessageBoxButton.OK,
         MessageBoxImage icon = MessageBoxImage.None)
+        => ShowOwned(new StyledMessageBox(text, caption, buttons, icon), owner);
+
+    internal static bool Confirm(Window owner, string text, string caption, string acceptText,
+        string automationId, string automationPrefix)
+        => ShowOwned(new StyledMessageBox(text, caption, acceptText, automationId, automationPrefix), owner) == MessageBoxResult.Yes;
+
+    private static MessageBoxResult ShowOwned(StyledMessageBox dlg, Window? owner)
     {
-        var dlg = new StyledMessageBox(text, caption, buttons, icon);
         // Owner можно задать только на окно с живым hwnd. IsLoaded НЕ эквивалентен:
         // 17.10 14:23 Application Error — пикер закрылся, IsLoaded ещё true, hwnd
         // уже сгорел → InvalidOperationException убила процесс. Проверяем Handle

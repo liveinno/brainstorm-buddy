@@ -16,7 +16,8 @@ public sealed record ProjectSuggestion(
 
 /// <summary>
 /// Детектор накопившейся темы (BB-083 §2.2, plan Этап B.3): ищет повторяющиеся
-/// неразмеченные кластеры — ≥3 треда ИЛИ ≥8 фактов, объединённых общим
+/// неразмеченные кластеры — ≥3 треда (тред засчитывается только с ≥10
+/// осмысленных сообщений) ИЛИ ≥8 фактов, объединённых общим
 /// не-generic ключевым словом/сущностью — и возвращает мягкие предложения
 /// для карточек в MemoryCenterWindow. Ничего не создаёт автоматически и не
 /// показывает попапов.
@@ -25,6 +26,10 @@ public sealed class ProjectSuggestionService
 {
     private const int MinThreads = 3;
     private const int MinItems = 8;
+    /// <summary>Тред — доказательство темы только с реальным контекстом: ≥10
+    /// осмысленных (непустых) сообщений. Пара коротких чатов с общим словом в
+    /// заголовке карточку проекта не оправдывает.</summary>
+    private const int MinThreadMessages = 10;
     private const int MaxSuggestions = 5;
     private const int MaxSamples = 4;
 
@@ -37,6 +42,14 @@ public sealed class ProjectSuggestionService
         "обучение", "курс", "разговор", "обсуждение", "информация", "данные",
         "новый", "новая", "новое", "старый", "хорошо", "плохо", "сейчас",
         "потом", "завтра", "сегодня", "вчера", "файл", "текст", "пример",
+        // Участники и механика самого чата — кластер «Пользователь» не проект.
+        "пользователь", "пользователя", "пользователю", "пользователем",
+        "ассистент", "модель", "агент", "бадди", "buddy", "secret", "секрет",
+        "omni", "омни", "чат", "тред", "сообщение", "сообщения",
+        "привет", "спасибо", "пожалуйста",
+        "нужно", "можно", "сделать", "проверить", "найти", "показать", "сказать",
+        "user", "assistant", "model", "agent", "message", "thread", "chat",
+        "system", "prompt", "промпт",
     };
 
     private readonly IMemoryStore _store;
@@ -64,9 +77,11 @@ public sealed class ProjectSuggestionService
             foreach (var t in SpaceTextScoring.Tokenize(p.Name))
                 projectNameTokens.Add(t);
 
-        // Группа «тред»: треды без проекта, сгруппированные по общему токену.
+        // Группа «тред»: треды без проекта и с ≥MinThreadMessages осмысленными
+        // сообщениями, сгруппированные по общему токену заголовка.
         var threads = _store.ListMeetings(limit: 500)
-            .Where(m => m.ProjectId is null && !string.IsNullOrWhiteSpace(m.Title))
+            .Where(m => m.ProjectId is null && !string.IsNullOrWhiteSpace(m.Title)
+                && MeaningfulSegmentCount(m.Id) >= MinThreadMessages)
             .ToList();
 
         // Кластеризация по ключевым токенам: token → (threads, items, areaId).
@@ -146,6 +161,11 @@ public sealed class ProjectSuggestionService
         }
         return Task.FromResult<IReadOnlyList<ProjectSuggestion>>(suggestions);
     }
+
+    /// <summary>Осмысленные сообщения треда — сегменты с непустым текстом
+    /// (пустые сегменты — технический шум, а не контекст темы).</summary>
+    private int MeaningfulSegmentCount(long meetingId) =>
+        _store.GetSegments(meetingId).Count(s => !string.IsNullOrWhiteSpace(s.Text));
 
     /// <summary>Ключевые токены текста: информативные, не generic, длина ≥ 4
     /// (короткие слова шумят кластеры).</summary>

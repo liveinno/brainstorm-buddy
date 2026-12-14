@@ -1,5 +1,6 @@
 ﻿using System.Buffers.Binary;
 using System.Diagnostics;
+using BrainstormBuddy.Services;
 
 
 
@@ -288,6 +289,7 @@ public sealed class TesseractRecognizer : ITextRecognizer, IDisposable
         lock (_gate)
         {
             if (_engine is null) return RecognitionResult.Empty;
+            using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Ocr);
 
             using var pix = Pix.LoadFromMemory(EncodeBmp(image));
             using var page = _engine.Process(pix);

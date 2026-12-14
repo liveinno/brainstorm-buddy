@@ -14,12 +14,19 @@ public enum SttAccel { Auto, Cpu, DirectML }
 public sealed class GigaamOnnxSession : IDisposable
 {
     private readonly InferenceSession _session;
+    private readonly OrtArenaFootprint _footprint;
+    // DirectML forbids overlapping Run calls on one InferenceSession. Live audio,
+    // file recognition and warm-up share it, including during device changes.
+    private readonly object _runGate = new();
+    private bool _disposed;
     public string ActiveProvider { get; }
 
     public GigaamOnnxSession(string modelPath, SttAccel accel = SttAccel.Cpu, int gpuDevice = 0,
                              LoggingService? logger = null)
     {
-        var opts = new SessionOptions { GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL };
+        using var opts = new SessionOptions { GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+            IntraOpNumThreads = Math.Clamp(Environment.ProcessorCount / 3, 1, 4), InterOpNumThreads = 1 };
+        opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
         ActiveProvider = "CPU";
         if (accel == SttAccel.DirectML)
         {
@@ -42,10 +49,20 @@ public sealed class GigaamOnnxSession : IDisposable
             }
         }
         _session = new InferenceSession(modelPath, opts);
+        _footprint = new OrtArenaFootprint(BuddyWorkModule.Stt, _session);
     }
 
     /// <summary>features [64][T] → log_probs [T'][vocab].</summary>
     public float[][] Run(float[][] features)
+    {
+        lock (_runGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return RunCore(features);
+        }
+    }
+
+    private float[][] RunCore(float[][] features)
     {
         int mels = features.Length;
         int frames = features[0].Length;
@@ -77,5 +94,14 @@ public sealed class GigaamOnnxSession : IDisposable
         return logp;
     }
 
-    public void Dispose() => _session.Dispose();
+    public void Dispose()
+    {
+        lock (_runGate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _footprint.Dispose();
+            _session.Dispose();
+        }
+    }
 }

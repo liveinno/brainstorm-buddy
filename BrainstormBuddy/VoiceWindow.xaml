@@ -110,6 +110,8 @@
             BorderThickness="1"
             CornerRadius="16"
             MouseLeftButtonDown="OnPetAreaMouseDown"
+            MouseMove="OnPetAreaMouseMove"
+            MouseLeftButtonUp="OnPetAreaMouseUp"
             Loaded="OnFaceThemeHostLoaded" Unloaded="OnFaceThemeHostUnloaded"
             SnapsToDevicePixels="True">
         <!-- Тема 3D-головы: автоподстройка под фон за окном или ручной фикс. -->

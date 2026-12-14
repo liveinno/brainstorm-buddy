@@ -1,20 +1,31 @@
 #!/usr/bin/env bash
-# Сборка инсталляторов BrainstormBuddy — две версии:
-#   • Lite  → installer-inno/BrainstormBuddy-Setup-Lite.exe  (~0.7 ГБ): приложение + GigaAM v3.
-#   • Full  → installer-inno/BrainstormBuddy-Setup-Full.exe  (~1.3 ГБ):  + офлайн Whisper.
-# Шаги: self-contained publish → копируем модели → ISCC дважды (Lite без ключа, Full с /DIncludeWhisper).
+# Единственный дистрибутив: BrainstormBuddy-Setup-Full.exe (win-x64, с Whisper).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ISCC="${ISCC:-/c/Users/$USERNAME/AppData/Local/Programs/Inno Setup 6/ISCC.exe}"
 WHISPER_NAME="ggml-large-v3-turbo-q5_0.bin"
-# Куда класть готовые установщики. По умолчанию — installer-inno (как всегда).
-# Переопределение нужно, когда прошлый установщик ещё запущен у пользователя:
-# файл .exe в installer-inno занят, ISCC не может его перезаписать — тогда
-# собираем в отдельный каталог и подменяем файлы, когда пользователь закроет
-# старый мастер.
+WHISPER_SRC="artifacts/whisper/$WHISPER_NAME"
+# Не используем модель из профиля владельца и не выпускаем урезанный setup.
+if [[ ! -f "$WHISPER_SRC" || ! -s "$WHISPER_SRC" ]]; then
+  echo "ОШИБКА: для Full нужен непустой файл $WHISPER_SRC. Сборка остановлена." >&2
+  exit 3
+fi
+
+BB_VER=$(sed -nE 's@^[[:space:]]*<Version>([0-9]+\.[0-9]+\.[0-9]+)</Version>[[:space:]]*$@\1@p' BrainstormBuddy/BrainstormBuddy.csproj)
+ISS_VER=$(sed -nE 's/^#define MyAppVersion "([^"]+)"[[:space:]]*$/\1/p' packaging/inno/BrainstormBuddy.iss)
+if [[ -z "$BB_VER" || "$BB_VER" != "$ISS_VER" ]]; then
+  echo "ОШИБКА: версии приложения и ISS должны совпадать ($BB_VER / $ISS_VER)." >&2
+  exit 4
+fi
 OUT_DIR="${OUT_DIR:-installer-inno}"
 mkdir -p "$OUT_DIR"
+OUT_WIN=$(cygpath -aw "$OUT_DIR")
+# Не раскрываем локальный каталог сборки в CodeView/PDB-метаданных DLL.
+SOURCE_ROOT="$(cygpath -aw .)"
+PUBLISH_PATH_FLAGS=(-p:DeterministicSourcePaths=true "-p:PathMap=$SOURCE_ROOT=/_/src")
+# Удаляем только прежние выходы упаковщика. Не выдаём старый манифест за новый.
+rm -f -- "$OUT_DIR"/BrainstormBuddy-Setup-{Lite,Full}.exe "$OUT_DIR"/BrainstormBuddy-Setup-{Lite,Full}-*.bin "$OUT_DIR"/SHA256SUMS.txt
 
 # Чистим целевую папку publish полностью: dotnet publish инкрементален и НЕ удаляет
 # файлы, которых больше нет в графе зависимостей. Иначе сироты вроде старого
@@ -23,19 +34,19 @@ mkdir -p "$OUT_DIR"
 rm -rf publish/app-inno
 
 echo "[1/4] Публикация self-contained (win-x64)…"
-dotnet publish BrainstormBuddy/BrainstormBuddy.csproj -c Release -r win-x64 \
-  --self-contained true -o publish/app-inno --nologo -v minimal
+dotnet publish BrainstormBuddy/BrainstormBuddy.csproj -f net10.0-windows10.0.19041 -c Release -r win-x64 \
+  --self-contained true -o publish/app-inno --nologo -v minimal "${PUBLISH_PATH_FLAGS[@]}"
 
 # MCP-хост (stdio-процесс, которым пользуются внешние агенты) — самостоятельный
 # exe, публикуется В ТУ ЖЕ папку app-inno рядом с основным. Иначе его не будет
 # в инсталляторе и входящее подключение агентов не заработает.
 dotnet publish BrainstormBuddy.McpHost/BrainstormBuddy.McpHost.csproj -c Release -r win-x64 \
-  --self-contained true -o publish/app-inno --nologo -v minimal
+  --self-contained true -o publish/app-inno --nologo -v minimal "${PUBLISH_PATH_FLAGS[@]}"
 
 # Проверяем, что корневой onnxruntime.dll — сборка из DirectML-пакета (с экспортом
 # OrtSessionOptionsAppendExecutionProvider_DML). Инкрементальный publish мог оставить
 # чужую версию от старых native-пакетов → GPU-режим молча падал бы на CPU.
-DML_ORT="${NUGET_PACKAGES:-$HOME/.nuget/packages}/microsoft.ml.onnxruntime.directml/1.24.4/runtimes/win-x64/native/onnxruntime.dll"
+DML_ORT="${NUGET_PACKAGES:-${HOME:-$USERPROFILE}/.nuget/packages}/microsoft.ml.onnxruntime.directml/1.24.4/runtimes/win-x64/native/onnxruntime.dll"
 if [ -f "$DML_ORT" ] && [ -f publish/app-inno/onnxruntime.dll ]; then
   if ! cmp -s "$DML_ORT" publish/app-inno/onnxruntime.dll; then
     echo "ОШИБКА: publish/app-inno/onnxruntime.dll ≠ DirectML-сборка 1.24.4." >&2
@@ -118,7 +129,7 @@ fi
 cp -f "$GGUF_FOUND" publish/app-inno/models/Nemotron-3-Diarization.q8_0.gguf
 echo "      + Nemotron-3-Diarization GGUF скопирован"
 # THIRD-PARTY-NOTICES кладём в свип publish\* (Source ..\..\THIRD-PARTY... ISCC молча не паковал).
-cp -f THIRD-PARTY-NOTICES.txt publish/app-inno/
+cp -f THIRD-PARTY-NOTICES.txt LICENSE publish/app-inno/
 
 # Browser Relay extension (MV3, unpacked) — обязательная часть поставки:
 # ставится в {app}\browser-extension, владелец грузит его через
@@ -130,80 +141,57 @@ fi
 mkdir -p publish/app-inno/browser-extension
 cp -f browser-extension/* publish/app-inno/browser-extension/
 
-# В поставку входит только русское руководство пользователя PDF текущей версии.
-# Версию берём из csproj, чтобы старые руководства не попали в установщик.
-BB_VER=$(grep -oP '<Version>\s*\K[^<\s]+' BrainstormBuddy/BrainstormBuddy.csproj)
-if [ -z "$BB_VER" ]; then
-  echo "ОШИБКА: не удалось прочитать <Version> из BrainstormBuddy/BrainstormBuddy.csproj" >&2
-  exit 4
+# В публичную поставку входят оба проверенных пользовательских PDF текущей версии.
+DOCS=publish/app-inno/docs
+MANUALS=publish/app-inno/manuals
+rm -rf -- "$DOCS" "$MANUALS"
+mkdir -p "$DOCS" "$MANUALS"
+# Версия руководств не обязана совпадать с BB_VER: точечный фикс переиспользует
+# принятые PDF фиксированной версии. GUIDE_VERSION=<ver> задаёт её явно — без
+# переменной берётся BB_VER (старое поведение). Никакого «последнего наличного»:
+# отсутствие файла остаётся ошибкой.
+GUIDE_VER="${GUIDE_VERSION:-$BB_VER}"
+if [[ "$GUIDE_VER" != "$BB_VER" ]]; then
+  echo "      Руководства: переиспользуем принятые PDF версии $GUIDE_VER для сборки $BB_VER"
 fi
-# Чистим целевую папку: publish переиспользуется между версиями, и без чистки
-# в инсталлятор утекут руководства прошлых версий (виден рост Setup.exe на ~40 МБ).
-rm -rf publish/app-inno/docs
-mkdir -p publish/app-inno/docs
-shopt -s nullglob
-
-USER_PDF="docs/manuals/Руководство_пользователя_BrainstormBuddy_${BB_VER}.pdf"
-if [ ! -f "$USER_PDF" ]; then
-  echo "ОШИБКА: нет русского PDF-руководства пользователя для ${BB_VER}." >&2
-  exit 4
-fi
-cp -f "$USER_PDF" publish/app-inno/docs/
-echo "      + руководство пользователя RU PDF ${BB_VER} скопировано в publish/app-inno/docs"
-
-# Ищем модель Whisper для Full-сборки: сначала репозиторный artifacts/whisper, затем %APPDATA%.
-WHISPER_SRC=""
-CANDIDATES=("artifacts/whisper/$WHISPER_NAME")
-if [ -n "${APPDATA:-}" ]; then
-  CANDIDATES+=("$(cygpath "$APPDATA" 2>/dev/null)/BrainstormBuddy/models/$WHISPER_NAME")
-fi
-for c in "${CANDIDATES[@]}"; do
-  [ -f "$c" ] && { WHISPER_SRC="$c"; break; }
-done
-
-BUILD_FULL=0
-if [ -n "$WHISPER_SRC" ]; then
-  echo "      + Whisper найден ($WHISPER_SRC) → будет Full-сборка"
-  cp -f "$WHISPER_SRC" publish/app-inno/models/
-  BUILD_FULL=1
-else
-  echo "      ! Whisper-модель не найдена (положи $WHISPER_NAME в artifacts/whisper/) — соберу только Lite"
-fi
-
-# E5-эмбеддинги памяти (multilingual-e5-small FP32, ~470 МБ) — опциональный бандл,
-# только для Full (под IncludeWhisper в .iss). artifacts/e5/ нет → warn+skip:
-# Full собирается, e5 докачивается по кнопке в настройках.
-if [ "$BUILD_FULL" = "1" ]; then
-  if [ -f "artifacts/e5/model.onnx" ]; then
-    mkdir -p publish/app-inno/models/e5
-    cp -f artifacts/e5/model.onnx publish/app-inno/models/e5/
-    cp -f artifacts/e5/sentencepiece.bpe.model publish/app-inno/models/e5/ 2>/dev/null \
-      || echo "      ! artifacts/e5/sentencepiece.bpe.model не найден — E5 без токенизера бесполезен"
-    cp -f artifacts/e5/config.json artifacts/e5/tokenizer_config.json publish/app-inno/models/e5/ 2>/dev/null || true
-    echo "      + E5-модель из artifacts/e5 → бандл в Full (память из коробки)"
-  else
-    echo "      ! artifacts/e5/model.onnx не найден — Full соберётся без e5 (память докачается по кнопке)"
+stage_user_guide() {
+  local alias=$2 src="docs/manuals/${1}_${GUIDE_VER}.pdf"
+  if [[ ! -s "$src" ]]; then
+    echo "ОШИБКА: нет руководства текущей версии: $src" >&2
+    exit 4
   fi
-fi
+  cp -- "$src" "$DOCS/"
+  cp -- "$src" "$MANUALS/$alias.pdf"
+}
+stage_user_guide Руководство_пользователя_BrainstormBuddy BrainstormBuddy_User_Guide_RU
+stage_user_guide BrainstormBuddy_User_Guide BrainstormBuddy_User_Guide_EN
 
-# Локальный TTS-каскад. Silero v4 (~39 МБ) и референс-голоса (~1.3 МБ) — в обе
-# сборки (Lite включительно: «голос из коробки» для локального каскада).
-# 2.61.0: Qwen3-TTS 0.6B ONNX (~5.6 ГБ) снят с рантайма и из инсталлятора —
-# каталог не копируем даже если есть в artifacts/tts; докачка в приложении
-# заблокирована (LocalTtsManager._qwenEnabled), веса не нужны ни в одной сборке.
-# artifacts/tts опционален (в .gitignore): при отсутствии warn+skip — первый
-# прогрев докачает Silero в %APPDATA%\BrainstormBuddy\models\tts.
-if [ -d artifacts/tts ]; then
-  mkdir -p publish/app-inno/models/tts
-  for d in silero-v4 voices; do
-    if [ -d "artifacts/tts/$d" ]; then
-      cp -rf "artifacts/tts/$d" publish/app-inno/models/tts/
-      echo "      + TTS $d → models/tts (Silero/голоса — в Lite и Full)"
-    fi
+cp -- "$WHISPER_SRC" "publish/app-inno/models/$WHISPER_NAME"
+# E5 опционален. Не поставляем модель без токенизатора.
+if [[ -s artifacts/e5/model.onnx && -s artifacts/e5/sentencepiece.bpe.model ]]; then
+  mkdir -p publish/app-inno/models/e5
+  cp -- artifacts/e5/{model.onnx,sentencepiece.bpe.model} publish/app-inno/models/e5/
+  for f in artifacts/e5/{config,tokenizer_config}.json; do
+    if [[ -f "$f" ]]; then cp -- "$f" publish/app-inno/models/e5/; fi
   done
 else
-  echo "      ! artifacts/tts отсутствует — Silero докачается при первом запуске"
+  echo "      E5 не включён: модель и токенизатор можно скачать из настроек."
 fi
+
+# Full runs offline. Never silently produce a setup with no TTS or substitute v4.
+silero_dir=artifacts/tts/silero-v56
+silero_sha=04cc9b1d08ce38bcaa9d02c488d80d3e6806d17f7eaa7c95982f36a3cbf50b2e
+silero_stage=publish/app-inno/models/tts/silero-v56
+if [[ ! -f "$silero_dir/v5_6_ru.pt" || $(wc -c < "$silero_dir/v5_6_ru.pt") -ne 147664410 ]]; then
+  echo "ОШИБКА: для Full нужен официальный $silero_dir/v5_6_ru.pt (147664410 байт)." >&2
+  exit 3
+fi
+mkdir -p "$silero_stage"
+cp -- "$silero_dir/v5_6_ru.pt" "$silero_stage/"
+printf '%s  %s\n' "$silero_sha" "$silero_stage/v5_6_ru.pt" | sha256sum -c -
+cp -- packaging/licenses/Silero-CC-BY-NC-SA-4.0.txt "$silero_stage/LICENSE.txt"
+cp -- packaging/licenses/Silero-NOTICE.txt "$silero_stage/NOTICE.txt"
+if [[ -d artifacts/tts/voices ]]; then cp -R -- artifacts/tts/voices publish/app-inno/models/tts/; fi
 
 # 2.61.0: страхуемся от «протекших» артефактов Qwen в publish — старый
 # инкрементальный каталог весов и ort-cuda (~277 МБ, нужны только CUDA-сессии
@@ -213,41 +201,35 @@ fi
 rm -rf publish/app-inno/models/tts/qwen3-tts-0.6b-onnx \
        publish/app-inno/ort-cuda
 
-echo "[3/4] Компиляция Lite (только GigaAM)…"
-# Сносим инсталляторы прошлых прогонов: иначе при Lite-only сборке устаревший
-# BrainstormBuddy-Setup-Full.exe попал бы в SHA256SUMS — хэш «не этой сборки»
-# прошёл бы как доказательство. (nullglob включён выше → пустой rm безопасен.)
-rm -f "$OUT_DIR"/BrainstormBuddy-Setup-*.exe "$OUT_DIR"/BrainstormBuddy-Setup-*.bin
-# MSYS_NO_PATHCONV — иначе git-bash конвертирует аргумент /D... в путь и ISCC падает.
-MSYS_NO_PATHCONV=1 "$ISCC" /O"$OUT_DIR" packaging/inno/BrainstormBuddy.iss
+# Малый автономный помощник для PrepareToInstall. Использует системный .NET
+# Framework 4.x; ни установленный Buddy, ни dotnet в PATH пользователя не нужны.
+CSC="$(cygpath -u "${WINDIR:-${SystemRoot:-C:/Windows}}")/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+mkdir -p publish/setup-tools
+MSYS_NO_PATHCONV=1 "$CSC" /nologo /optimize+ /warnaserror+ /platform:x64 /target:exe \
+  "/out:$(cygpath -aw publish/setup-tools/BBProfileReset.exe)" "$(cygpath -aw packaging/inno/ProfileReset.cs)"
 
-if [ "$BUILD_FULL" = "1" ]; then
-  echo "      Компиляция Full (+ Whisper)…"
-  MSYS_NO_PATHCONV=1 "$ISCC" /O"$OUT_DIR" /DIncludeWhisper packaging/inno/BrainstormBuddy.iss
-fi
-echo "[4/4] SHA256SUMS + готово:"
-# Контрольные суммы релиза: инсталляторы + офлайн-модели и файлы движков.
-# tessdata (rus/eng/osd) — обязательные модели OCR: ставятся компонентом app и
-# из приложения не докачиваются, поэтому тоже входят в суммы. Whisper/e5 —
-# только если попали в publish (Lite без них). Пути пишем от корня репо.
-# LF обязателен: CRLF-концы строк GNU `sha256sum -c` читает как часть имени.
-# `-b` ставит `*file` — маркер бинарного режима для GNU coreutils. Git Bash
-# везёт BusyBox sha256sum 0.8.0, который маркер при `-c` игнорирует и читает
-# text-mode → ложный FAILED на бинарниках; проверять через PowerShell
-# (см. docs/INSTALLER.md §11) или сравнивать прямой пересчёт хэша.
-# e5 — опциональный бандл (Full без artifacts/e5, Lite всегда): нерасширившийся
-# glob в sha256sum — это ошибка "No such file", из-за которой Lite-сборка падала
-# на последнем шаге. Поэтому каталог добавляется только если он существует.
+echo "[3/4] Компиляция Full (+ Whisper)…"
+MSYS_NO_PATHCONV=1 "$ISCC" "/O$OUT_WIN" packaging/inno/BrainstormBuddy.iss
+FULL_EXE="$OUT_DIR/BrainstormBuddy-Setup-Full.exe"
+[[ -s "$FULL_EXE" ]] || { echo "ОШИБКА: ISCC не создал $FULL_EXE." >&2; exit 5; }
+echo "[4/4] SHA256SUMS (Full, модели, руководства)…"
 SUMFILES=(
-  "$OUT_DIR"/BrainstormBuddy-Setup-*.exe
+  "$FULL_EXE"
+  publish/app-inno/LICENSE
+  publish/app-inno/THIRD-PARTY-NOTICES.txt
+  "$silero_stage/v5_6_ru.pt" "$silero_stage/LICENSE.txt" "$silero_stage/NOTICE.txt"
   publish/app-inno/models/*.*
   publish/app-inno/nemo-speech/*
   publish/app-inno/tessdata/*
 )
+for doc in "$DOCS"/* "$MANUALS"/*; do
+  if [[ -f "$doc" ]]; then SUMFILES+=("$doc"); fi
+done
 if [ -d publish/app-inno/models/e5 ]; then
   SUMFILES+=(publish/app-inno/models/e5/*)
 fi
-sha256sum -b "${SUMFILES[@]}" | tr -d '\r' > "$OUT_DIR"/SHA256SUMS.txt
+sha256sum -b "${SUMFILES[@]}" | tr -d '\r' > "$OUT_DIR/SHA256SUMS.txt.tmp"
+mv -f -- "$OUT_DIR/SHA256SUMS.txt.tmp" "$OUT_DIR/SHA256SUMS.txt"
 echo "      $OUT_DIR/SHA256SUMS.txt:"
 sed 's/^/        /' "$OUT_DIR"/SHA256SUMS.txt
-ls -la "$OUT_DIR"/BrainstormBuddy-Setup-*.exe
+ls -l -- "$FULL_EXE"

@@ -1,4 +1,5 @@
 using BrainstormBuddy.Ai;
+using BrainstormBuddy.Telegram;
 
 namespace BrainstormBuddy.Context;
 
@@ -14,7 +15,7 @@ public static class ContextBudgetResolver
     /// <summary>Известные модели → контекст (токены). Подстроки в имени модели.</summary>
     private static readonly (string NamePart, int Ctx)[] Known =
     {
-        ("gpt-5", 400_000), ("gpt-4.1", 1_047_576), ("gpt-4o", 128_000),
+        ("gpt-5", 400_000), ("gpt-4.1", 1_047_576), ("gpt-4o", 128_000), ("gpt-oss", 131_072),
         ("o1", 200_000), ("o3", 200_000), ("o4-mini", 200_000),
         ("claude", 200_000), ("gemini-1.5", 1_000_000), ("gemini-2", 1_000_000),
         ("deepseek-v3", 65_536), ("deepseek-v4", 128_000), ("deepseek", 65_536),
@@ -81,6 +82,11 @@ public sealed class MeetingContextState
     public string? FirstMessagePreview { get; set; }
     /// <summary>UTC-метка (unix ms) первого сообщения встречи.</summary>
     public long? FirstMessageUnixMs { get; set; }
+    /// <summary>Полные исходные тексты элементов последних синхронизированных
+    /// Telegram-пачек (≤4 пачек, ≤400k символов суммарно — капы в
+    /// MeetingContextManager). Персистится в sidecar встречи — адресное
+    /// дочитывание (chat_read_messages?telegram_item) работает и после рестарта.</summary>
+    public List<TelegramSyncedBatchItems>? TelegramBatches { get; set; }
 }
 
 /// <summary>Неизменяемая запись полного архива текущего чата: каждое сообщение
@@ -100,6 +106,17 @@ public sealed record MeetingArchiveEntry(
     bool HasAttachments,
     /// <summary>Имена файлов вложений (для сниппетов/вех).</summary>
     string[] AttachmentNames);
+
+/// <summary>Синхронизированная в чат пачка пересланных Telegram-сообщений:
+/// id пачки + ПОЛНЫЕ исходные тексты её элементов ([k] — индекс элемента
+/// внутри пачки, НЕ абсолютный номер сообщения чата). Персистится в sidecar
+/// встречи (MeetingContextState.TelegramBatches) — переживает рестарт вместе
+/// со сводкой; объём ограничен капами MeetingContextManager.</summary>
+public sealed record TelegramSyncedBatchItems(
+    /// <summary>Детерминированный id пачки («b{seq}» из TelegramBotService).</summary>
+    string BatchId,
+    /// <summary>Полные тексты элементов с индексами [k] и метками.</summary>
+    IReadOnlyList<TelegramBatchItemText> Items);
 
 /// <summary>План входного контекста для одного LLM-запроса.</summary>
 public sealed record ContextPlan(
@@ -138,6 +155,15 @@ public sealed class MeetingContextManager
     private const int HardTailCapPairs = 120;
     private const int HardTailCapMsgs = HardTailCapPairs * 2;
 
+    /// <summary>Минимальный остаток бюджета (токены), при котором не влезшее
+    /// сообщение включается усечённой копией вместо полной потери.</summary>
+    private const int TruncationMinTokens = 1024;
+
+    /// <summary>Маркер в конце усечённой копии: объясняет модели, что текст
+    /// обрезан под её текущее окно, а полная версия осталась в архиве встречи.</summary>
+    private const string TruncatedForWindowMarker =
+        "\n… [сообщение сокращено под окно модели; полная версия доступна в истории встречи через поиск/чтение чата]";
+
     private readonly object _lock = new();
     private readonly List<ChatMessage> _tail = new();
     // BB-2.56: полный неизменяемый архив ТЕКУЩЕГО чата (#1..#N). Не усекается
@@ -154,6 +180,156 @@ public sealed class MeetingContextManager
     // Абсолютный индекс первого сообщения последнего собранного дословного
     // окна (из BuildPlan); 0 — окна ещё не было.
     private int _lastWindowFrom;
+    // ===== BB-2.73: полные тексты элементов синхронизированных Telegram-пачек =====
+    // В архиве/промпте пачка лежит УСЕЧЁННОЙ (BatchItemMaxChars на элемент,
+    // BatchPromptMaxChars на сборку). Исходники хранятся здесь отдельно — их
+    // адресно читают chat_read_messages(telegram_item=k) и chat_search_current.
+    // [k] — индекс элемента ВНУТРИ пачки, не абсолютный номер сообщения чата.
+    // Жёсткие капы памяти: элемент >MaxBatchItemTextChars и/или сумма >MaxSyncedBatchChars
+    // сбрасываются в файлы _batchSourcesDir (орига не теряется — читается постранично);
+    // в RAM остаются только головы + FileName + честная TotalChars.
+    private readonly List<TelegramSyncedBatchItems> _telegramBatches = new();
+    private const int MaxSyncedTelegramBatches = 4;
+    /// <summary>Потолок текста ОДНОГО элемента в памяти (~100k символов) —
+    /// сверху оригинал уходит в файл источников, голова остаётся для поиска.</summary>
+    private const int MaxBatchItemTextChars = 100_000;
+    /// <summary>Суммарный потолок хранилища в памяти (~400k символов): лишнее
+    /// сбрасывается в файлы (самые крупные элементы первыми), головы ≤4k.</summary>
+    private const int MaxSyncedBatchChars = 400_000;
+    /// <summary>Голова, остающаяся в памяти у элемента, сброшенного по суммарному
+    /// потолку (для сниппетов поиска; полный текст — в файле).</summary>
+    private const int SpilledHeadChars = 4_096;
+
+    /// <summary>Каталог файлов полных текстов элементов (null — сброс невозможен:
+    /// тогда держим голову, но честно помечаем TotalChars>FullText.Length).</summary>
+    private string? _batchSourcesDir;
+
+    /// <summary>Зарегистрировать полные тексты элементов пачки (вызывает хост
+    /// при синхронизации «общей сводки» в главный чат — до ask, чтобы уже в этом
+    /// запросе модель могла дочитать элемент). Повтор с тем же BatchId замещает.
+    /// Пределы: ≤<see cref="MaxBatchItemTextChars"/> символов на элемент в памяти,
+    /// ≤<see cref="MaxSyncedTelegramBatches"/> пачек и ≤<see cref="MaxSyncedBatchChars"/>
+    /// символов суммарно в памяти; сверху — файлы источников, не потеря.</summary>
+    public void RegisterTelegramBatch(string batchId, IReadOnlyList<TelegramBatchItemText> items, string? sourceDirectory = null)
+    {
+        var directory = sourceDirectory ?? _batchSourcesDir;
+        var remaining = MaxSyncedBatchChars;
+        var capped = new List<TelegramBatchItemText>(items.Count);
+        foreach (var item in items)
+        {
+            var retained = item.FullText.Length <= Math.Min(MaxBatchItemTextChars, remaining)
+                ? item : SpillItemToFile(item, directory, Math.Min(SpilledHeadChars, remaining));
+            capped.Add(retained);
+            remaining -= retained.FullText.Length;
+        }
+        // Файлы НЕ удаляем на переключении/сбросе/замещении: уже сохранённый
+        // sidecar встречи может ссылаться на них (сценарий A→B→A). Жизненный
+        // цикл файлов — с самой встречей/её каталогом, не с RAM-составом пачек.
+        lock (_lock)
+        {
+            _batchSourcesDir = directory;
+            _telegramBatches.RemoveAll(b => b.BatchId == batchId);
+            _telegramBatches.Add(new TelegramSyncedBatchItems(batchId, capped));
+            while (_telegramBatches.Count > MaxSyncedTelegramBatches)
+                _telegramBatches.RemoveAt(0);
+            // Глобальный потолок 400k на ВСЕ пачки в RAM: вытесняем старые
+            // целиком; последняя пачка остаётся всегда (источник не теряем).
+            while (_telegramBatches.Count > 1
+                   && _telegramBatches.Sum(b => b.Items.Sum(i => i.FullText.Length)) > MaxSyncedBatchChars)
+                _telegramBatches.RemoveAt(0);
+        }
+    }
+
+
+    /// <summary>Сбросить полный текст элемента в файл источников: в памяти
+    /// остаётся голова ≤headChars, FileName и честная TotalChars. IO — best
+    /// effort: при недоступном каталоге/ошибке возвращаем голову без файла,
+    /// но TotalChars всегда отражает истинную длину (потеря не замаскирована).</summary>
+    private static TelegramBatchItemText SpillItemToFile(
+        TelegramBatchItemText item, string? directory, int headChars)
+    {
+        var full = item.FullText;
+        var total = item.TotalChars > 0 ? item.TotalChars : full.Length;
+        var head = full.Length <= headChars ? full : full[..headChars];
+        if (directory != null)
+        {
+            try
+            {
+                System.IO.Directory.CreateDirectory(directory);
+                var fn = $"tg-{Guid.NewGuid():N}.txt";
+                System.IO.File.WriteAllText(Path.Combine(directory, fn), full);
+                return item with { FullText = head, TotalChars = total, FileName = fn };
+            }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"batch source spill failed: {ex.Message}"); }
+        }
+        return item with { FullText = head, TotalChars = total };
+    }
+
+    /// <summary>Прочитать страницу полного текста элемента: из памяти или из файла
+    /// источника (потоково — без удержания всего текста в RAM). FileMissing=true —
+    /// файл недоступен (перенос/очистка): отдана доступная голова с флагом.</summary>
+    public (string Page, int TotalChars, bool FileMissing) ReadTelegramBatchItemText(
+        TelegramBatchItemText item, int offset, int maxChars)
+    {
+        var total = item.TotalChars > 0 ? item.TotalChars : item.FullText.Length;
+        if (item.FileName is { Length: > 0 } fn)
+        {
+            try
+            {
+                using var reader = OpenTelegramItemFile(fn);
+                if (reader != null)
+                {
+                    var buffer = new char[8192];
+                    var skip = offset;
+                    while (skip > 0)
+                    {
+                        var count = reader.Read(buffer, 0, Math.Min(buffer.Length, skip));
+                        if (count == 0) break;
+                        skip -= count;
+                    }
+                    var pageText = new System.Text.StringBuilder(Math.Min(maxChars, 4096));
+                    while (pageText.Length < maxChars)
+                    {
+                        var count = reader.Read(buffer, 0, Math.Min(buffer.Length, maxChars - pageText.Length));
+                        if (count == 0) break;
+                        pageText.Append(buffer, 0, count);
+                    }
+                    return (pageText.ToString(), total, false);
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            var headPage = offset < item.FullText.Length
+                ? item.FullText[offset..Math.Min(offset + maxChars, item.FullText.Length)]
+                : "";
+            return (headPage, total, true);
+        }
+        var page = offset < item.FullText.Length
+            ? item.FullText[offset..Math.Min(offset + maxChars, item.FullText.Length)]
+            : "";
+        return (page, total, total > item.FullText.Length);
+    }
+
+    internal StreamReader? OpenTelegramItemFile(string fileName) =>
+        _batchSourcesDir is { } directory && IsBatchSourceFile(fileName)
+            ? File.OpenText(Path.Combine(directory, fileName)) : null;
+
+    private static bool IsBatchSourceFile(string name) => name.Length == 39
+        && name.StartsWith("tg-", StringComparison.Ordinal) && name.EndsWith(".txt", StringComparison.Ordinal)
+        && Guid.TryParseExact(name.AsSpan(3, 32), "N", out _);
+
+    /// <summary>Найти пачку по id; null/пустой id → ПОСЛЕДНЯЯ синхронизированная
+    /// пачка текущего чата. null — пачек в этой встрече ещё не было (или смена
+    /// треда/рестарт уже сбросила источники).</summary>
+    public TelegramSyncedBatchItems? FindTelegramBatch(string? batchId)
+    {
+        lock (_lock)
+        {
+            if (!string.IsNullOrWhiteSpace(batchId))
+                return _telegramBatches.LastOrDefault(b => b.BatchId == batchId);
+            return _telegramBatches.Count > 0 ? _telegramBatches[^1] : null;
+        }
+    }
 
     /// <summary>Приложить сообщение к полному архиву (вызывается только под _lock).</summary>
     private void ArchiveAppend(ChatMessage m)
@@ -173,10 +349,16 @@ public sealed class MeetingContextManager
         _state.FirstMessageUnixMs ??= m.Timestamp;
     }
 
-    public MeetingContextManager(string? meetingKey = null, MeetingContextState? restored = null)
+    public MeetingContextManager(string? meetingKey = null, MeetingContextState? restored = null,
+        string? batchSourcesDir = null)
     {
         _meetingKey = meetingKey;
         _state = restored ?? new MeetingContextState();
+        _batchSourcesDir = batchSourcesDir;
+        // FileName-элементы из sidecar читаются постранично из _batchSourcesDir.
+        // Полные тексты Telegram-пачек из sidecar встречи — пережили рестарт.
+        if (restored?.TelegramBatches is { Count: > 0 } savedBatches)
+            _telegramBatches.AddRange(savedBatches);
     }
 
     /// <summary>Живая копия состояния (для статуса/снапшота).</summary>
@@ -328,11 +510,14 @@ public sealed class MeetingContextManager
     /// <summary>Подсадка состояния после перезапуска: сводка из sidecar + хвост,
     /// восстановленный из jsonl-журнала. Вызывается ОДИН раз на старте, до первого
     /// Append — иначе свежие пары затирает парами прошлой сессии.</summary>
-    public void Restore(MeetingContextState? state, IReadOnlyList<(string Question, string Answer)> tailPairs)
+    public void Restore(MeetingContextState? state, IReadOnlyList<(string Question, string Answer)> tailPairs,
+        string? sourceDirectory = null)
     {
         lock (_lock)
         {
-            if (state != null) _state = state;
+            _state = state ?? new MeetingContextState();
+            if (sourceDirectory != null) _batchSourcesDir = sourceDirectory;
+            _coveredFrontMsgs = 0;
             _tail.Clear();
             _archive.Clear();
             _summarizedThrough = Math.Max(0, _state.SummarizedThroughIndex);
@@ -355,6 +540,11 @@ public sealed class MeetingContextManager
             // же пара после рестарта триггered бы сводку по старому материалу.
             _state.PairsSinceSummary = 0;
             _state.SummaryInFlight = false;
+            // Источники пачек персистятся в sidecar — восстанавливаем вместе с состоянием.
+            _telegramBatches.Clear();
+            if (_state.TelegramBatches is { Count: > 0 } restoredBatches)
+                _telegramBatches.AddRange(restoredBatches);
+            // Файлы источников сохраняются: sidecar уже может ссылаться на них.
         }
     }
 
@@ -376,6 +566,7 @@ public sealed class MeetingContextManager
             _summarizedThrough = 0;
             _lastWindowFrom = 0;
             _coveredFrontMsgs = 0;
+            _telegramBatches.Clear();
             _state = new MeetingContextState();
         }
     }
@@ -409,7 +600,22 @@ public sealed class MeetingContextManager
         {
             var m = _tail[i];
             var t = ContextBudgetResolver.EstimateTokens(m.Content);
-            if (used + t > capacityTokens && tail.Count > 0) break; // ≥1 сообщение всегда
+            if (used + t > capacityTokens)
+            {
+                // BB-2.73: крупное свежее сообщение (например, пачка транскриптов
+                // из Telegram) не выкидываем бесследно — при достаточном остатке
+                // бюджета кладём в хвост его усечённую КОПИЮ с маркером. Оригинал
+                // в _tail/_archive не трогаем: вернувшись на модель с большим
+                // окном (или через chat_search/chat_read), полный текст доступен.
+                var remaining = capacityTokens - used;
+                if (remaining >= TruncationMinTokens)
+                {
+                    tail.Insert(0, m with { Content = TruncateToTokens(m.Content, remaining) });
+                    break; // усечённая копия съела остаток бюджета — конец окна
+                }
+                if (tail.Count > 0) break;
+                // Бюджет крошечный и хвост пуст — «≥1 сообщение всегда»: целиком.
+            }
             tail.Insert(0, m);
             used += t;
         }
@@ -445,6 +651,18 @@ public sealed class MeetingContextManager
             }
         }
         return tail;
+    }
+
+    /// <summary>Усечь текст до <paramref name="tokenBudget"/> токенов (оценка
+    /// ~4 симв/токен) и добавить маркер сокращения. Результат по оценке
+    /// не превышает бюджет; исходная строка не изменяется.</summary>
+    private static string TruncateToTokens(string content, int tokenBudget)
+    {
+        var charBudget = Math.Max(0, tokenBudget * 4 - TruncatedForWindowMarker.Length);
+        if (content.Length <= charBudget) return content;
+        // Не разрываем суррогатную пару на границе среза.
+        if (charBudget > 0 && char.IsHighSurrogate(content[charBudget - 1])) charBudget--;
+        return content[..charBudget] + TruncatedForWindowMarker;
     }
 
     private static int Estimate(IReadOnlyList<ChatMessage> msgs)
@@ -509,6 +727,7 @@ public sealed class MeetingContextManager
         SummarizedThroughIndex = _summarizedThrough,
         FirstMessagePreview = _state.FirstMessagePreview,
         FirstMessageUnixMs = _state.FirstMessageUnixMs,
+        TelegramBatches = _telegramBatches.Count > 0 ? _telegramBatches.ToList() : null,
     };
 }
 

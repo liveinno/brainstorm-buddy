@@ -3,6 +3,7 @@
 // Протокол: host -> {id, command, args}; ext -> {id, ok, ...результат}.
 // Keepalive: ping каждые 24с (chrome.alarms) — worker не засыпает на открытом WS.
 
+importScripts('page-links.js');
 const PORT_START = 8765, PORT_COUNT = 35;
 const TEXT_LIMIT = 12000;
 let ws = null;
@@ -115,11 +116,19 @@ async function snapshotOf(tabId) {
       const inputs = Array.from(document.querySelectorAll('input,textarea')).slice(0, 60).map(el => {
         const t = String(el.type || 'text').toLowerCase();
         const isPw = t === 'password';
+        // Тот же предикат, что у type_search-гарда ниже: поле, в которое шорткат
+        // реально сможет писать («verified search field» для модели).
+        const searchable = el instanceof HTMLInputElement && ['text','search'].includes(t) && !el.disabled && !el.readOnly &&
+            el.getClientRects().length > 0 && (!el.autocomplete || ['on','off'].includes(el.autocomplete)) &&
+            !(el.form && el.form.querySelector('input[type=password]')) &&
+            (t === 'search' || el.getAttribute('role') === 'searchbox' || !!el.closest('[role=search]') ||
+             /search|поиск|искать|найти/i.test([el.name, el.id, el.getAttribute('placeholder'), el.getAttribute('aria-label')].join(' ')));
         return {
           ref: el.id ? '#' + el.id : (el.name ? '[name="' + el.name + '"]' : el.tagName.toLowerCase()),
           type: t, name: el.name || null, id: el.id || null,
           placeholder: (el.getAttribute('placeholder') || '').slice(0, 120) || null,
           autocomplete: el.getAttribute('autocomplete') || null,
+          search: searchable,
           value: isPw ? (el.value ? '[REDACTED_PASSWORD]' : '') : String(el.value || '').slice(0, 300),
         };
       });
@@ -213,6 +222,12 @@ async function handleCommand(cmd, args) {
       }
       currentTabId = tabId;
       await waitLoad(tabId);
+      // include_text=false — навигация без чтения страницы: дешёвое открытие
+      // товара/вкладки, текст модель заберёт позже точечным snapshot.
+      if (args.include_text === false) {
+        const t = await chrome.tabs.get(tabId);
+        return { ok: true, mode: 'extension', title: t.title, url: t.url };
+      }
       const info = await snapshotOf(tabId);
       info.ok = true; info.mode = 'extension';
       delete info.links;
@@ -225,6 +240,19 @@ async function handleCommand(cmd, args) {
     case 'snapshot': {
       const tabId = await resolveTabId(args.tab);
       currentTabId = tabId;
+      const view = String(args.view || 'page').toLowerCase();
+      if (view === 'links' || view === 'text') {
+        const offset = Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
+        const flt = view === 'links' ? args.href_contains : args.match;
+        const r = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: view === 'links' ? buddyPageLinks : buddyPageText,
+          args: [offset, typeof flt === 'string' ? flt : ''],
+        });
+        const res = r && r[0] && r[0].result;
+        if (!res) return { ok: false, error: view + ' view: no page result' };
+        return { ok: true, mode: 'extension', ...res };
+      }
       const info = await snapshotOf(tabId);
       info.ok = true; info.mode = 'extension';
       return info;
@@ -233,13 +261,17 @@ async function handleCommand(cmd, args) {
       const tabId = await resolveTabId(args.tab);
       currentTabId = tabId;
       const tab = await chrome.tabs.get(tabId);
+      if (!tab.active) throw new Error('Activate the requested tab before taking its screenshot.');
       const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+      if (!(await chrome.tabs.get(tabId)).active) throw new Error('Active tab changed during capture. Take a new screenshot.');
       return { ok: true, screenshotData: dataUrl };
     }
+    case 'type_search':
     case 'act': {
       const tabId = await resolveTabId(args.tab);
       currentTabId = tabId;
-      const action = String(args.action || '').toLowerCase();
+      const searchOnly = cmd === 'type_search';
+      const action = searchOnly ? 'type' : String(args.action || '').toLowerCase();
       const sel = args.selector || null;
       if (action === 'navigate') {
         if (!args.url) return { ok: false, error: 'url is required for navigate' };
@@ -285,12 +317,16 @@ async function handleCommand(cmd, args) {
         if (!sel) return { ok: false, error: 'selector is required for type' };
         const r = await chrome.scripting.executeScript({
           target: { tabId },
-          func: (s, t) => { const e = document.querySelector(s); if (!e) return 'notfound';
+          func: (s, t, onlySearch) => { const e = document.querySelector(s); if (!e) return 'notfound';
+            if (onlySearch && (!(e instanceof HTMLInputElement) || !['text','search'].includes(e.type) || e.disabled || e.readOnly || !e.getClientRects().length ||
+                (e.autocomplete && !['on','off'].includes(e.autocomplete)) || e.form?.querySelector('input[type=password]') ||
+                !(e.type === 'search' || e.getAttribute('role') === 'searchbox' || e.closest('[role=search]') || /search|поиск|искать|найти/i.test([e.name,e.id,e.placeholder,e.getAttribute('aria-label')].join(' '))))) return 'notsearch';
             e.focus(); e.value = t;
             e.dispatchEvent(new Event('input', { bubbles: true }));
             e.dispatchEvent(new Event('change', { bubbles: true })); return 'ok'; },
-          args: [sel, String(args.text || '')] });
+          args: [sel, String(args.text || ''), searchOnly] });
         if (r[0].result === 'notfound') return { ok: false, error: 'element not found: ' + sel };
+        if (r[0].result !== 'ok') return { ok: false, error: 'Select a visible search field from browser_snapshot. Other fields require approval.' };
       } else if (action === 'scroll') {
         const dir = String(args.direction || 'down').toLowerCase();
         const amount = args.amount || 600;

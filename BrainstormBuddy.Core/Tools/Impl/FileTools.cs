@@ -30,19 +30,28 @@ public abstract class FileToolBase : BuddyToolBase
     public override Task<BuddyToolAvailability> CheckAvailabilityAsync(
         BuddyToolContext context, CancellationToken ct)
         => Task.FromResult(Roots.HasRoots || HasWorkspace(context)
-            ? BuddyToolAvailability.Ok
-            : BuddyToolAvailability.Unavailable("file roots are not configured"));
+            || context?.FileConsentHandler != null
+                ? BuddyToolAvailability.Ok
+                : BuddyToolAvailability.Unavailable("file roots are not configured"));
 
     /// <summary>WorkspacePath активного пространства доступен как дополнительный корень (BB-083).</summary>
     protected static bool HasWorkspace(BuddyToolContext context)
         => SpaceToolPolicy.NormalizeWorkspacePath(context?.SpaceWorkspacePath) != null;
 
-    /// <summary>Резолв пути по FileRootsGuard + WorkspacePath активного пространства,
-    /// с блокировкой системных/секретных путей (BB-083).</summary>
-    protected bool TryResolveForContext(BuddyToolContext context, string? raw,
-        out string fullPath, out string denyReason)
-        => SpaceToolPolicy.TryResolveWithWorkspace(
-            Roots, raw, context?.SpaceWorkspacePath, out fullPath, out denyReason);
+    /// <summary>BB-2.62: то же + ленивая карточка согласия владельца для путей
+    /// вне корней (через context.FileConsentHandler; без него — отказ).</summary>
+    protected Task<FileAccessResolution> ResolveForContextAsync(
+        BuddyToolContext context, string? raw,
+        BuddyFileConsentOperation operation, CancellationToken ct, bool directoryOperand = false)
+        => FileAccessConsent.TryResolveAsync(Roots, context, raw, operation, Descriptor.StableId, ct, directoryOperand);
+
+    // Имена, полученные от файловой системы, — литералы, не шаблоны с %переменными%.
+    // Только явное разовое согласие разрешает обход вне текущих корней.
+    protected bool CanUseEntry(BuddyToolContext context, string entry, string? onceScope)
+        => onceScope != null
+            ? FileRootsGuard.IsInside(entry, onceScope) && FileRootsGuard.NormalizeOperand(entry) == entry
+            : SpaceToolPolicy.TryResolveWithWorkspace(Roots, entry, context.SpaceWorkspacePath,
+                out var resolved, out _) && resolved == entry;
 
     /// <summary>Чтение файла с лимитом: контент до 512КБ + флаг усечения.</summary>
     protected static async Task<(string Text, long Bytes, bool Truncated)> ReadFileBoundedAsync(
@@ -112,8 +121,11 @@ public sealed class FileReadTool : FileToolBase
     public override async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments, BuddyToolContext context, CancellationToken ct)
     {
-        if (!TryResolveForContext(context, GetString(arguments, "path"), out var path, out var deny))
-            return SafetyDenied("path-outside-roots", deny, FileRootsSettingsTarget);
+        var res = await ResolveForContextAsync(context, GetString(arguments, "path"),
+            BuddyFileConsentOperation.Read, ct).ConfigureAwait(false);
+        if (!res.Ok)
+            return SafetyDenied("path-outside-roots", res.DenyReason, FileRootsSettingsTarget);
+        var path = res.Path;
         if (!File.Exists(path))
             return Fail("file-not-found", "File does not exist: " + path);
 
@@ -283,7 +295,7 @@ public sealed class FileWriteTool : FileToolBase
 {
     public FileWriteTool(FileRootsGuard roots, IBuddyFileShell shell) : base(
         roots, shell, "file.write", "file_write",
-        "Write text to a file inside configured file roots. Creates or overwrites; parent directories are created.",
+        "Write text to a file. Use a relative path in the current space workspace for your own files. Use another allowed folder only when requested. Parent directories are created.",
         BuddyToolRisk.Medium,
         Schema(new JsonObject
         {
@@ -297,8 +309,11 @@ public sealed class FileWriteTool : FileToolBase
     public override async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments, BuddyToolContext context, CancellationToken ct)
     {
-        if (!TryResolveForContext(context, GetString(arguments, "path"), out var path, out var deny))
-            return SafetyDenied("path-outside-roots", deny, FileRootsSettingsTarget);
+        var res = await ResolveForContextAsync(context, GetString(arguments, "path"),
+            BuddyFileConsentOperation.Write, ct).ConfigureAwait(false);
+        if (!res.Ok)
+            return SafetyDenied("path-outside-roots", res.DenyReason, FileRootsSettingsTarget);
+        var path = res.Path;
         var content = GetString(arguments, "content") ?? "";
         var append = GetBool(arguments, "append");
 
@@ -340,33 +355,46 @@ public sealed class FileRenameTool : FileToolBase
         requiresConfirmation: true)
     { }
 
-    public override Task<BuddyToolResult> ExecuteAsync(
+    public override async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments, BuddyToolContext context, CancellationToken ct)
     {
-        if (!Roots.TryResolvePair(GetString(arguments, "source"), GetString(arguments, "destination"),
-                out var src, out var dst, out var deny))
-            return Task.FromResult(SafetyDenied("path-outside-roots", deny, FileRootsSettingsTarget));
-        if (!File.Exists(src) && !Directory.Exists(src))
-            return Task.FromResult(Fail("file-not-found", "Source does not exist: " + src));
+        // BB-2.62: source и destination резолвятся через единый гард с
+        // карточкой согласия (Write); workspace+protected применяются к обоим.
+        var srcRes = await ResolveForContextAsync(context,
+            GetString(arguments, "source"), BuddyFileConsentOperation.Write, ct).ConfigureAwait(false);
+        if (!srcRes.Ok)
+            return SafetyDenied("path-outside-roots", srcRes.DenyReason, FileRootsSettingsTarget);
+        var src = srcRes.Path;
+        var isDirectory = Directory.Exists(src);
+        if (!isDirectory && !File.Exists(src))
+            return Fail("file-not-found", "Source does not exist: " + src);
+        var dstRes = await ResolveForContextAsync(context,
+            GetString(arguments, "destination"), BuddyFileConsentOperation.Write, ct, directoryOperand: isDirectory).ConfigureAwait(false);
+        if (!dstRes.Ok)
+            return SafetyDenied("path-outside-roots", dstRes.DenyReason, FileRootsSettingsTarget);
+        var dst = dstRes.Path;
+        if (!srcRes.StillAllowed(Roots, context) || !dstRes.StillAllowed(Roots, context) ||
+            Directory.Exists(src) != isDirectory)
+            return SafetyDenied("path-outside-roots", "Source or destination changed during authorization.", FileRootsSettingsTarget);
         if (File.Exists(dst) || Directory.Exists(dst))
-            return Task.FromResult(Fail("destination-exists", "Destination already exists: " + dst));
+            return Fail("destination-exists", "Destination already exists: " + dst);
 
         try
         {
             var dstDir = Path.GetDirectoryName(dst);
             if (!string.IsNullOrEmpty(dstDir))
                 Directory.CreateDirectory(dstDir);
-            if (File.Exists(src)) File.Move(src, dst);
-            else Directory.Move(src, dst);
-            return Task.FromResult(BuddyToolResult.Success(new JsonObject
+            if (isDirectory) Directory.Move(src, dst);
+            else File.Move(src, dst);
+            return BuddyToolResult.Success(new JsonObject
             {
                 ["source"] = src,
                 ["destination"] = dst,
-            }));
+            });
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return Task.FromResult(Fail("file-rename-failed", ex.Message));
+            return Fail("file-rename-failed", ex.Message);
         }
     }
 }
@@ -385,8 +413,11 @@ public sealed class FileDeleteTool : FileToolBase
     public override async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments, BuddyToolContext context, CancellationToken ct)
     {
-        if (!Roots.TryResolve(GetString(arguments, "path"), out var path, out var deny))
-            return SafetyDenied("path-outside-roots", deny, FileRootsSettingsTarget);
+        var res = await ResolveForContextAsync(context, GetString(arguments, "path"),
+            BuddyFileConsentOperation.Delete, ct).ConfigureAwait(false);
+        if (!res.Ok)
+            return SafetyDenied("path-outside-roots", res.DenyReason, FileRootsSettingsTarget);
+        var path = res.Path;
         if (!File.Exists(path) && !Directory.Exists(path))
             return Fail("file-not-found", "Path does not exist: " + path);
 
@@ -424,40 +455,45 @@ public sealed class FileFindTool : FileToolBase
         Schema(new JsonObject
         {
             ["mask"] = Prop("string", "Wildcard mask like '*.txt' or 'report*'; matches the name, or the path relative to the root if it contains a separator."),
-            ["path"] = Prop("string", "Optional subdirectory inside the roots to search in; default — all configured roots."),
+            ["path"] = Prop("string", "Directory to search. Relative paths start in the current workspace. Without a path, search the active workspace and configured roots."),
             ["include_dirs"] = Prop("boolean", "Include directories in results (default false — files only)."),
             ["max_results"] = Prop("integer", "Maximum matches to return (default 100, hard cap 200)."),
         }, "mask"),
         limitations: "Search space is limited to configured file roots; reparse points are skipped; results are capped (200) — narrow the mask or path when truncated. Missing/inaccessible roots surface as roots-unavailable or skipped_roots, never as silent empty success.")
     { }
 
-    public override Task<BuddyToolResult> ExecuteAsync(
+    public override async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments, BuddyToolContext context, CancellationToken ct)
     {
         var mask = GetString(arguments, "mask")?.Trim();
         if (string.IsNullOrEmpty(mask))
-            return Task.FromResult(InvalidArgs("argument 'mask' is required"));
+            return InvalidArgs("argument 'mask' is required");
         var includeDirs = GetBool(arguments, "include_dirs");
         var maxResults = Math.Clamp(GetInt(arguments, "max_results") ?? 100, 1, MaxResultsCap);
 
-        // Стартовая точка: либо подкаталог внутри корней (через тот же guard,
-        // root escape → PolicyDenied без раскрытия путей), либо все корни.
+        // Отсутствие path означает все настроенные корни; пустой или неверный path — отказ.
         var searchRoots = new List<string>();
+        string? consentedScope = null;
         var pathArg = GetString(arguments, "path");
-        if (!string.IsNullOrWhiteSpace(pathArg))
+        if (arguments.TryGetProperty("path", out _))
         {
-            if (!Roots.TryResolve(pathArg, out var start, out var deny))
-                return Task.FromResult(SafetyDenied("path-outside-roots", deny, FileRootsSettingsTarget));
+            var res = await ResolveForContextAsync(context, pathArg,
+                BuddyFileConsentOperation.Read, ct, directoryOperand: true).ConfigureAwait(false);
+            if (!res.Ok)
+                return SafetyDenied("path-outside-roots", res.DenyReason, FileRootsSettingsTarget);
+            var start = res.Path;
             if (!Directory.Exists(start))
-                return Task.FromResult(Fail("directory-not-found", "Directory does not exist: " + start));
+                return Fail("directory-not-found", "Directory does not exist: " + start);
             searchRoots.Add(start);
+            if (res.Once) consentedScope = start;
         }
         else
         {
             var roots = Roots.CurrentRoots;
-            if (roots.Count == 0)
-                return Task.FromResult(UnavailableResult("file roots are not configured", FileRootsSettingsTarget));
-            searchRoots.AddRange(roots);
+            var ws = SpaceToolPolicy.NormalizeWorkspacePath(context.SpaceWorkspacePath);
+            if (ws != null && Directory.Exists(ws)) searchRoots.Add(ws);
+            searchRoots.AddRange(roots.Where(r => !string.Equals(r, ws, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)));
+            if (searchRoots.Count == 0) return UnavailableResult("no accessible workspace or file roots", FileRootsSettingsTarget);
         }
 
         var maskHasSep = mask.Contains('/') || mask.Contains('\\');
@@ -520,9 +556,9 @@ public sealed class FileFindTool : FileToolBase
                     }
                     rootScanned++;
                     if (ct.IsCancellationRequested)
-                        return Task.FromResult(new BuddyToolResult(
+                        return new BuddyToolResult(
                             BuddyToolResultKind.Cancelled, ErrorCode: "cancelled",
-                            UserMessage: "file.find cancelled"));
+                            UserMessage: "file.find cancelled");
                     if (++scanned > MaxScanEntries)
                     {
                         truncated = true;
@@ -537,11 +573,12 @@ public sealed class FileFindTool : FileToolBase
                                          : MaskMatches(name, mask);
                     if (!hit) continue;
 
-                    // Второй контур безопасности: TryResolve ещё раз доказывает
-                    // вхождение пути в корни (защита и от гонок переименования).
-                    if (!Roots.TryResolve(entry, out var resolved, out _))
+                    // Второй контур безопасности: запись обязана пройти guard или
+                    // лежать в папке, разрешённой карточкой согласия (защита и от
+                    // гонок переименования, и от выхода за пределы согласия).
+                    if (!CanUseEntry(context, entry, consentedScope))
                         continue;
-                    if (!seen.Add(resolved)) continue;
+                    if (!seen.Add(entry)) continue;
                     if (capReached)
                     {
                         // Есть уникальное совпадение сверх max_results — честное truncated.
@@ -551,7 +588,7 @@ public sealed class FileFindTool : FileToolBase
 
                     matches.Add(new JsonObject
                     {
-                        ["path"] = resolved,
+                        ["path"] = entry,
                         ["relative"] = rel,
                         ["kind"] = isDir ? "dir" : "file",
                     });
@@ -562,10 +599,10 @@ public sealed class FileFindTool : FileToolBase
 
         // Все корни недоступны — структурная ошибка, а не «совпадений нет».
         if (skippedRoots == searchRoots.Count)
-            return Task.FromResult(Fail("roots-unavailable",
+            return Fail("roots-unavailable",
                 searchRoots.Count == 1
                     ? "Configured file root is missing or inaccessible."
-                    : "All configured file roots are missing or inaccessible."));
+                    : "All configured file roots are missing or inaccessible.");
         // Часть корней пропущена — выдача заведомо неполная, честно помечаем.
         if (skippedRoots > 0) truncated = true;
 
@@ -577,7 +614,7 @@ public sealed class FileFindTool : FileToolBase
             ["searched"] = searchRoots.Count == 1 ? searchRoots[0] : "all-roots",
             ["matches"] = new JsonArray(matches.ToArray()),
         };
-        return Task.FromResult(BuddyToolResult.Success(result));
+        return BuddyToolResult.Success(result);
     }
 
     /// <summary>Простой wildcard '*'/'?', регистронезависимо. Не regex.</summary>
@@ -714,22 +751,29 @@ public sealed class FileGrepTool : FileToolBase
         var includeMasks = (GetString(arguments, "include") ?? "")
             .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
-        // Скоуп: файл/каталог внутри корней+workspace, либо все корни + workspace.
+        // Скоуп: файл/каталог внутри корней+workspace (или разрешённый карточкой
+        // согласия, BB-2.62), либо все корни + workspace. consentedScope — папка
+        // вне корней, пропущенная только согласием: её содержимое сканируем.
         var fileScope = new List<string>();
         var dirScope = new List<string>();
+        string? consentedScope = null;
         var pathArg = GetString(arguments, "path");
-        if (!string.IsNullOrWhiteSpace(pathArg))
+        if (arguments.TryGetProperty("path", out _))
         {
-            if (!TryResolveForContext(context, pathArg, out var resolved, out var deny))
-                return SafetyDenied("path-outside-roots", deny, FileRootsSettingsTarget);
+            var res = await ResolveForContextAsync(context, pathArg,
+                BuddyFileConsentOperation.Read, ct).ConfigureAwait(false);
+            if (!res.Ok)
+                return SafetyDenied("path-outside-roots", res.DenyReason, FileRootsSettingsTarget);
+            var resolved = res.Path;
             if (File.Exists(resolved)) fileScope.Add(resolved);
             else if (Directory.Exists(resolved)) dirScope.Add(resolved);
             else return Fail("path-not-found", "Path does not exist: " + resolved);
+            if (res.Once) consentedScope = resolved;
         }
         else
         {
             var roots = Roots.CurrentRoots;
-            var ws = SpaceToolPolicy.NormalizeWorkspacePath(context?.SpaceWorkspacePath);
+            var ws = SpaceToolPolicy.NormalizeWorkspacePath(context.SpaceWorkspacePath);
             if (roots.Count == 0 && ws == null)
                 return UnavailableResult("file roots are not configured", FileRootsSettingsTarget);
             dirScope.AddRange(roots);
@@ -782,11 +826,11 @@ public sealed class FileGrepTool : FileToolBase
                         if (!hit) continue;
                     }
                     // Второй контур: финальный путь обязан пройти roots/workspace-гард
-                    // (гонки переименования, каталоги-ссылки внутри корня).
-                    if (!SpaceToolPolicy.TryResolveWithWorkspace(
-                            Roots, entry, context?.SpaceWorkspacePath, out var resolved, out _))
+                    // или лежать в папке, разрешённой карточкой согласия (гонки
+                    // переименования, каталоги-ссылки внутри скоупа).
+                    if (!CanUseEntry(context, entry, consentedScope))
                         continue;
-                    if (seen.Add(resolved)) fileScope.Add(resolved);
+                    if (seen.Add(entry)) fileScope.Add(entry);
                 }
             }
         }
@@ -817,6 +861,8 @@ public sealed class FileGrepTool : FileToolBase
                 hasMore = true; // непроверенные файлы могут содержать совпадения
                 break;
             }
+            // Обход уже завершён; повторно проверяем тот же файл перед чтением.
+            if (!CanUseEntry(context, file, consentedScope)) { enumIncomplete = true; continue; }
             long size;
             try { size = new FileInfo(file).Length; }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -1008,8 +1054,11 @@ public sealed class FilePatchTool : FileToolBase
     public override async Task<BuddyToolResult> ExecuteAsync(
         JsonElement arguments, BuddyToolContext context, CancellationToken ct)
     {
-        if (!TryResolveForContext(context, GetString(arguments, "path"), out var path, out var deny))
-            return SafetyDenied("path-outside-roots", deny, FileRootsSettingsTarget);
+        var res = await ResolveForContextAsync(context, GetString(arguments, "path"),
+            BuddyFileConsentOperation.Write, ct).ConfigureAwait(false);
+        if (!res.Ok)
+            return SafetyDenied("path-outside-roots", res.DenyReason, FileRootsSettingsTarget);
+        var path = res.Path;
         if (!File.Exists(path))
             return Fail("file-not-found", "Файл не существует: " + path);
 

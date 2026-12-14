@@ -24,10 +24,16 @@ internal enum ShapeAnim : byte
     Spark = 4,
     /// <summary>Орбита вокруг третьей оси (кольцо и спутники глобуса).</summary>
     Orbit = 5,
-    /// <summary>Вращение вокруг (X2,Y2) по часовой (большая шестерня).</summary>
+    /// <summary>Вращение вокруг (X2,Y2) по часовой (большая шестерня, стрелки часов).</summary>
     SpinCW = 6,
     /// <summary>Вращение вокруг (X2,Y2) против часовой (малая шестерня).</summary>
     SpinCCW = 7,
+    /// <summary>Синусоидальный бег P↔P2 туда-обратно по произвольной оси
+    /// (подпрыгивающая средняя пластина, стрелка-укол мишени); Aux — скорость рад/с.</summary>
+    Slide = 8,
+    /// <summary>Циклический пробег P→P2 с затуханием альфы у концов и прыжком
+    /// назад (строки терминала, ключ к скважине); Aux — циклов/с, Phase — сдвиг 0..1.</summary>
+    FlowPath = 9,
 }
 
 /// <summary>
@@ -59,8 +65,10 @@ internal sealed class VoiceToolShape
 /// Процедурные 3D-фигуры инструментов для <see cref="VoiceSphereControl"/>:
 /// песочные часы с текущим песком, глобус с орбитой-спутником, мозг с бегущими
 /// синапсами, документ со сканирующим лучом, две сцеплённые шестерёнки,
-/// бумажный самолётик со следом и пульсирующее сердце. Геометрия строится один
-/// раз и кэшируется; каждая фигура ≤ <see cref="MaxDots"/> точек.
+/// бумажный самолётик со следом, пульсирующее сердце, терминал с бегущими
+/// строками, часы со стрелками, связка «ключ → скважина», мишень со стрелой
+/// и стопка-пластины. Геометрия строится один раз и кэшируется; каждая фигура
+/// ≤ <see cref="MaxDots"/> точек.
 /// Цвета подбираются на слое рендера через <see cref="GetPalette(VoiceToolVisualKind, bool, Span{float})"/>
 /// — по 3 тона (R,G,B) на фигуру для тёмного и светлого фона.
 /// </summary>
@@ -74,13 +82,13 @@ internal static class VoiceToolShapes
     internal const float OrbitAy = 0.866f;
     internal const float OrbitAz = 0.259f;
 
-    private static readonly VoiceToolShape?[] _cache = new VoiceToolShape?[8];
+    private static readonly VoiceToolShape?[] _cache = new VoiceToolShape?[13];
 
     /// <summary>Фигура по виду (строится лениво, потом кэш навсегда).</summary>
     public static VoiceToolShape Get(VoiceToolVisualKind kind)
     {
         int idx = (int)kind;
-        if (idx <= 0 || idx > 7) idx = (int)VoiceToolVisualKind.Hourglass;
+        if (idx <= 0 || idx > 12) idx = (int)VoiceToolVisualKind.Hourglass;
         return _cache[idx] ??= Build(kind);
     }
 
@@ -96,6 +104,11 @@ internal static class VoiceToolShapes
         VoiceToolVisualKind.Gears => 0.26f,
         VoiceToolVisualKind.PaperPlane => 0.38f,
         VoiceToolVisualKind.Heart => 0.22f,
+        VoiceToolVisualKind.Terminal => 0.08f,
+        VoiceToolVisualKind.Clock => 0.20f,
+        VoiceToolVisualKind.KeyLock => 0.30f,
+        VoiceToolVisualKind.Target => 0.24f,
+        VoiceToolVisualKind.Layers => 0.26f,
         _ => 0.30f,
     };
 
@@ -201,6 +214,76 @@ internal static class VoiceToolShapes
                     r2 = 232; g2 = 84; b2 = 132;
                 }
                 break;
+            case VoiceToolVisualKind.Terminal:
+                if (darkBackdrop)
+                {
+                    r0 = 74; g0 = 226; b0 = 138;   // фосфорно-зелёный текст
+                    r1 = 34; g1 = 132; b1 = 88;    // тёмный корпус панели
+                    r2 = 196; g2 = 255; b2 = 220;  // курсор и свежая строка
+                }
+                else
+                {
+                    r0 = 8; g0 = 118; b0 = 62;
+                    r1 = 14; g1 = 78; b1 = 48;
+                    r2 = 10; g2 = 156; b2 = 88;
+                }
+                break;
+            case VoiceToolVisualKind.Clock:
+                if (darkBackdrop)
+                {
+                    r0 = 198; g0 = 214; b0 = 238;  // серебряный циферблат
+                    r1 = 110; g1 = 150; b1 = 222;  // колокольчики и подставка
+                    r2 = 255; g2 = 214; b2 = 96;   // стрелки и метки
+                }
+                else
+                {
+                    r0 = 62; g0 = 80; b0 = 112;
+                    r1 = 44; g1 = 68; b1 = 130;
+                    r2 = 178; g2 = 122; b2 = 18;
+                }
+                break;
+            case VoiceToolVisualKind.KeyLock:
+                if (darkBackdrop)
+                {
+                    r0 = 255; g0 = 198; b0 = 92;   // латунный ключ
+                    r1 = 148; g1 = 174; b1 = 210;  // стальная скважина
+                    r2 = 255; g2 = 240; b2 = 190;  // искры вокруг входа
+                }
+                else
+                {
+                    r0 = 178; g0 = 118; b0 = 16;
+                    r1 = 66; g1 = 88; b1 = 122;
+                    r2 = 208; g2 = 148; b2 = 34;
+                }
+                break;
+            case VoiceToolVisualKind.Target:
+                if (darkBackdrop)
+                {
+                    r0 = 255; g0 = 128; b0 = 120;  // коралловые кольца
+                    r1 = 120; g1 = 178; b1 = 255;  // холодные разделители
+                    r2 = 255; g2 = 226; b2 = 120;  // яблочко и стрела
+                }
+                else
+                {
+                    r0 = 190; g0 = 48; b0 = 54;
+                    r1 = 30; g1 = 96; b1 = 170;
+                    r2 = 196; g2 = 140; b2 = 20;
+                }
+                break;
+            case VoiceToolVisualKind.Layers:
+                if (darkBackdrop)
+                {
+                    r0 = 128; g0 = 188; b0 = 255;  // верхняя пластина
+                    r1 = 108; g1 = 128; b1 = 235;  // средняя/нижняя
+                    r2 = 205; g2 = 226; b2 = 255;  // кромки и пыль
+                }
+                else
+                {
+                    r0 = 26; g0 = 92; b0 = 178;
+                    r1 = 40; g1 = 56; b1 = 150;
+                    r2 = 70; g2 = 120; b2 = 210;
+                }
+                break;
             default: // Hourglass и любой неизвестный вид — янтарь + холодное стекло.
                 if (darkBackdrop)
                 {
@@ -235,6 +318,11 @@ internal static class VoiceToolShapes
         VoiceToolVisualKind.Gears => BuildGears(),
         VoiceToolVisualKind.PaperPlane => BuildPaperPlane(),
         VoiceToolVisualKind.Heart => BuildHeart(),
+        VoiceToolVisualKind.Terminal => BuildTerminal(),
+        VoiceToolVisualKind.Clock => BuildClock(),
+        VoiceToolVisualKind.KeyLock => BuildKeyLock(),
+        VoiceToolVisualKind.Target => BuildTarget(),
+        VoiceToolVisualKind.Layers => BuildLayers(),
         _ => BuildHourglass(),
     };
 
@@ -838,6 +926,454 @@ internal static class VoiceToolShapes
 
         var sh = a.Seal();
         Debug.Assert(sh.Count <= MaxDots, $"heart {sh.Count}");
+        return sh;
+    }
+
+    // ---- 8. Терминал: панель с бегущими вверх строками вывода и мигающим курсором ----
+
+    private static VoiceToolShape BuildTerminal()
+    {
+        var a = new Acc();
+        const float hw = 0.52f;   // полуширина окна терминала
+        const float hh = 0.40f;   // полувысота
+        const float tbY = -0.30f; // низ заголовка окна
+
+        // Корпус панели: рамка + тихая заливка (матрица приглушённых точек).
+        const int per = 96;
+        for (int k = 0; k < per; k++)
+        {
+            float u = k / (float)per * 4f;
+            float x, y;
+            int side = (int)u;
+            float f = u - side;
+            switch (side)
+            {
+                case 0: x = -hw + f * 2 * hw; y = -hh; break;
+                case 1: x = hw; y = -hh + f * 2 * hh; break;
+                case 2: x = hw - f * 2 * hw; y = hh; break;
+                default: x = -hw; y = hh - f * 2 * hh; break;
+            }
+            a.Add(x, y, 0.01f, 0f, 0f, 1f, 1, size: 1.05f);
+        }
+        for (int gy = 0; gy < 15; gy++)
+        for (int gx = 0; gx < 19; gx++)
+        {
+            float x = -hw * 0.94f + gx * (hw * 1.88f / 18f);
+            float y = -hh * 0.92f + gy * (hh * 1.84f / 14f);
+            a.Add(x, y, -0.02f, 0f, 0f, 1f, 1, fade: 0.20f, size: 0.7f);
+        }
+
+        // Заголовок окна: линия + три кнопки слева (светофор).
+        for (int s = 0; s < 42; s++)
+        {
+            float x = -hw + s * (2f * hw / 41f);
+            a.Add(x, tbY, 0.012f, 0f, 0f, 1f, 1, fade: 0.85f);
+        }
+        for (int b = 0; b < 3; b++)
+        {
+            float bx = -hw * 0.88f + b * 0.085f;
+            for (int k = 0; k < 10; k++)
+            {
+                float th = k * (MathF.PI * 2f) / 10f;
+                a.Add(bx + MathF.Cos(th) * 0.020f, -hh + 0.05f + MathF.Sin(th) * 0.020f, 0.02f,
+                    MathF.Cos(th) * 0.3f, 0f, 1f, 2, size: 0.85f);
+            }
+        }
+
+        // Строки вывода: знакоместа движутся вверх (FlowPath по Y), гаснут у
+        // краёв клипа. Рваный правый край и редкие «командные» строки с «>».
+        const int rows = 9;
+        const float clipTop = -0.24f, clipH = 0.60f;
+        for (int row = 0; row < rows; row++)
+        {
+            bool cmd = row % 4 == 0;
+            float w = (0.45f + 0.42f * Hash(row, 5)) * (cmd ? 0.72f : 1f);
+            float x0 = -hw * 0.86f;
+            float x1 = x0 + w;
+            float phase = Hash(row, 9);
+            float yStart = clipTop + clipH + (row % 3) * 0.06f;
+            float yEnd = clipTop - 0.04f;
+            if (cmd) // приглашение «>»
+            {
+                for (int s = 0; s < 6; s++)
+                {
+                    float u = s / 5f;
+                    a.Add(x0 + u * 0.05f, yStart, 0.03f, 0f, 0f, 1f, 2,
+                        ShapeAnim.FlowPath, phase, 0.075f, 1f, 0.8f,
+                        x0 + u * 0.05f, yEnd, 0.03f);
+                    a.Add(x0 + 0.018f + u * 0.05f, yStart - 0.028f, 0.03f, 0f, 0f, 1f, 2,
+                        ShapeAnim.FlowPath, phase, 0.075f, 1f, 0.8f,
+                        x0 + 0.018f + u * 0.05f, yEnd - 0.028f, 0.03f);
+                }
+            }
+            int seg = Math.Max(6, (int)((x1 - x0) / 0.030f));
+            for (int s = 0; s <= seg; s++)
+            {
+                // «Символы» — прямоугольные знакоместа 0.018×0.034 в мире.
+                float x = x0 + s * (x1 - x0) / seg;
+                a.Add(x, yStart + (s % 2 == 0 ? 0f : -0.030f), 0.03f, 0f, 0f, 1f, 0,
+                    ShapeAnim.FlowPath, phase + s * 0.002f, 0.075f,
+                    0.9f, 0.85f, x, yEnd + (s % 2 == 0 ? 0f : -0.030f), 0.03f);
+            }
+        }
+        // Каретка: яркий блок-курсор, едет с самой нижней строкой.
+        for (int k = 0; k < 10; k++)
+        {
+            float u = k / 9f;
+            a.Add(hw * 0.18f + u * 0.028f, clipTop + clipH - 0.02f, 0.04f, 0f, 0f, 1f, 2,
+                ShapeAnim.FlowPath, 0.05f, 0.075f, 1f, 1.25f,
+                hw * 0.18f + u * 0.028f, clipTop - 0.06f, 0.04f);
+        }
+
+        var sh = a.Seal();
+        Debug.Assert(sh.Count <= MaxDots, $"terminal {sh.Count}");
+        return sh;
+    }
+
+    // ---- 9. Часы: круглый циферблат, метки, стрелки-«время работы», звонок ----
+
+    private static VoiceToolShape BuildClock()
+    {
+        var a = new Acc();
+        const float R = 0.42f;
+
+        // Циферблат: обод + концентрические редкие кольца полотна.
+        for (int k = 0; k < 110; k++)
+        {
+            float th = k * (MathF.PI * 2f) / 110f;
+            a.Add(MathF.Cos(th) * R, MathF.Sin(th) * R, 0.01f,
+                MathF.Cos(th), MathF.Sin(th), 0.2f, 0, size: 1.05f);
+        }
+        for (int ring = 1; ring <= 2; ring++)
+        {
+            float rr = R * (ring == 1 ? 0.66f : 0.34f);
+            int seg = ring == 1 ? 70 : 44;
+            for (int s = 0; s < seg; s++)
+            {
+                float th = s * (MathF.PI * 2f) / seg;
+                a.Add(MathF.Cos(th) * rr, MathF.Sin(th) * rr, -0.015f,
+                    MathF.Cos(th) * 0.4f, MathF.Sin(th) * 0.4f, 0.6f, 0,
+                    fade: ring == 1 ? 0.30f : 0.22f, size: 0.7f);
+            }
+        }
+        // 12 меток: четверти крупнее и акцентнее.
+        for (int h = 0; h < 12; h++)
+        {
+            float th = h * (MathF.PI / 6f);
+            bool quarter = h % 3 == 0;
+            float r0 = R * 0.80f, r1 = R * (quarter ? 0.96f : 0.90f);
+            int seg = quarter ? 7 : 4;
+            for (int s = 0; s <= seg; s++)
+            {
+                float u = s / (float)seg;
+                float rr = r0 + (r1 - r0) * u;
+                a.Add(MathF.Cos(th) * rr, MathF.Sin(th) * rr, 0.02f,
+                    MathF.Cos(th), MathF.Sin(th), 0.3f, (byte)(quarter ? 2 : 0),
+                    size: quarter ? 1.15f : 0.9f);
+            }
+        }
+        // Стрелки: часовая (короткая, толстая) и минутная (длинная) — SpinCW
+        // вокруг центра (0,0) с разной угловой скоростью; секундная — быстрый
+        // тонкий луч с каплей на хвосте.
+        void Hand(float len, float width, int dotsPerRow, float speed, byte tone, float tail)
+        {
+            int rows = (int)(len / 0.028f);
+            for (int s = 0; s <= rows; s++)
+            {
+                float rr = -tail + (len + tail) * s / rows;
+                for (int q = -dotsPerRow; q <= dotsPerRow; q++)
+                {
+                    float off = q * width;
+                    a.Add(off, -rr, 0.035f, 0f, 0f, 1f, tone,
+                        ShapeAnim.SpinCW, 0f, speed, 1f, q == 0 ? 1.0f : 0.8f, 0f, 0f, 0f);
+                }
+            }
+        }
+        Hand(0.24f, 0.012f, 1, 0.16f, 2, 0.045f);   // часовая
+        Hand(0.36f, 0.009f, 1, 0.55f, 2, 0.055f);   // минутная
+        Hand(0.40f, 0.0f, 0, 1.35f, 2, 0.10f);      // секундная
+        for (int k = 0; k < 8; k++) // капля-противовес секундной
+        {
+            float th = k * (MathF.PI * 2f) / 8f;
+            a.Add(MathF.Cos(th) * 0.030f, 0.115f + MathF.Sin(th) * 0.030f, 0.04f,
+                0f, 0f, 1f, 2, ShapeAnim.SpinCW, 0f, 1.35f, 1f, 1.0f, 0f, 0f, 0f);
+        }
+        // Осевая гайка.
+        for (int k = 0; k < 12; k++)
+        {
+            float th = k * (MathF.PI * 2f) / 12f;
+            a.Add(MathF.Cos(th) * 0.026f, MathF.Sin(th) * 0.026f, 0.05f,
+                MathF.Cos(th), MathF.Sin(th), 0.4f, 2, size: 1.1f);
+        }
+        // Колокольчики сверху (два купола) + ножки — отсылка к будильнику.
+        for (int side = 0; side < 2; side++)
+        {
+            float sgn = side == 0 ? -1f : 1f;
+            float bx = sgn * 0.20f, by = -0.44f;
+            for (int k = 0; k < 34; k++)
+            {
+                float th = MathF.PI * (0.15f + 0.7f * k / 33f); // верхняя дуга
+                a.Add(bx + MathF.Cos(th) * 0.11f * sgn, by - MathF.Sin(th) * 0.09f, 0f,
+                    MathF.Cos(th) * sgn, -MathF.Sin(th), 0.3f, 1,
+                    ShapeAnim.Pulse, Hash(k, side), 0.9f + Hash(k, side + 3), 0.85f);
+            }
+            // Ножка-подпора внизу.
+            for (int s = 0; s <= 4; s++)
+            {
+                float u = s / 4f;
+                a.Add(sgn * (0.16f + u * 0.14f), 0.42f + u * 0.16f, -0.01f,
+                    0f, 0.4f, 0.8f, 1, fade: 0.8f);
+            }
+        }
+        // Язычок-молоточек между колокольчиками — подпрыгивает (Slide по Y).
+        for (int s = 0; s <= 6; s++)
+        {
+            float u = s / 6f;
+            a.Add(0f, -0.52f + u * 0.05f, 0.02f, 0f, 0f, 1f, 2,
+                ShapeAnim.Slide, 0.2f, 5.2f, 1f, 1.1f, 0f, -0.44f + u * 0.05f, 0.02f);
+        }
+
+        var sh = a.Seal();
+        Debug.Assert(sh.Count <= MaxDots, $"clock {sh.Count}");
+        return sh;
+    }
+
+    // ---- 10. Ключ → скважина: латунный ключ подъезжает к замочной скважине ----
+
+    private static VoiceToolShape BuildKeyLock()
+    {
+        var a = new Acc();
+        const float lx = 0.30f;   // центр скважины
+
+        // Пластина замка: мягкий круг-эскутcheon вокруг скважины.
+        for (int ring = 0; ring < 3; ring++)
+        {
+            float rr = 0.16f + ring * 0.075f;
+            int seg = 40 + ring * 22;
+            for (int s = 0; s < seg; s++)
+            {
+                float th = s * (MathF.PI * 2f) / seg;
+                a.Add(lx + MathF.Cos(th) * rr, MathF.Sin(th) * rr * 1.18f, -0.01f,
+                    MathF.Cos(th) * 0.4f, MathF.Sin(th) * 0.3f, 0.7f, 1,
+                    fade: ring == 0 ? 0.95f : 0.42f);
+            }
+        }
+        // Скважина «замочная»: круглое устье + сужающаяся щель вниз.
+        for (int k = 0; k < 26; k++)
+        {
+            float th = k * (MathF.PI * 2f) / 26f;
+            a.Add(lx + MathF.Cos(th) * 0.075f, -0.09f + MathF.Sin(th) * 0.075f, 0.02f,
+                MathF.Cos(th), MathF.Sin(th), 0.4f, 1, size: 1.0f);
+        }
+        for (int s = 0; s <= 12; s++)
+        {
+            float u = s / 12f;
+            float rr = 0.058f * (1f - u * 0.55f);
+            a.Add(lx - rr, -0.02f + u * 0.22f, 0.02f, -0.5f, 0.5f, 0.5f, 1, size: 0.9f);
+            a.Add(lx + rr, -0.02f + u * 0.22f, 0.02f, 0.5f, 0.5f, 0.5f, 1, size: 0.9f);
+        }
+
+        // Ключ: бородка вправо (к скважине), кольцо-бант слева. Весь ключ —
+        // FlowPath: точки бегут от «вне замка» к «вошёл в скважину», цикл = вставка.
+        const float keyX0 = -0.30f; // положение центра банта «снаружи»
+        const float keyDX = 0.46f;  // сдвиг к скважине на конце цикла
+
+        void KeyDot(float x, float y, float z, float nx, float ny, float nz,
+            byte tone, float fade, float size, float phase)
+            => a.Add(x, y, z, nx, ny, nz, tone,
+                ShapeAnim.FlowPath, phase, 0.16f, fade, size, x + keyDX, y, z);
+
+        // Бант: кольцо + спицы.
+        for (int k = 0; k < 52; k++)
+        {
+            float th = k * (MathF.PI * 2f) / 52f;
+            KeyDot(keyX0 + MathF.Cos(th) * 0.16f, MathF.Sin(th) * 0.16f, 0.02f,
+                MathF.Cos(th), MathF.Sin(th), 0.4f, 0, 1f, 1.05f, Hash(k, 1) * 0.25f);
+        }
+        for (int k = 0; k < 40; k++)
+        {
+            float th = k * (MathF.PI * 2f) / 40f;
+            float rr = 0.16f * MathF.Sqrt((k % 10) / 10f + 0.05f);
+            KeyDot(keyX0 + MathF.Cos(th) * rr, MathF.Sin(th) * rr, -0.005f,
+                MathF.Cos(th), MathF.Sin(th), 0.3f, 0, 0.45f, 0.75f, Hash(k, 2) * 0.25f);
+        }
+        // Стержень.
+        for (int s = 0; s <= 30; s++)
+        {
+            float u = s / 30f;
+            float x = keyX0 + 0.16f + u * 0.34f;
+            KeyDot(x, -0.014f, 0.025f, 0f, -0.6f, 0.8f, 0, 1f, 0.95f, u * 0.2f);
+            KeyDot(x, 0.014f, 0.025f, 0f, 0.6f, 0.8f, 0, 1f, 0.95f, u * 0.2f + 0.02f);
+            KeyDot(x, 0f, 0.015f, 0f, 0f, 1f, 0, 0.55f, 0.7f, u * 0.2f + 0.01f);
+        }
+        // Бородка: два зубца вниз у конца стержня.
+        for (int t = 0; t < 2; t++)
+        {
+            float tx = keyX0 + 0.16f + 0.34f - t * 0.075f;
+            for (int s = 0; s <= 6; s++)
+            {
+                float u = s / 6f;
+                KeyDot(tx, 0.015f + u * (t == 0 ? 0.085f : 0.055f), 0.025f,
+                    0f, 0.7f, 0.7f, 2, 1f, 0.9f, u * 0.15f + t * 0.05f);
+            }
+        }
+        // Искры-всполохи у входа в скважину: Pulse-мерцание вокруг устья.
+        for (int k = 0; k < 40; k++)
+        {
+            float th = Hash(k, 11) * MathF.PI * 2f;
+            float rr = 0.12f + Hash(k, 12) * 0.20f;
+            a.Add(lx + MathF.Cos(th) * rr, MathF.Sin(th) * rr * 1.15f, 0.03f + Hash(k, 13) * 0.05f,
+                0f, 0f, 1f, 2, ShapeAnim.Pulse, Hash(k, 14), 1.6f + Hash(k, 15) * 2.6f, 0.5f, 1.2f);
+        }
+
+        var sh = a.Seal();
+        Debug.Assert(sh.Count <= MaxDots, $"keylock {sh.Count}");
+        return sh;
+    }
+
+    // ---- 11. Мишень: концентрические кольца + стрела, бьющая в яблочко ----
+
+    private static VoiceToolShape BuildTarget()
+    {
+        var a = new Acc();
+
+        // Три кольца + полотно между ними (тон 0/тон 1 по чередованию).
+        for (int ring = 0; ring < 3; ring++)
+        {
+            float rr = 0.50f - ring * 0.16f;
+            int seg = 110 - ring * 26;
+            byte tone = (byte)(ring % 2);
+            for (int s = 0; s < seg; s++)
+            {
+                float th = s * (MathF.PI * 2f) / seg;
+                a.Add(MathF.Cos(th) * rr, MathF.Sin(th) * rr, 0.01f,
+                    MathF.Cos(th), MathF.Sin(th), 0.25f, tone, size: ring == 0 ? 1.05f : 0.95f);
+            }
+            // Тихое полотно кольца.
+            int fill = 60 - ring * 12;
+            for (int s = 0; s < fill; s++)
+            {
+                float th = s * (MathF.PI * 2f) / fill;
+                float fr = rr - 0.07f;
+                a.Add(MathF.Cos(th) * fr, MathF.Sin(th) * fr, -0.015f,
+                    MathF.Cos(th) * 0.3f, MathF.Sin(th) * 0.3f, 0.7f, tone,
+                    fade: 0.22f, size: 0.7f);
+            }
+        }
+        // Яблочко: пульсирующее ядро.
+        for (int k = 0; k < 70; k++)
+        {
+            float th = Hash(k, 21) * MathF.PI * 2f;
+            float rr = 0.14f * MathF.Sqrt(Hash(k, 22));
+            a.Add(MathF.Cos(th) * rr, MathF.Sin(th) * rr, 0.03f,
+                0f, 0f, 1f, 2, ShapeAnim.Pulse, Hash(k, 23), 1.4f + Hash(k, 24) * 1.6f, 0.95f, 1.1f);
+        }
+
+        // Стрела: древко + наконечник + оперение; Slide — ритмичный укол
+        // в центр (отступила и снова впилась), aux — скорость синусоиды.
+        // Поза: диагональ из левого верхнего угла в центр.
+        float dx = 0.7071f, dy = -0.7071f; // единичный вектор полёта
+        const float tipX = -0.20f, tipY = 0.20f;
+        void ArrowDot(float ox, float oy, float jx, float jy, float nz, byte tone, float size)
+        {
+            float x = tipX + ox + jx, y = tipY + oy + jy;
+            a.Add(x, y, 0.05f, jx * 4f, jy * 4f, nz, tone,
+                ShapeAnim.Slide, 0f, 4.4f, 1f, size, x + dx * 0.16f, y + dy * 0.16f, 0.05f);
+        }
+        for (int s = 0; s <= 34; s++) // древко от наконечника назад
+        {
+            float u = s / 34f;
+            ArrowDot(-dx * u * 0.55f, -dy * u * 0.55f,
+                (Hash(s, 30) - 0.5f) * 0.012f, (Hash(s, 31) - 0.5f) * 0.012f, 0.8f, 2, 0.9f);
+        }
+        for (int s = 0; s <= 12; s++) // наконечник-треугольник
+        {
+            float u = s / 12f;
+            float spread = 0.045f * u;
+            ArrowDot(dx * u * 0.085f, dy * u * 0.085f, -spread * dy, spread * dx, 0.9f, 2, 1.0f);
+            ArrowDot(dx * u * 0.085f, dy * u * 0.085f, spread * dy, -spread * dx, 0.9f, 2, 1.0f);
+        }
+        for (int w = 0; w < 2; w++) // оперение — два пера на хвосте
+        {
+            float sgn = w == 0 ? -1f : 1f;
+            for (int s = 0; s <= 10; s++)
+            {
+                float u = s / 10f;
+                float back = 0.50f + u * 0.14f;
+                ArrowDot(-dx * back, -dy * back,
+                    sgn * u * 0.075f * -dy, sgn * u * 0.075f * dx, 0.7f, 1, 0.85f);
+            }
+        }
+
+        var sh = a.Seal();
+        Debug.Assert(sh.Count <= MaxDots, $"target {sh.Count}");
+        return sh;
+    }
+
+    // ---- 12. Пластины-стопка: три ромба «слои пространств», средняя парит ----
+
+    private static VoiceToolShape BuildLayers()
+    {
+        var a = new Acc();
+        // Изометрический ромб: полуоси (0.52, 0.26); три пластины по высоте.
+        void Plate(float cy, byte tone, ShapeAnim anim, float slideAmp)
+        {
+            const float ax = 0.52f, ay = 0.26f;
+            const int per = 80;
+            for (int k = 0; k < per; k++)
+            {
+                float u = k / (float)per * 4f;
+                int side = (int)u;
+                float f = u - side;
+                // Край ромба: четыре отрезка.
+                float x = side switch
+                {
+                    0 => -ax + f * ax,
+                    1 => f * ax,
+                    2 => ax - f * ax,
+                    _ => -f * ax,
+                };
+                float y = side switch
+                {
+                    0 => -f * ay,
+                    1 => -ay + f * ay,
+                    2 => f * ay,
+                    _ => ay - f * ay,
+                };
+                a.Add(x, cy + y, 0.02f, x / ax, y / ay, 0.75f, tone,
+                    anim, 0f, anim == ShapeAnim.Slide ? 1.1f : 0f,
+                    1f, 1.05f, x, cy + y - slideAmp, 0.02f);
+            }
+            // Полотно пластины — тихая сетка.
+            for (int gy = 0; gy < 7; gy++)
+            for (int gx = 0; gx < 14; gx++)
+            {
+                float fx = -0.9f + gx * (1.8f / 13f);
+                float fy = -0.9f + gy * (1.8f / 6f);
+                if (MathF.Abs(fx) + MathF.Abs(fy) > 0.96f) continue; // вне ромба
+                float x = fx * ax, y = fy * ay;
+                a.Add(x, cy + y, -0.01f, 0f, 0f, 1f, tone,
+                    anim, 0f, anim == ShapeAnim.Slide ? 1.1f : 0f,
+                    0.26f, 0.65f, x, cy + y - slideAmp, -0.01f);
+            }
+        }
+
+        Plate(-0.26f, 0, ShapeAnim.Static, 0f);                  // верхняя
+        Plate(0.02f, 2, ShapeAnim.Slide, 0.055f);                // парящая средняя
+        Plate(0.30f, 1, ShapeAnim.Static, 0f);                   // нижняя
+
+        // Парящая пыль между пластинами — тихие Pulse-частицы.
+        for (int k = 0; k < 60; k++)
+        {
+            float x = (Hash(k, 40) - 0.5f) * 0.95f;
+            float y = -0.14f + Hash(k, 41) * 0.36f;
+            float z = (Hash(k, 42) - 0.5f) * 0.14f;
+            a.Add(x, y, z, 0f, 0f, 1f, 2,
+                ShapeAnim.Pulse, Hash(k, 43), 0.7f + Hash(k, 44) * 1.4f, 0.5f, 0.9f);
+        }
+
+        var sh = a.Seal();
+        Debug.Assert(sh.Count <= MaxDots, $"layers {sh.Count}");
         return sh;
     }
 }

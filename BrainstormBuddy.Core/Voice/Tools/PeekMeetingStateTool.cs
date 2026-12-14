@@ -100,14 +100,17 @@ public sealed class PeekMeetingStateTool : IVoiceTool, IBuddyTool
 
         var payload = new JsonObject
         {
-            ["meeting_id"] = snapshot.MeetingId,
-            ["meeting_title"] = snapshot.MeetingTitle,
-            ["active_scenario"] = snapshot.ActiveScenarioName,
-            ["recent_turns"] = new JsonArray(snapshot.RecentTurns.Select(t => (JsonNode?)t).ToArray()),
-            ["attached_documents"] = new JsonArray(snapshot.AttachedDocuments.Select(t => (JsonNode?)t).ToArray()),
-            ["enabled_mcp_servers"] = new JsonArray(snapshot.EnabledMcpServers.Select(t => (JsonNode?)t).ToArray()),
             ["main_llm_busy"] = snapshot.MainLlmBusy,
             ["active_background_jobs"] = snapshot.ActiveBackgroundJobs,
+            // Активные поручения целиком: Omni ссылается на job_id при отмене.
+            ["delegated_jobs"] = new JsonArray(
+                (snapshot.ActiveDelegatedJobs ?? Array.Empty<VoiceDelegatedJobInfo>())
+                .Select(j => (JsonNode?)new JsonObject
+                {
+                    ["job_id"] = j.JobId,
+                    ["task"] = j.TaskPreview,
+                    ["scope"] = j.Scope.ToString(),
+                }).ToArray()),
         };
 
         return Task.FromResult(new VoiceToolExecutionResult(payload));

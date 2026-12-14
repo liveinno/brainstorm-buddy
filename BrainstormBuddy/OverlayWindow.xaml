@@ -6,7 +6,6 @@
         WindowStyle="None"
         AllowsTransparency="True"
         Background="Transparent"
-        Topmost="True"
         Width="620" Height="560"
         MinWidth="440" MinHeight="300"
         ResizeMode="CanResizeWithGrip"
@@ -23,6 +22,7 @@
         <!-- Крестик чипа прикреплённого документа прячется, пока импорт идёт (Pending). -->
         <local:InverseBoolToVisibilityConverter x:Key="InverseBoolVis"/>
         <BooleanToVisibilityConverter x:Key="BoolToVis"/>
+        <local:WidthSubtractConverter x:Key="WidthSubtract"/>
 
         <!-- ComboBox/ComboBoxItem: локальные копии шаблона удалены — теперь берутся
              из глобального Styles.xaml (r10, клик по всему полю, тёмный popup).
@@ -275,6 +275,9 @@
                                     <Setter.Value><ScaleTransform ScaleX="0.9" ScaleY="0.9"/></Setter.Value>
                                 </Setter>
                             </Trigger>
+                            <Trigger Property="Tag" Value="ActiveGoal">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource WarnBrush}"/>
+                            </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -329,8 +332,7 @@
         <!-- Пара Q/A — чат-схема из Overlay Final 6a:
              вопрос — бабл справа (78%, r 16/16/4/16), ответ — карточка слева (88%, r 4/16/16/16) -->
         <DataTemplate x:Key="QaPairTemplate">
-            <!-- Вертикальный зазор между сообщениями: 3→1.8 (−40% по просьбе владельца). -->
-            <Border Padding="0,1.8,0,1.8" Tag="{Binding}" Background="Transparent">
+            <Border Margin="{DynamicResource OverlayMessageGap}" Tag="{Binding}" Background="Transparent">
                 <Border.ContextMenu>
                     <ContextMenu Background="{DynamicResource PanelBrush}" Foreground="{DynamicResource TextBrush}" BorderBrush="{DynamicResource BorderBrush}">
                         <MenuItem Header="{DynamicResource L_CM_CopyAll}" Tag="{Binding}" Click="OnCopyAllClick"/>
@@ -346,23 +348,40 @@
                     </ContextMenu>
                 </Border.ContextMenu>
                 <Grid>
-                    <!-- Фокус-рамка (в 6b фокус зелёный) -->
-                    <Border IsHitTestVisible="False"
-                            BorderBrush="{DynamicResource SuccessBrush}" BorderThickness="1.5"
-                            CornerRadius="16" Margin="-3,-3,-3,3"
-                            Visibility="{Binding FocusBorderVisibility}"/>
 
-                    <StackPanel>
+                    <StackPanel Margin="3,0">
                         <!-- ВОПРОС: бабл справа, 78% ширины -->
-                        <Grid>
+                        <Grid Visibility="{Binding QuestionBubbleVisibility}">
+                            <Grid.Style>
+                                <Style TargetType="Grid">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding AnswerSectionVisibility}" Value="Visible">
+                                            <Setter Property="Margin" Value="{DynamicResource OverlayMessageGap}"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Grid.Style>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="22*"/>
                                 <ColumnDefinition Width="78*"/>
                             </Grid.ColumnDefinitions>
-                            <Border Grid.Column="1" HorizontalAlignment="Right"
-                                    Background="{DynamicResource QuestionBubbleBrush}"
+                            <controls:AutomationGroup Grid.Column="1" HorizontalAlignment="Right" AutomationProperties.AutomationId="ChatQuestionBubble"
+                                    AutomationProperties.Name="{Binding Question}"
                                     BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
                                     CornerRadius="16,16,4,16" Padding="{DynamicResource OverlayBubblePadding}">
+                                <!-- Заливка пузыря: пользовательские реплики — QuestionBubbleBrush;
+                                     зеркала голосовой сессии Omni (IsOmniMirror) — чуть иной
+                                     OmniBubbleBrush, в обеих темах. -->
+                                <controls:AutomationGroup.Style>
+                                    <Style TargetType="controls:AutomationGroup">
+                                        <Setter Property="Background" Value="{DynamicResource QuestionBubbleBrush}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsOmniMirror}" Value="True">
+                                                <Setter Property="Background" Value="{DynamicResource OmniBubbleBrush}"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </controls:AutomationGroup.Style>
                                 <StackPanel>
                                     <!-- TextBox IsReadOnly вместо TextBlock: юзер может выделять
                                          и копировать текст вопроса курсором (прозрачный, без рамки). -->
@@ -372,7 +391,14 @@
                                              IsReadOnly="True" Background="Transparent" BorderThickness="0" Padding="0"
                                              MinHeight="0" CaretBrush="{DynamicResource TextBrush}"
                                              Visibility="{Binding QuestionVisibility}"
-                                             VerticalScrollBarVisibility="Disabled"/>
+                                             PreviewMouseLeftButtonDown="OnQuestionTextDoubleClick"
+                                             FocusVisualStyle="{x:Null}" VerticalScrollBarVisibility="Disabled">
+                                        <TextBox.Template>
+                                            <ControlTemplate TargetType="TextBox">
+                                                <ScrollViewer x:Name="PART_ContentHost" Background="Transparent"/>
+                                            </ControlTemplate>
+                                        </TextBox.Template>
+                                    </TextBox>
                                     <!-- Картинки вопроса (ТЗ §4): 1 — до 320×240; 2–4 — сетка 2 колонки,
                                          ячейка ≤156×120; <240px ширины — 1 колонка (ImageGridColumns). -->
                                     <ItemsControl ItemsSource="{Binding ImageTiles}"
@@ -413,6 +439,28 @@
                                                     <Image Source="{Binding Thumb}" Stretch="Uniform" AutomationProperties.AutomationId="SentImageCell"
                                                            MaxWidth="{Binding Width}" MaxHeight="{Binding Height}"/>
                                                 </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                    <ItemsControl ItemsSource="{Binding TelegramSpoilers}"
+                                                  Visibility="{Binding TelegramSpoilersVisibility}" Margin="0,6,0,0">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Expander Margin="0,3,0,0" IsExpanded="False"
+                                                          AutomationProperties.AutomationId="TelegramSpoilerExpander"
+                                                          Foreground="{DynamicResource TextDimBrush}">
+                                                    <Expander.Header>
+                                                        <TextBlock Text="{Binding Title}" FontSize="11" FontWeight="Medium"
+                                                                   Foreground="{DynamicResource TextDimBrush}" TextTrimming="CharacterEllipsis"
+                                                                   MaxWidth="{Binding ActualWidth, RelativeSource={RelativeSource AncestorType=ItemsControl}, Converter={StaticResource WidthSubtract}, ConverterParameter=32}"/>
+                                                    </Expander.Header>
+                                                    <TextBox Text="{Binding Text, Mode=OneWay}" IsReadOnly="True"
+                                                             Background="Transparent" BorderThickness="0" Padding="0,4,0,0"
+                                                             Foreground="{DynamicResource TextMutedBrush}" FontSize="11"
+                                                             TextWrapping="Wrap" MaxHeight="220" HorizontalScrollBarVisibility="Disabled"
+                                                             AutomationProperties.AutomationId="TelegramSpoilerText"
+                                                             VerticalScrollBarVisibility="Auto" FocusVisualStyle="{x:Null}"/>
+                                                </Expander>
                                             </DataTemplate>
                                         </ItemsControl.ItemTemplate>
                                     </ItemsControl>
@@ -465,18 +513,107 @@
                                         </StackPanel>
                                     </StackPanel>
                                 </StackPanel>
-                            </Border>
+                            </controls:AutomationGroup>
                         </Grid>
 
-                        <!-- ОТВЕТ: слева, 88% ширины. Отступ от блока «Динамик» сокращён (было 13→5).
+                        <!-- ОТВЕТ: слева, 88% ширины.
                              В режиме «LLM выкл» (чистый транскрибатор) блок прячется целиком:
                              ни «ожидания», ни пустой карточки (AnswerSectionVisibility). -->
-                        <Grid Margin="0,5,0,0" Visibility="{Binding AnswerSectionVisibility}">
+                        <Grid Visibility="{Binding AnswerSectionVisibility}">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="88*"/>
                                 <ColumnDefinition Width="12*"/>
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" HorizontalAlignment="Stretch">
+                                <controls:AutomationGroup Background="{DynamicResource AnswerCardBrush}" AutomationProperties.AutomationId="ChatAnswerBubble"
+                                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                                        CornerRadius="4,16,16,16" Padding="{DynamicResource OverlayBubblePadding}">
+                                    <StackPanel>
+                                        <!-- Картинки ответа (chat_post_image): раскладка по
+                                             AnswerImageLayout пузыря — vertical: колонка,
+                                             grid: сетка в 2 колонки, horizontal/прочее: лента
+                                             WrapPanel; скруглённая рамка вокруг каждой
+                                             (Padding 2 — квадратные углы картинки не вылезают
+                                             за рамку), подпись под миниатюрой — tile.Caption. -->
+                                        <ItemsControl ItemsSource="{Binding AnswerImages}">
+                                            <ItemsControl.Style>
+                                                <Style TargetType="ItemsControl">
+                                                    <Setter Property="ItemsPanel">
+                                                        <Setter.Value>
+                                                            <ItemsPanelTemplate>
+                                                                <WrapPanel Orientation="Horizontal"/>
+                                                            </ItemsPanelTemplate>
+                                                        </Setter.Value>
+                                                    </Setter>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding AnswerImageLayout}" Value="vertical">
+                                                            <Setter Property="ItemsPanel">
+                                                                <Setter.Value>
+                                                                    <ItemsPanelTemplate>
+                                                                        <StackPanel Orientation="Vertical"/>
+                                                                    </ItemsPanelTemplate>
+                                                                </Setter.Value>
+                                                            </Setter>
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding AnswerImageLayout}" Value="grid">
+                                                            <Setter Property="ItemsPanel">
+                                                                <Setter.Value>
+                                                                    <ItemsPanelTemplate>
+                                                                        <UniformGrid Columns="2"/>
+                                                                    </ItemsPanelTemplate>
+                                                                </Setter.Value>
+                                                            </Setter>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </ItemsControl.Style>
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Orientation="Vertical" Margin="0,0,8,8">
+                                                        <Button x:Name="AnswerImgButton" HorizontalAlignment="Left" MaxWidth="320" MaxHeight="240" Cursor="Hand"
+                                                                Padding="0" Style="{x:Null}" Tag="{Binding}" Click="OnAnswerImageOpen"
+                                                                AutomationProperties.AutomationId="OpenAssistantImage" AutomationProperties.Name="{Binding FileName}"
+                                                                ToolTip="{DynamicResource L_ImgMenu_Open}">
+                                                            <Button.Template>
+                                                                <ControlTemplate TargetType="Button">
+                                                                    <Border BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                                                                            CornerRadius="8" Padding="2">
+                                                                        <Image Source="{Binding Thumb}" Stretch="Uniform" AutomationProperties.AutomationId="AssistantImage"/>
+                                                                    </Border>
+                                                                </ControlTemplate>
+                                                            </Button.Template>
+                                                            <Button.ContextMenu>
+                                                                <ContextMenu>
+                                                                    <MenuItem Header="{DynamicResource L_ImgMenu_Open}" Tag="{Binding}" Click="OnImageMenuOpen"/>
+                                                                    <MenuItem Header="{DynamicResource L_ImgMenu_SaveAs}" Tag="{Binding}" Click="OnImageMenuSaveAs"/>
+                                                                    <MenuItem Header="{DynamicResource L_ImgMenu_Copy}" Tag="{Binding}" Click="OnImageMenuCopy"/>
+                                                                    <Separator/>
+                                                                    <MenuItem Header="{DynamicResource L_ImgMenu_AddToMsg}" Tag="{Binding}" Click="OnImageMenuAddToMsg"/>
+                                                                </ContextMenu>
+                                                            </Button.ContextMenu>
+                                                        </Button>
+                                                        <TextBlock Text="{Binding Caption}" FontSize="11" Margin="0,3,0,0"
+                                                                   Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap"
+                                                                   MinWidth="140"
+                                                                   MaxWidth="{Binding ActualWidth, ElementName=AnswerImgButton}"
+                                                                   AutomationProperties.AutomationId="AssistantImageCaption">
+                                                            <TextBlock.Style>
+                                                                <Style TargetType="TextBlock">
+                                                                    <Style.Triggers>
+                                                                        <DataTrigger Binding="{Binding Caption}" Value="">
+                                                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                                                        </DataTrigger>
+                                                                        <DataTrigger Binding="{Binding Caption}" Value="{x:Null}">
+                                                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                                                        </DataTrigger>
+                                                                    </Style.Triggers>
+                                                                </Style>
+                                                            </TextBlock.Style>
+                                                        </TextBlock>
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
                                 <!-- Шапка «ОТВЕТ …»: метки rec/STT/LLM идут СРАЗУ после кнопок
                                      (док-вправо создавал пустое место между «Остановить» и метками —
                                      владелец пометил его багом). LastChildFill: метка — последний
@@ -489,6 +626,11 @@
                                                    LineHeight="16" LineStackingStrategy="BlockLineHeight"/>
                                         <TextBlock Text="{Binding TotalLatencyText}" Foreground="{Binding LatencyBrush}"
                                                    FontSize="12" Margin="8,0,0,0" FontFamily="{DynamicResource MonoFont}" FontWeight="Medium"/>
+                                        <!-- «≈ N ток/с»: живая скорость на шагах tool-loop и итоговая
+                                             после финала ответа (Ui.ShowLiveTokenRate, 2.77.0). -->
+                                        <TextBlock Text="{Binding RateText}" Foreground="{DynamicResource TextMutedBrush}"
+                                                   FontSize="12" Margin="8,0,0,0" FontFamily="{DynamicResource MonoFont}"
+                                                   VerticalAlignment="Center" Visibility="{Binding RateTextVisibility}"/>
                                         <!-- «Остановить» (Sending) / «Повторить» (ручной Failed|Cancelled):
                                              компактные мини-кнопки на строке «ОТВЕТ». Текст — RU-литерал,
                                              ключи L_Btn_StopAnswer/L_Btn_RetryAnswer пойдут в Strings у lead. -->
@@ -518,10 +660,42 @@
                                         <Run Text="{Binding ChunkReadyText, Mode=OneWay}"/><Run Text="  "/><Run Text="{Binding SttSentText, Mode=OneWay}"/><Run Text="  "/><Run Text="{Binding LlmSentText, Mode=OneWay}"/>
                                     </TextBlock>
                                 </DockPanel>
-                                <Border Background="{DynamicResource AnswerCardBrush}"
-                                        BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                                        CornerRadius="4,16,16,16" Padding="{DynamicResource OverlayBubblePadding}">
-                                    <StackPanel>
+                                        <StackPanel Visibility="{Binding StageIndicatorVisibility}">
+                                            <controls:StepProgressIndicator FontSize="13"
+                                                                             StageLabelText="{Binding StageLabel}"
+                                                                             Step="{Binding StageStep}"
+                                                                             Total="{Binding StageTotal}"
+                                                                             GenerationRate="{Binding GenerationRate}"
+                                                                             AutomationProperties.AutomationId="BuddyAnswerProgress"
+                                                                             AutomationProperties.IsOffscreenBehavior="FromClip"/>
+                                            <!-- Hidden сохраняет место строки между вызовами и раундами LLM. -->
+                                            <TextBlock Text="{Binding ToolStatus}" Visibility="{Binding ToolStatusVisibility}"
+                                                       AutomationProperties.AutomationId="BuddyAnswerToolStatus"
+                                                       AutomationProperties.Name="{Binding ToolStatus}"
+                                                       AutomationProperties.IsOffscreenBehavior="FromClip"
+                                                       Foreground="{DynamicResource TextMutedBrush}" FontSize="12"
+                                                       Height="18" LineHeight="18" LineStackingStrategy="BlockLineHeight"
+                                                       Margin="0,3,0,0" TextAlignment="Center"
+                                                       TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                        <!-- Промежуточные результаты режима «Цель»: приглушённые строки
+                                             вида «нашёл X…» между статусом и ответом. GoalMilestones пуст
+                                             в обычных чатах → Collapsed, ничего не меняет. -->
+                                        <ItemsControl ItemsSource="{Binding GoalMilestones}"
+                                                      Visibility="{Binding GoalMilestonesVisibility}"
+                                                      Margin="0,4,0,4">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Border BorderBrush="{DynamicResource AccentBrush}"
+                                                            BorderThickness="2,0,0,0" Padding="6,1"
+                                                            Margin="0,1,0,0">
+                                                        <TextBlock Text="{Binding Mode=OneWay}" FontSize="12"
+                                                                   Foreground="{DynamicResource TextMutedBrush}"
+                                                                   TextWrapping="Wrap"/>
+                                                    </Border>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
                                         <!-- MarkdownView — ответ LLM с разметкой (жирный/курсив/списки/таблицы/код).
                                              Исходный текст с разметкой лежит в QaPair.Answer как есть: схлопывание
                                              пустых строк и форматирование делает компонент при отрисовке, поэтому
@@ -534,39 +708,47 @@
                                                              Foreground="{DynamicResource TextBrightBrush}"
                                                              BaseFontSize="{DynamicResource OverlayAnswerFontSize}"
                                                              LineHeight="{DynamicResource OverlayAnswerLineHeight}"
-                                                             Loaded="OnMarkdownViewLoaded"/>
-                                        <!-- BB-082: живой индикатор шагов tool-loop —
-                                             пульсирующий орб + shimmer по метке +
-                                             дышащие точки + сегментный прогресс N/12.
-                                             Виден только у Sending-пузыря на время
-                                             счётного этапа (StageStep != null). -->
-                                        <controls:StepProgressIndicator FontSize="13"
-                                                             Margin="0,4,0,0"
-                                                             StageLabelText="{Binding StageLabel}"
-                                                             Step="{Binding StageStep}"
-                                                             Total="{Binding StageTotal}"
-                                                             Visibility="{Binding StageIndicatorVisibility}"/>
-                                        <!-- Сработал лимит Ui.MaxAnswerChars: строка-ссылка ведёт
-                                             на вкладку «Оверлей» (золотая подсветка поля лимита). Видна только
-                                             при реальной обрезке (AnswerTruncatedVisibility). Ссылка без
-                                             подчёркивания — оно появляется при hover (триггер ниже). -->
-                                        <TextBlock Margin="0,6,0,0" FontSize="12" TextWrapping="Wrap"
-                                                   LineHeight="18" LineStackingStrategy="BlockLineHeight"
-                                                   Visibility="{Binding AnswerTruncatedVisibility}">
-                                            <Hyperlink Click="OnTruncatedHintClick"
-                                                       Foreground="{DynamicResource AccentBrush}" Cursor="Hand">
-                                                <Hyperlink.Style>
-                                                    <Style TargetType="Hyperlink">
-                                                        <Style.Triggers>
-                                                            <Trigger Property="IsMouseOver" Value="True">
-                                                                <Setter Property="TextDecorations" Value="Underline"/>
-                                                            </Trigger>
-                                                        </Style.Triggers>
-                                                    </Style>
-                                                </Hyperlink.Style>
-                                                <Run Text="{DynamicResource L_Answer_Truncated}"/>
-                                            </Hyperlink>
-                                        </TextBlock>
+                                                             Visibility="{Binding AnswerTextVisibility}"
+                                                             Loaded="OnMarkdownViewLoaded"
+                                                             SizeChanged="OnAnswerContentSizeChanged">
+                                            <controls:MarkdownView.Style>
+                                                <Style TargetType="controls:MarkdownView">
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding StageIndicatorVisibility}" Value="Visible">
+                                                            <Setter Property="Margin" Value="0,6,0,0"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </controls:MarkdownView.Style>
+                                        </controls:MarkdownView>
+                                        <!-- Построчный спойлер длинного ответа (Ui.AnswerCollapseLines, 2.73.0):
+                                             видна только когда финальный ответ длиннее порога строк;
+                                             клик переключает IsAnswerExpanded — полный текст не теряется
+                                             (в отличие от жёсткой обрезки MaxAnswerChars выше). -->
+                                        <Button Content="{Binding AnswerCollapseToggleText, Mode=OneWay}"
+                                                Style="{StaticResource CompactButton}"
+                                                Tag="{Binding}" Click="OnAnswerExpandToggle" Cursor="Hand"
+                                                Margin="0,6,0,0" Padding="8,3" FontSize="11"
+                                                HorizontalAlignment="Left"
+                                                AutomationProperties.AutomationId="AnswerExpandToggle"
+                                                AutomationProperties.Name="{Binding AnswerCollapseToggleText, Mode=OneWay}"
+                                                Visibility="{Binding AnswerCollapseToggleVisibility}"/>
+                                        <Expander AutomationProperties.AutomationId="AnswerSourcesExpander"
+                                                  Margin="0,6,0,0" FontSize="11" IsExpanded="False"
+                                                  Visibility="{Binding HasSourceDetails, Converter={StaticResource BoolToVis}}">
+                                            <Expander.Header>
+                                                <ContentPresenter Content="{Binding DataContext.SourceDetails.Count, RelativeSource={RelativeSource AncestorType=Expander}}"
+                                                                  ContentStringFormat="{DynamicResource L_Answer_SourceDetailsFmt}"/>
+                                            </Expander.Header>
+                                            <ItemsControl ItemsSource="{Binding SourceDetails}" Margin="14,2,0,0">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <TextBlock Text="{Binding Mode=OneWay}" TextWrapping="Wrap" Margin="0,0,0,2"
+                                                                   Foreground="{DynamicResource TextMutedBrush}"/>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </Expander>
                                         <!-- §7: «Источник: дата встречи» под ответом, когда в промпт подмешаны
                                              фрагменты журналов прошлых встреч (MeetingSearchService). Клик —
                                              история встреч на той строке с золотой подсветкой.
@@ -608,12 +790,25 @@
                                             </ItemsControl>
                                         </Grid>
                                     </StackPanel>
-                                </Border>
+                                </controls:AutomationGroup>
                             </StackPanel>
                         </Grid>
 
                         <!-- HRD совет + Защита: две карточки в ряд (макет: gap 10, r14) -->
                         <Grid Margin="0,10,0,0">
+                            <Grid.Style>
+                                <Style TargetType="Grid">
+                                    <Style.Triggers>
+                                        <MultiDataTrigger>
+                                            <MultiDataTrigger.Conditions>
+                                                <Condition Binding="{Binding HasHrdAdvice}" Value="False"/>
+                                                <Condition Binding="{Binding HasStressDefense}" Value="False"/>
+                                            </MultiDataTrigger.Conditions>
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                        </MultiDataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Grid.Style>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
@@ -626,10 +821,8 @@
                                     <TextBlock Text="{DynamicResource L_HrdAdvice}" FontSize="11" FontWeight="Medium"
                                                LineHeight="16" LineStackingStrategy="BlockLineHeight"
                                                Foreground="#9db2ff" Margin="0,0,0,5"/>
-                                    <TextBox Text="{Binding HrdAdvice}" Foreground="#c4d0ea" FontSize="13"
-                                             TextWrapping="Wrap" IsReadOnly="True" Background="Transparent"
-                                             BorderThickness="0" Padding="0" MinHeight="0" CaretBrush="#c4d0ea"
-                                             VerticalScrollBarVisibility="Disabled"/>
+                                    <controls:MarkdownView Text="{Binding HrdAdvice, Mode=OneWay}" BaseFontSize="13"
+                                                           Foreground="{DynamicResource TextBrush}" Loaded="OnMarkdownViewLoaded"/>
                                 </StackPanel>
                             </Border>
                             <Rectangle Grid.Column="1" Width="10" Visibility="{Binding StressDefenseVisibility}"/>
@@ -640,42 +833,57 @@
                                     <TextBlock Text="{DynamicResource L_Defense}" FontSize="11" FontWeight="Medium"
                                                LineHeight="16" LineStackingStrategy="BlockLineHeight"
                                                Foreground="#f0c65f" Margin="0,0,0,5"/>
-                                    <TextBox Text="{Binding StressDefense}" Foreground="#e2d6b4" FontSize="13"
-                                             TextWrapping="Wrap" IsReadOnly="True" Background="Transparent"
-                                             BorderThickness="0" Padding="0" MinHeight="0" CaretBrush="#e2d6b4"
-                                             VerticalScrollBarVisibility="Disabled"/>
+                                    <controls:MarkdownView Text="{Binding StressDefense, Mode=OneWay}" BaseFontSize="13"
+                                                           Foreground="{DynamicResource TextBrush}" Loaded="OnMarkdownViewLoaded"/>
                                 </StackPanel>
                             </Border>
                         </Grid>
 
+                        <ItemsControl ItemsSource="{Binding SpecialistReplies}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Style="{StaticResource CardBorder}" Padding="12,8" Margin="0,6,0,0">
+                                        <StackPanel>
+                                            <TextBlock Text="{Binding AgentName}" FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}"/>
+                                            <controls:MarkdownView Text="{Binding Text, Mode=OneWay}" Margin="0,3,0,0"
+                                                                   AutomationProperties.AutomationId="SpecialistMarkdown"
+                                                                   Foreground="{DynamicResource TextBrush}"
+                                                                   BaseFontSize="{DynamicResource OverlayAnswerFontSize}"
+                                                                   LineHeight="{DynamicResource OverlayAnswerLineHeight}"
+                                                                   Loaded="OnMarkdownViewLoaded"/>
+                                        </StackPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
                         <!-- Расширенный ответ (в стиле карточек макета, янтарный) -->
-                        <Border Background="#14FBBF24" BorderBrush="#47FBBF24" BorderThickness="1"
-                                CornerRadius="14" Padding="13,11" Margin="0,10,0,0"
+                        <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource WarnBrush}" BorderThickness="1"
+                                CornerRadius="14" Padding="13,11" Margin="0,10,0,2"
                                 Visibility="{Binding ExpandedVisibility}">
                             <StackPanel>
                                 <TextBlock Text="{DynamicResource L_Expanded}" FontSize="11" FontWeight="Medium"
                                            LineHeight="16" LineStackingStrategy="BlockLineHeight"
-                                           Foreground="#f0c65f" Margin="0,0,0,5"/>
+                                           Foreground="{DynamicResource TextBrightBrush}" Margin="0,0,0,5"/>
                                 <!-- Развёрнутый ответ — тот же MarkdownView (кэгль 13, как у прежнего TextBox;
                                      отдельного ресурса размера у этого блока нет). -->
                                 <controls:MarkdownView Text="{Binding ExpandedAnswer, Mode=OneWay}"
-                                                     Foreground="#e2d6b4"
+                                                     Foreground="{DynamicResource TextBrush}"
                                                      BaseFontSize="13"
                                                      Loaded="OnMarkdownViewLoaded"/>
                             </StackPanel>
                         </Border>
                     </StackPanel>
+                    <Border IsHitTestVisible="False" BorderBrush="{DynamicResource SuccessBrush}" BorderThickness="1"
+                            CornerRadius="16" Visibility="{Binding FocusBorderVisibility}"/>
                 </Grid>
             </Border>
         </DataTemplate>
     </Window.Resources>
 
-    <!-- «Стекло»: полупрозрачен ТОЛЬКО фон-слой (BgLayer.Opacity = Ui.WindowOpacity),
-         контент поверх — на полной непрозрачности, поэтому текст/баблы чёткие над любым фоном. -->
     <Border x:Name="RootBorder" Background="Transparent"
             BorderBrush="Transparent" BorderThickness="0" CornerRadius="26">
         <Grid>
-            <Border x:Name="BgLayer" Background="{DynamicResource WindowBgBrush}" CornerRadius="26"/>
+            <Border Background="{DynamicResource WindowBgBrush}" CornerRadius="26"/>
         <Grid>
         <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
@@ -744,9 +952,10 @@
                             AutomationProperties.AutomationId="SettingsButton">
                         <ContentPresenter Content="{DynamicResource IconSettings}" Width="15" Height="15"/>
                     </Button>
-                    <Button x:Name="ScreenShotButton" Style="{StaticResource TitleBarButton}" Width="28" Height="26" Margin="0,0,4,0" Click="OnScreenShotClick" ToolTip="{DynamicResource L_TT_Screenshot}"
+                    <Button x:Name="ScreenShotButton" Style="{StaticResource TitleBarButton}" Width="27" Height="27" Margin="0,0,4,0" Click="OnScreenShotClick" ToolTip="{DynamicResource L_TT_Screenshot}"
                             AutomationProperties.AutomationId="ScreenShotButton">
-                        <ContentPresenter Content="{DynamicResource IconScreenshot}" Width="14" Height="14"/>
+                        <!-- В 24×24 исходнике камера ниже шестерёнки; увеличиваем видимый силуэт. -->
+                        <ContentPresenter Content="{DynamicResource IconScreenshot}" Width="19" Height="19"/>
                     </Button>
                     <!-- Кнопки окна: свернуть / развернуть / скрыть. Слегка крупнее прежнего (24→28). -->
                     <Button x:Name="MinimizeButton" Style="{StaticResource TitleBarButton}" Width="28" Height="28" Click="OnMinimizeClick" ToolTip="{DynamicResource L_TT_Minimize}"
@@ -769,7 +978,13 @@
                       HorizontalAlignment="Left" Margin="8,0,0,0"
                           FontSize="13"
                           Background="{DynamicResource PanelBrush}" Foreground="{DynamicResource TextBrightBrush}"
-                          SelectionChanged="OnPresetSelectorChanged" ToolTip="{DynamicResource L_TT_Preset}"/>
+                          SelectionChanged="OnPresetSelectorChanged" ToolTip="{DynamicResource L_TT_Preset}">
+                <ComboBox.ItemTemplate>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis"/>
+                    </DataTemplate>
+                </ComboBox.ItemTemplate>
+            </ComboBox>
                 <!-- Ряд действий (экспорт/протокол/клоак/стереть) — одна пилюля
                      в шапке между селектором и статусами. Те же кнопки/хендлеры/тултипы.
                      Скриншот-кнопка перенесена в правую панель — перед «свернуть».
@@ -932,6 +1147,8 @@
                             <TextBlock x:Name="McpApprovalText" Foreground="#F0DBBB" FontSize="13"
                                        LineHeight="20" LineStackingStrategy="BlockLineHeight"
                                        TextWrapping="Wrap" Margin="0,6,0,0"/>
+                            <TextBlock x:Name="McpApprovalReason" Foreground="#FFD9A960" FontSize="12"
+                                       TextWrapping="Wrap" Margin="0,4,0,0" Visibility="Collapsed"/>
                             <TextBlock x:Name="McpApprovalMeta" Foreground="{DynamicResource TextMutedBrush}"
                                        FontSize="11" TextWrapping="Wrap" Margin="0,6,0,0"
                                        Visibility="Collapsed"/>
@@ -943,6 +1160,11 @@
                                 <Button x:Name="McpApproveAllowBtn" Content="{DynamicResource L_McpApproveAllow}"
                                         AutomationProperties.AutomationId="McpApproveAllowBtn"
                                         Click="OnMcpApproveAllow" Padding="16,0" Margin="0,0,8,0" Cursor="Hand"/>
+                                <Button x:Name="McpApproveAlwaysBtn" Content="{DynamicResource L_ToolApproveAlways}"
+                                        AutomationProperties.AutomationId="McpApproveAlwaysBtn"
+                                        Click="OnMcpApproveAlways" Padding="12,0" Margin="0,0,8,0"
+                                        Cursor="Hand" Visibility="Collapsed"
+                                        ToolTip="{DynamicResource L_ToolApproveAlwaysTip}"/>
                                 <Button x:Name="McpApproveDenyBtn" Content="{DynamicResource L_McpApproveDeny}"
                                         AutomationProperties.AutomationId="McpApproveDenyBtn"
                                         Click="OnMcpApproveDeny" Padding="16,0" Cursor="Hand"/>
@@ -1186,11 +1408,11 @@
                         Height="24" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
                         Margin="16,2,16,0" Visibility="Collapsed" Click="OnThreadGoalClick"
                         AutomationProperties.AutomationId="ThreadGoalPreviewBar"
-                        BorderBrush="{DynamicResource AccentSoftBrush}" BorderThickness="1"
+                        Tag="ActiveGoal" BorderBrush="{DynamicResource WarnBrush}" BorderThickness="1"
                         ToolTip="{DynamicResource L_Space_GoalPreviewTooltip}">
                     <DockPanel LastChildFill="True">
                         <TextBlock DockPanel.Dock="Left" Text="◎" FontSize="11"
-                                   Foreground="{DynamicResource AccentSoftBrush}" Margin="8,0,6,0"
+                                   Foreground="{DynamicResource WarnBrush}" Margin="8,0,6,0"
                                    VerticalAlignment="Center"/>
                         <TextBlock x:Name="ThreadGoalPreviewText" FontSize="12"
                                    Foreground="{DynamicResource TextMutedBrush}"
@@ -1221,10 +1443,59 @@
                                     ToolTip="{DynamicResource L_Space_GoalClearTooltip}">
                                 <TextBlock Text="{DynamicResource L_Space_GoalClear}" FontSize="12" VerticalAlignment="Center"/>
                             </Button>
+                            <Button x:Name="ThreadGoalPanelCloseBtn" Style="{StaticResource BannerCloseButton}"
+                                    Margin="8,0,0,0" VerticalAlignment="Center" Click="OnThreadGoalPanelClose"
+                                    AutomationProperties.AutomationId="ThreadGoalPanelCloseBtn"
+                                    ToolTip="{DynamicResource L_Space_GoalDismissTooltip}">
+                                <Viewbox Width="11" Height="11">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="3" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                              Data="M6.5 6.5L17.5 17.5M17.5 6.5L6.5 17.5"/>
+                                    </Canvas>
+                                </Viewbox>
+                            </Button>
                         </StackPanel>
-                        <TextBox x:Name="ThreadGoalBox" Style="{StaticResource MultilineInputText}"
-                                 MaxHeight="64" MinHeight="26" FontSize="12"
-                                 AutomationProperties.AutomationId="ThreadGoalBox"/>
+                        <StackPanel>
+                            <TextBox x:Name="ThreadGoalBox" Style="{StaticResource MultilineInputText}"
+                                     MaxHeight="240" MinHeight="32" FontSize="12"
+                                     TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"
+                                     AutomationProperties.AutomationId="ThreadGoalBox"/>
+                            <Button Style="{StaticResource CompactButton}" Click="OnGoalPasteImage" Margin="0,5,0,0"
+                                    HorizontalAlignment="Left" Content="{DynamicResource L_Goal_PasteImage}"
+                                    AutomationProperties.AutomationId="GoalPasteImage"
+                                    ToolTip="{DynamicResource L_Goal_PasteImageTip}"/>
+                            <TextBlock x:Name="GoalImageNotice" Visibility="Collapsed" Margin="0,5,0,0"
+                                       TextWrapping="Wrap" Foreground="{DynamicResource WarnBrush}" FontSize="11"/>
+                            <ScrollViewer x:Name="GoalImageStrip" Visibility="Collapsed" Margin="0,6,0,0"
+                                          HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                                <ItemsControl x:Name="GoalImageList" AutomationProperties.AutomationId="GoalImageList">
+                                    <ItemsControl.ItemsPanel>
+                                        <ItemsPanelTemplate><StackPanel Orientation="Horizontal"/></ItemsPanelTemplate>
+                                    </ItemsControl.ItemsPanel>
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Width="82" Margin="0,0,6,0" Padding="3" CornerRadius="6"
+                                                    BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                                                    ToolTip="{Binding ToolTipText}">
+                                                <Grid>
+                                                    <StackPanel>
+                                                        <Image Source="{Binding Thumb}" Height="45" Stretch="Uniform"/>
+                                                        <TextBlock Text="{Binding Caption}" FontSize="11" Margin="2,2,0,0"
+                                                                   Foreground="{DynamicResource TextMutedBrush}"/>
+                                                    </StackPanel>
+                                                    <Button Style="{StaticResource BannerCloseButton}" Tag="{Binding}"
+                                                            Click="OnGoalImageRemove" HorizontalAlignment="Right" VerticalAlignment="Top"
+                                                            ToolTip="{DynamicResource L_TT_ImageDraftRemove}">
+                                                        <Path Stroke="{DynamicResource TextMutedBrush}" StrokeThickness="1.5"
+                                                              Width="8" Height="8" Stretch="Uniform" Data="M0,0 L8,8 M8,0 L0,8"/>
+                                                    </Button>
+                                                </Grid>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
+                        </StackPanel>
                     </DockPanel>
                 </Border>
 
@@ -1260,6 +1531,30 @@
                                    Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center"
                                    TextTrimming="CharacterEllipsis"
                                    Text="Контекст заполнен — сжать в чистый тред?"/>
+                    </DockPanel>
+                </Border>
+                <!-- Прогресс-бар сжатия треда (OverlayWindow.ThreadCompaction.cs). -->
+                <Border x:Name="ThreadCompactionBar" Visibility="Collapsed" Margin="16,4,16,0"
+                        Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource AccentBrush}"
+                        BorderThickness="1" CornerRadius="10" Padding="10,6"
+                        AutomationProperties.AutomationId="ThreadCompactionBar">
+                    <DockPanel LastChildFill="True">
+                        <Button DockPanel.Dock="Right" x:Name="ThreadCompactionCancelBtn"
+                                Style="{StaticResource SpaceBarButton}" Margin="8,0,0,0"
+                                Click="OnThreadCompactionCancelClick"
+                                AutomationProperties.AutomationId="ThreadCompactionCancelBtn">
+                            <TextBlock Text="Отмена" FontSize="12" Foreground="{DynamicResource TextBrush}"
+                                       VerticalAlignment="Center"/>
+                        </Button>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock x:Name="ThreadCompactionText" FontSize="12"
+                                       Foreground="{DynamicResource TextBrightBrush}"
+                                       TextTrimming="CharacterEllipsis"
+                                       AutomationProperties.AutomationId="ThreadCompactionText"/>
+                            <ProgressBar Height="3" Margin="0,5,0,0" IsIndeterminate="True"
+                                         Foreground="{DynamicResource AccentBrush}"
+                                         Background="{DynamicResource BgMediumBrush}" BorderThickness="0"/>
+                        </StackPanel>
                     </DockPanel>
                 </Border>
 
@@ -1489,7 +1784,7 @@
                      крестик 24×24 в правом верхнем углу. Пусто → Collapsed. -->
                 <ScrollViewer x:Name="ImageDraftRow" Margin="18,6,18,8" Visibility="Collapsed"
                               HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
-                    <ItemsControl x:Name="ImageDraftList">
+                    <ItemsControl x:Name="ImageDraftList" AutomationProperties.AutomationId="ImageDraftList">
                         <ItemsControl.ItemsPanel>
                             <ItemsPanelTemplate>
                                 <StackPanel Orientation="Horizontal"/>
@@ -1540,7 +1835,7 @@
                                                    Margin="6,0" TextTrimming="CharacterEllipsis"
                                                    VerticalAlignment="Center"/>
                                         <!-- Крестик удаления из черновика (ТЗ §3.8), поверх угла тайла. -->
-<Button x:Name="DraftRemoveBtn" AutomationProperties.AutomationId="DraftRemoveBtn" Width="24" Height="24" Padding="0"
+                                        <Button x:Name="DraftRemoveBtn" AutomationProperties.AutomationId="DraftRemoveBtn" Width="24" Height="24" Padding="0"
                                                 HorizontalAlignment="Right" VerticalAlignment="Top"
                                                 Margin="0,3,3,0" Cursor="Hand" Tag="{Binding}"
                                                 Click="OnImageDraftRemoveClick"
@@ -1580,8 +1875,8 @@
                      кнопка-круг 32×32 справа внизу. -->
                 <Border Margin="18,8,18,0" MinHeight="44" Background="{DynamicResource PanelBrush}"
                         BorderBrush="{DynamicResource InputBorderBrush}" BorderThickness="1"
-                        CornerRadius="14" Padding="12,5,5,5">
-                    <DockPanel LastChildFill="True">
+                        CornerRadius="14" Padding="12,5,5,5" SnapsToDevicePixels="False">
+                    <DockPanel LastChildFill="True" SnapsToDevicePixels="True">
                         <Button DockPanel.Dock="Right" x:Name="ChatSendBtn" Click="OnChatSend"
                                 Style="{StaticResource OverlaySendButton}"
                                 Margin="6,0,0,6" VerticalAlignment="Bottom"
@@ -1594,6 +1889,9 @@
                                 </Canvas>
                             </Viewbox>
                         </Button>
+                        <Button x:Name="SearchSourceChip" DockPanel.Dock="Right" Margin="4,0,3,6" Padding="7,2"
+                                VerticalAlignment="Bottom" MinHeight="26" AutomationProperties.AutomationId="SearchSourceChip"
+                                Loaded="LoadSearchSourceChip" Click="OpenSearchSourceMenu"/>
                         <!-- Скрепка 36×36 (рисунок 20×20, зазор 6 до кнопки отправки — DockPanel
                              рисует правые элементы в обратном порядке объявления). Pressed-арт
                              подменяет PressedIconSwap (BuddyAttachment.Icon.Pressed). -->
@@ -1643,8 +1941,26 @@
                                      VerticalContentAlignment="Center"
                                      AutomationProperties.AutomationId="ChatInputBox"
                                      AutomationProperties.Name="{DynamicResource L_TT_ChatInput}"
-                                     ToolTip="{DynamicResource L_TT_ChatInput}"
                                      PreviewKeyDown="OnChatInputPreviewKeyDown">
+                                <TextBox.ContextMenu>
+                                    <ContextMenu>
+                                        <MenuItem Command="ApplicationCommands.Cut" CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
+                                        <MenuItem Command="ApplicationCommands.Copy" CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
+                                        <MenuItem Command="ApplicationCommands.Paste" AutomationProperties.AutomationId="ChatPasteMenuItem"
+                                                  CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
+                                        <Separator/>
+                                        <MenuItem Command="ApplicationCommands.SelectAll" CommandTarget="{Binding PlacementTarget, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
+                                    </ContextMenu>
+                                </TextBox.ContextMenu>
+                                <!-- Основной текст подсказки — ресурс; строка /goal-команд —
+                                     литерал (ключей не требует, команды языконезависимы). -->
+                                <TextBox.ToolTip>
+                                    <StackPanel>
+                                        <TextBlock Text="{DynamicResource L_TT_ChatInput}"/>
+                                        <TextBlock Text="/goal … · /goal drop · /goal pause · /goal resume · /goal status"
+                                                   Foreground="{DynamicResource TextMutedBrush}" FontSize="11" Margin="0,4,0,0"/>
+                                    </StackPanel>
+                                </TextBox.ToolTip>
                                 <TextBox.Template>
                                     <ControlTemplate TargetType="TextBox">
                                         <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Stretch"/>
@@ -1682,9 +1998,11 @@
                      по центру, круг отправки 32×32. MinHeight/MinWidth 24 на кнопках нужны:
                      глобальный неявный стиль Button тащит MinHeight=36 и растягивал их до 24×36. -->
                 <Border Margin="18,8,18,12" Height="44" Background="{DynamicResource PanelBrush}"
-                        BorderBrush="{DynamicResource InputBorderBrush}" BorderThickness="1" CornerRadius="14" Padding="5">
-                    <Grid>
+                        BorderBrush="{DynamicResource InputBorderBrush}" BorderThickness="1" CornerRadius="14" Padding="5"
+                        SnapsToDevicePixels="False">
+                    <Grid SnapsToDevicePixels="True">
                         <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="Auto"/>
@@ -1760,7 +2078,12 @@
                                 <ControlTemplate TargetType="Button">
                                     <Border x:Name="Bd" Width="24" Height="24" CornerRadius="12"
                                             Background="{DynamicResource HoverBrush}" RenderTransformOrigin="0.5,0.5">
-                                        <ContentPresenter x:Name="Cp" Content="{DynamicResource IconMemory}" Width="16" Height="16"/>
+                                        <Grid>
+                                            <ContentPresenter x:Name="Cp" Content="{DynamicResource IconMemory}" Width="16" Height="16"/>
+                                            <Line x:Name="Strike" X1="4" Y1="4" X2="20" Y2="20" Stroke="{DynamicResource WarnBrush}"
+                                                  StrokeThickness="1.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                  Visibility="Collapsed" IsHitTestVisible="False"/>
+                                        </Grid>
                                     </Border>
                                     <ControlTemplate.Triggers>
                                         <Trigger Property="IsPressed" Value="True">
@@ -1782,7 +2105,12 @@
                                 <ControlTemplate TargetType="Button">
                                     <Border x:Name="Bd" Width="24" Height="24" CornerRadius="12"
                                             Background="{DynamicResource HoverBrush}" RenderTransformOrigin="0.5,0.5">
-                                        <ContentPresenter x:Name="Cp" Content="{DynamicResource IconVoice}" Width="16" Height="16"/>
+                                        <Grid>
+                                            <ContentPresenter x:Name="Cp" Content="{DynamicResource IconVoice}" Width="16" Height="16"/>
+                                            <Line x:Name="Strike" X1="4" Y1="4" X2="20" Y2="20" Stroke="{DynamicResource WarnBrush}"
+                                                  StrokeThickness="1.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                  Visibility="Collapsed" IsHitTestVisible="False"/>
+                                        </Grid>
                                     </Border>
                                     <ControlTemplate.Triggers>
                                         <Trigger Property="IsPressed" Value="True">
@@ -1794,11 +2122,38 @@
                                 </ControlTemplate>
                             </Button.Template>
                         </Button>
-                        <!-- Живая волна: 24 бара, высоты обновляются из RMS в OnBlinkTick -->
-                        <StackPanel Grid.Column="5" x:Name="LiveWave" Orientation="Horizontal"
-                                    HorizontalAlignment="Center" VerticalAlignment="Center" Height="24"/>
-                        <!-- Молния = Отправить (перенесена из ряда действий) -->
-                        <Button Grid.Column="6" x:Name="LiveSendBtn" Click="OnSendNow"
+                        <Button Grid.Column="5" x:Name="ChatToolsButton" Width="24" Height="24" MinWidth="24" MinHeight="24"
+                                Margin="4,0,0,0" Click="OnChatToolsClick" Loaded="OnChatToolsLoaded" Cursor="Hand"
+                                AutomationProperties.AutomationId="ChatToolsButton">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border Background="{DynamicResource HoverBrush}" BorderBrush="{TemplateBinding Foreground}"
+                                            BorderThickness="1" CornerRadius="12">
+                                        <Grid>
+                                            <Path Width="13" Height="13" Stretch="Uniform" Stroke="{TemplateBinding Foreground}"
+                                                  StrokeThickness="1.7" StrokeLineJoin="Round" Data="M14,3 A5,5 0 0 0 8,9 L2,15 A2,2 0 0 0 5,18 L11,12 A5,5 0 0 0 17,6 L14,9 L11,6 Z"/>
+                                            <Line x:Name="Strike" X1="4" Y1="4" X2="20" Y2="20" Stroke="{TemplateBinding Foreground}"
+                                                  StrokeThickness="1.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                  Visibility="Collapsed" IsHitTestVisible="False"/>
+                                        </Grid>
+                                    </Border>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
+                        <Grid Grid.Column="6" x:Name="ModelAndWave" Margin="6,0,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <controls:ChatModelPicker x:Name="ChatModelPickerControl"
+                                MaxWidth="{Binding ActualWidth, ElementName=ModelAndWave, Converter={StaticResource WidthSubtract}, ConverterParameter=60}"/>
+                            <Viewbox Grid.Column="1" Margin="8,0" Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                <controls:AutomationGroup AutomationProperties.AutomationId="LiveWave" AutomationProperties.Name="LiveWave" Width="80" Height="24" ClipToBounds="True">
+                                    <StackPanel x:Name="LiveWave" Orientation="Horizontal" HorizontalAlignment="Center"/>
+                                </controls:AutomationGroup>
+                            </Viewbox>
+                        </Grid>
+                        <Button Grid.Column="7" x:Name="LiveSendBtn" Click="OnSendNow"
                                 Style="{StaticResource OverlaySendButton}"
                                 AutomationProperties.Name="{DynamicResource L_TT_SendNow}"
                                 ToolTip="{DynamicResource L_TT_SendNow}"

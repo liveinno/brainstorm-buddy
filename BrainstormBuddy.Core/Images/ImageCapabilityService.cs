@@ -62,7 +62,7 @@ public sealed class ImageCapabilityService : IImageCapabilityService
         var info = new ImageSupportInfo(ImageSupportState.Unknown, ImageSupportSource.ProviderCatalog, DateTime.UtcNow, null);
         try
         {
-            ApplyHeaders();
+            ApplyHeaders(_config());
             info = key.ProviderId switch
             {
                 "openrouter" => await OpenRouterCatalogAsync(key, ct).ConfigureAwait(false),
@@ -72,22 +72,30 @@ public sealed class ImageCapabilityService : IImageCapabilityService
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _log?.Info($"ImageCapability: catalog refresh failed ({key.ProviderId}): {ex.Message}", "Ai");
+            _log?.Info($"ImageCapability: catalog refresh failed ({ex.GetType().Name})", "Ai");
         }
         _cache.Set(key.CacheKey(), info, KeyJson(key));
         return info;
     }
 
-    public async Task<ImageSupportInfo> ProbeAsync(ImageCapabilityKey key, CancellationToken ct)
+    public Task<ImageSupportInfo> ProbeAsync(ImageCapabilityKey key, CancellationToken ct)
+        => ProbeAsync(_config(), ct);
+
+    /// <summary>Проба по конкретному снапшоту настроек (кнопка настроек передаёт
+    /// конфиг из полей UI — «stale state»-фикс: вердикт считается и кэшируется
+    /// по ключу ТОГО ЖЕ конфига, из которого слали запрос; раньше переданный
+    /// key и реальный _config() могли разойтись).</summary>
+    public async Task<ImageSupportInfo> ProbeAsync(ApiConfig api, CancellationToken ct)
     {
+        var key = KeyFor(api);
         ImageSupportInfo info;
         try
         {
-            info = await ProbeCoreAsync(key, ct).ConfigureAwait(false);
+            info = await ProbeCoreAsync(api, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            info = ProbeUnknown($"probe error: {ex.Message}");
+            info = ProbeUnknown($"probe error: {ex.GetType().Name}");
         }
         _cache.Set(key.CacheKey(), info, KeyJson(key));
         return info;
@@ -96,60 +104,149 @@ public sealed class ImageCapabilityService : IImageCapabilityService
     /// <summary>Проба боевым запросом с синтетической картинкой (ТЗ §8): явный
     /// отказ на изображение → Unsupported; правильный ответ «2 и 1» → Supported;
     /// таймаут/сеть/пустой или неверный текст → Unknown «не удалось подтвердить».</summary>
-    private async Task<ImageSupportInfo> ProbeCoreAsync(ImageCapabilityKey key, CancellationToken ct)
+    private async Task<ImageSupportInfo> ProbeCoreAsync(ApiConfig api, CancellationToken ct)
     {
-        var api = _config();
         var profile = LlmProviderRegistry.Resolve(api);
         if (profile.Protocol != "openai-chat" || string.IsNullOrEmpty(profile.ChatPath))
             return ProbeUnknown($"протокол {profile.Protocol}: чат-запроса с картинкой нет");
 
-        ApplyHeaders();
+        ApplyHeaders(api);
         var url = EndpointUrl(api, profile, profile.ChatPath);
+        var model = NormalizeModelId(api.ChatModel);
         object content = ChatImageTransport.BuildUserContent(
             "Сколько прямоугольников и кругов на картинке? Ответь двумя числами.",
             new[] { new ChatImagePayload("probe", "image/png", ProbePng, 160, 120) });
         var req = new Dictionary<string, object>
         {
-            ["model"] = NormalizeModelId(api.ChatModel),
+            ["model"] = model,
             ["messages"] = new object[]
             {
-                new { role = "system", content = "Ты точно считаешь фигуры на изображении." },
+                new { role = "system", content = "Ты точно считаешь фигуры на изображении. Отвечай сразу, без размышлений." },
                 new { role = "user", content },
             },
             ["temperature"] = 0.0,
-            ["max_tokens"] = 32,
+            // 32 токена reasoning-модель (deepseek-v4.x) сжигала на CoT и
+            // возвращала content="" + finish=length — ложный «unknown».
+            ["max_tokens"] = 256,
         };
+        // Поля мышления — как в боевом запросе OpenAiClient: на opencode-go
+        // deepseek-v* CoT выключается только thinking:{type:"disabled"}
+        // (reasoning.effort='none' шлюз игнорирует — живой факт bb061).
+        var effort = api.ReasoningEffortOverride ?? profile.ReasoningEffort;
+        var modelLower = model.ToLowerInvariant();
+        if (OpenAiClient.IsReasoningModel(modelLower))
+        {
+            var eff = string.IsNullOrEmpty(effort) ? "low" : effort;
+            if (eff == "none" && profile.Id == "opencode-go" && modelLower.Contains("deepseek-v"))
+                req["thinking"] = new { type = "disabled" };
+            else
+                req["reasoning"] = new { effort = eff };
+        }
+        // Бэкенды, принимающие только поток (подписка ChatGPT/Codex), иначе
+        // отвечают 400 «Stream must be set to true» — просим SSE с usage.
+        if (profile.RequiresStreaming)
+        {
+            req["stream"] = true;
+            req["stream_options"] = new { include_usage = true };
+        }
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(TimeSpan.FromSeconds(45));
         var rct = cts.Token;
 
         HttpResponseMessage response;
-        string body;
         try
         {
             response = await _http.PostAsJsonAsync(url, req, JsonOpts, rct).ConfigureAwait(false);
-            body = await response.Content.ReadAsStringAsync(rct).ConfigureAwait(false);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            return ProbeUnknown(ex is OperationCanceledException ? "таймаут 45с" : $"сеть: {ex.Message}");
+            return ProbeUnknown(ex is OperationCanceledException ? UiText.Tr("таймаут 45с","timeout 45s") : $"network: {ex.GetType().Name}");
         }
         using (response)
         {
+            var ctHeader = response.Content.Headers.ContentType?.MediaType;
+            var looksSse = ctHeader != null &&
+                ctHeader.StartsWith("text/event-stream", StringComparison.OrdinalIgnoreCase);
+            // Тело читаем один раз: не-успех и буферный ответ — строкой; SSE — потоком.
+            string body;
+            string? answer = null;
+            string? finishReason = null;
+            var reasoningUsed = false;
+            var parseFailed = false;
+            if (looksSse && response.IsSuccessStatusCode)
+            {
+                body = "";
+                try
+                {
+                    await using var stream = await response.Content.ReadAsStreamAsync(rct).ConfigureAwait(false);
+                    using var reader = new StreamReader(stream, Encoding.UTF8);
+                    var sse = await ChatCompletionSse.ReadAsync(reader, profile, null, rct).ConfigureAwait(false);
+                    answer = string.IsNullOrWhiteSpace(sse.Content) ? null : sse.Content;
+                    finishReason = sse.FinishReason;
+                    if (answer == null && OpenAiClient.AnswersInReasoningContent(profile.Id, modelLower) &&
+                        !string.IsNullOrWhiteSpace(sse.Reasoning))
+                    {
+                        answer = sse.Reasoning;
+                        reasoningUsed = true;
+                    }
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    return ProbeUnknown(ex is OperationCanceledException ? UiText.Tr("таймаут 45с","timeout 45s") : $"stream: {ex.GetType().Name}");
+                }
+            }
+            else
+            {
+                try { body = await response.Content.ReadAsStringAsync(rct).ConfigureAwait(false); }
+                catch (Exception) when (!ct.IsCancellationRequested)
+                {
+                    return ProbeUnknown(UiText.Tr("не удалось прочитать ответ","failed to read response"));
+                }
+                // SSE пришёл без Content-Type (шлюзы подписок): разбираем дельты.
+                if (response.IsSuccessStatusCode && LooksLikeSse(body))
+                {
+                    var sse = await ChatCompletionSse.ReadStringAsync(body, profile, null, rct).ConfigureAwait(false);
+                    answer = string.IsNullOrWhiteSpace(sse.Content) ? null : sse.Content;
+                    finishReason = sse.FinishReason;
+                    if (answer == null && OpenAiClient.AnswersInReasoningContent(profile.Id, modelLower) &&
+                        !string.IsNullOrWhiteSpace(sse.Reasoning))
+                    {
+                        answer = sse.Reasoning;
+                        reasoningUsed = true;
+                    }
+                    body = "";
+                }
+            }
+
             if (!response.IsSuccessStatusCode)
             {
                 var (code, type, msg) = ParseApiError(body);
                 var verdict = ImageApiErrorClassifier.Classify((int)response.StatusCode, code, type, msg);
-                return verdict == ImageApiVerdict.ExplicitImageRejection
-                    ? new ImageSupportInfo(ImageSupportState.Unsupported, ImageSupportSource.ExplicitProbe, DateTime.UtcNow,
-                        $"API отказал на изображение: {code ?? type ?? ((int)response.StatusCode).ToString()}")
-                    : ProbeUnknown($"HTTP {(int)response.StatusCode}: без явного отказа на изображение");
+                if (verdict == ImageApiVerdict.ExplicitImageRejection)
+                    return new ImageSupportInfo(ImageSupportState.Unsupported, ImageSupportSource.ExplicitProbe,
+                        DateTime.UtcNow, UiText.Tr("API отклонил ввод изображения", "API rejected image input"));
+                // No raw provider text in the UI or cache: some gateways echo request credentials.
+                var missingSession = string.Equals(code, "MissingSessionID", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(msg, "MissingSessionID", StringComparison.OrdinalIgnoreCase);
+                return ProbeUnknown($"HTTP {(int)response.StatusCode}" + (missingSession ? ": MissingSessionID" : ""));
             }
-            var answer = ExtractChatText(body, profile);
+
+            if (answer == null && body.Length > 0)
+            {
+                // Буферный JSON: content может быть строкой, массивом частей или
+                // лежать в reasoning_content у подтверждённых контрактов.
+                (answer, finishReason, reasoningUsed, parseFailed) =
+                    ExtractProbeAnswer(body, profile, modelLower);
+            }
             if (answer != null && AnswerMatches(answer))
-                return new ImageSupportInfo(ImageSupportState.Supported, ImageSupportSource.ExplicitProbe, DateTime.UtcNow, null);
-            return ProbeUnknown(answer == null ? "пустой ответ" : $"ответ не похож на «2 прямоугольника, 1 круг»: «{Truncate(answer, 80)}»");
+                return new ImageSupportInfo(ImageSupportState.Supported, ImageSupportSource.ExplicitProbe,
+                    DateTime.UtcNow, reasoningUsed ? UiText.Tr("ответ пришёл в reasoning_content","answer arrived in reasoning_content") : null);
+            return ProbeUnknown(answer == null
+                ? parseFailed ? UiText.Tr("ответ не распознан (ни JSON, ни SSE)","response unrecognized (neither JSON nor SSE)")
+                    : finishReason == "length" ? UiText.Tr("пустой ответ: лимит токенов ушёл на размышления (finish=length)","empty answer: token budget burned on reasoning (finish=length)")
+                    : UiText.Tr("пустой ответ","empty answer")
+                : UiText.Tr("Ответ не подтвердил число фигур на тестовом изображении", "The response did not confirm the shapes in the test image"));
         }
     }
 
@@ -242,14 +339,14 @@ public sealed class ImageCapabilityService : IImageCapabilityService
 
     // ── helpers ──────────────────────────────────────────────────────────────
 
-    private void ApplyHeaders() => LlmRequestHeaders.Apply(_http, _config(), _sessionId);
+    private void ApplyHeaders(ApiConfig api) => LlmRequestHeaders.Apply(_http, api, _sessionId);
 
     private static ImageSupportInfo CatalogUnknown(string note)
         => new(ImageSupportState.Unknown, ImageSupportSource.ProviderCatalog, DateTime.UtcNow, note);
 
     private static ImageSupportInfo ProbeUnknown(string note)
         => new(ImageSupportState.Unknown, ImageSupportSource.ExplicitProbe, DateTime.UtcNow,
-            "Поддержку не удалось подтвердить" + (string.IsNullOrEmpty(note) ? "" : $": {note}"));
+            UiText.Tr("Поддержку не удалось подтвердить","Support could not be confirmed") + (string.IsNullOrEmpty(note) ? "" : $": {note}"));
 
     private static string KeyJson(ImageCapabilityKey key) => JsonSerializer.Serialize(key, JsonOpts);
 
@@ -280,42 +377,72 @@ public sealed class ImageCapabilityService : IImageCapabilityService
         return hasTwo && hasOne;
     }
 
-    /// <summary>Текст ответа чат-запроса по ContentPath профиля (как OpenAiClient).</summary>
-    private static string? ExtractChatText(string body, LlmProviderProfile profile)
+    /// <summary>Буферный ответ пробы: текст по ContentPath (строка или массив
+    /// частей [{type:"text",text:…}]), фолбэк в reasoning_content/reasoning —
+    /// только для подтверждённых пар (провайдер, модель), как в боевом клиенте.
+    /// Также возвращает finish_reason и признак «тело не JSON и не SSE».</summary>
+    private static (string? Answer, string? FinishReason, bool ReasoningUsed, bool ParseFailed)
+        ExtractProbeAnswer(string body, LlmProviderProfile profile, string modelLower)
     {
         try
         {
             using var doc = JsonDocument.Parse(body);
-            var root = doc.RootElement;
-            if (root.ValueKind == JsonValueKind.Object &&
-                root.TryGetProperty("data", out var env) && env.ValueKind == JsonValueKind.Object)
-                root = env;
-            var el = root;
-            foreach (var seg in (profile.ContentPath ?? "choices[0].message.content").Split('.', StringSplitOptions.RemoveEmptyEntries))
+            var root = ChatJson.UnwrapDataEnvelope(doc.RootElement);
+            string? answer = null;
+            if (ChatJson.TryGetByPath(root, profile.ContentPath) is JsonElement c)
             {
-                var name = seg;
-                var bracket = seg.IndexOf('[');
-                int? index = null;
-                if (bracket >= 0)
+                if (c.ValueKind == JsonValueKind.String)
+                    answer = c.GetString();
+                else if (c.ValueKind == JsonValueKind.Array)
                 {
-                    name = seg[..bracket];
-                    if (int.TryParse(seg[(bracket + 1)..seg.IndexOf(']', bracket)], out var ix)) index = ix;
+                    // Некоторые vision-ответы отдают массив частей — склеиваем text.
+                    var sb = new StringBuilder();
+                    foreach (var part in c.EnumerateArray())
+                        if (part.TryGetProperty("type", out var t) &&
+                            string.Equals(t.GetString(), "text", StringComparison.OrdinalIgnoreCase) &&
+                            part.TryGetProperty("text", out var tx) &&
+                            tx.ValueKind == JsonValueKind.String)
+                            sb.Append(tx.GetString());
+                    if (sb.Length > 0) answer = sb.ToString();
                 }
-                var node = el;
-                if (name.Length > 0)
-                {
-                    if (node.ValueKind != JsonValueKind.Object || !node.TryGetProperty(name, out node))
-                        return null;
-                }
-                el = index.HasValue
-                    ? (node.ValueKind == JsonValueKind.Array && index.Value < node.GetArrayLength()
-                        ? node[index.Value] : default)
-                    : node;
-                if (index.HasValue && el.ValueKind == JsonValueKind.Undefined) return null;
             }
-            return el.ValueKind == JsonValueKind.String ? el.GetString() : null;
+            var reasoningUsed = false;
+            if (string.IsNullOrWhiteSpace(answer) &&
+                OpenAiClient.AnswersInReasoningContent(profile.Id, modelLower) &&
+                ChatJson.TryGetByPath(root, "choices[0].message") is JsonElement m)
+            {
+                if (m.TryGetProperty("reasoning_content", out var rc) && !string.IsNullOrWhiteSpace(rc.GetString()))
+                { answer = rc.GetString(); reasoningUsed = true; }
+                else if (m.TryGetProperty("reasoning_details", out var rd) &&
+                         rd.ValueKind == JsonValueKind.Array && rd.GetArrayLength() > 0 &&
+                         rd[0].TryGetProperty("text", out var rdt) && !string.IsNullOrWhiteSpace(rdt.GetString()))
+                { answer = rdt.GetString(); reasoningUsed = true; }
+                else if (m.TryGetProperty("reasoning", out var rsn) &&
+                         rsn.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(rsn.GetString()))
+                { answer = rsn.GetString(); reasoningUsed = true; }
+            }
+            var finish = ChatJson.TryGetByPath(root, "choices[0].finish_reason") is { } fr &&
+                         fr.ValueKind == JsonValueKind.String ? fr.GetString() : null;
+            return (string.IsNullOrWhiteSpace(answer) ? null : answer, finish, reasoningUsed, false);
         }
-        catch (JsonException) { return null; }
+        catch (JsonException)
+        {
+            return (null, null, false, ParseFailed: true);
+        }
+    }
+
+    /// <summary>Тело выглядит как SSE-поток (data:/event: строки) — шлюзы без
+    /// Content-Type: проверяем первую непустую строку.</summary>
+    private static bool LooksLikeSse(string body)
+    {
+        foreach (var raw in body.Split('\n'))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0) continue;
+            return line.StartsWith("data:", StringComparison.Ordinal) ||
+                   line.StartsWith("event:", StringComparison.Ordinal);
+        }
+        return false;
     }
 
     /// <summary>(code, type, message) из тела ошибки API: {error:{code,type,message}}
@@ -349,7 +476,6 @@ public sealed class ImageCapabilityService : IImageCapabilityService
     private static string? TryStr(JsonElement el, string name)
         => el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-    private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max];
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {

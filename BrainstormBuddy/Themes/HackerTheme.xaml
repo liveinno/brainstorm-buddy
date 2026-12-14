@@ -77,6 +77,8 @@
 
     <!-- История: бабл вопроса и карточка ответа -->
     <SolidColorBrush x:Key="QuestionBubbleBrush" Color="#1a2233"/>
+    <!-- Зеркала голосовой сессии Omni — едва заметный сдвиг в фиолетовый. -->
+    <SolidColorBrush x:Key="OmniBubbleBrush" Color="#201f3d"/>
     <LinearGradientBrush x:Key="AnswerCardBrush" StartPoint="0,0" EndPoint="0,1">
         <GradientStop Color="#161f30" Offset="0"/>
         <GradientStop Color="#131b2a" Offset="1"/>

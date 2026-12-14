@@ -136,8 +136,11 @@ public class AudioBuffer
     private int _silenceFrameThreshold;
     private int _consecutiveSpeechFrames;
     private const int MinSpeechFrames = 2;
-    // Латч-брейкер: кадры подряд НАД порогом при открытой фразе (сбрасывается любым тихим
-    // кадром). Если звук сплошной ≥10с — эмитим чанк принудительно (катящаяся нарезка),
+    private bool _speechRunConfirmed;
+    private bool _speechRunHasLeadingEnergy;
+    private bool SpeechResumePending => _isSpeaking && _consecutiveSpeechFrames > 0 && !_speechRunConfirmed;
+    // Латч-брейкер считает подтверждённые речевые кадры без заметной паузы.
+    // После ~10 с таких кадров эмитим чанк принудительно (катящаяся нарезка),
     // не дожидаясь ChunkMax: иначе непрерывное аудио даёт один бесполезный чанк в минуту.
     private int _aboveThrRun;
     private const int LatchFrames = 334; // ~10с при кадре 30мс
@@ -245,6 +248,12 @@ public class AudioBuffer
         get { lock (_lock) return _activeBuffer.Count + _preRoll.Count; }
     }
 
+    /// <summary>Capacity of this channel's four retained VAD sample arrays, excluding object overhead.</summary>
+    public long SampleBufferBytes
+    {
+        get { lock (_lock) return ((long)_activeBuffer.Capacity + _preRoll.Capacity + _rawBuffer.Capacity + _silenceTail.Capacity) * sizeof(float); }
+    }
+
     private volatile float _cachedRms;
 
     // Возвращает 0, если кадры давно не приходили: WASAPI loopback при паузе рендера вообще
@@ -331,7 +340,8 @@ public class AudioBuffer
                         _noiseFloor += (_smoothedRms - _noiseFloor) * 0.0005;
                     }
                 }
-                bool isSpeech = SimpleVad.IsSpeech(frame, _vadConfig, _vadMode, EffectiveRmsThreshold());
+                var rmsThreshold = EffectiveRmsThreshold();
+                bool isSpeech = SimpleVad.IsSpeech(frame, _vadConfig, _vadMode, rmsThreshold);
                 _framesProcessed++;
                 if (isSpeech) _vadTrueCount++;
 
@@ -340,7 +350,7 @@ public class AudioBuffer
                 if (_adaptive != null && _endpointMode == EndpointMode.AdaptivePauses)
                     TrackRawPauseLocked(isSpeech);
 
-                ProcessFrame(isSpeech, frame);
+                ProcessFrame(isSpeech, frame, rmsThreshold);
                 _consumedSamples += _frameSamples;
             }
         }
@@ -368,7 +378,7 @@ public class AudioBuffer
             ? Math.Clamp(_noiseFloor * AutoMarginForMode(_vadMode), 0.0018, 0.05)
             : _rmsFallbackThreshold;
 
-    private void ProcessFrame(bool isSpeech, float[] frame)
+    private void ProcessFrame(bool isSpeech, float[] frame, double rmsThreshold)
     {
         // Roll pre-roll buffer (always last PreRollSamples).
         // RemoveRange одним вызовом вместо RemoveAt(0) в цикле — поведение идентично,
@@ -377,12 +387,33 @@ public class AudioBuffer
         if (_preRoll.Count > _preRollSamples)
             _preRoll.RemoveRange(0, _preRoll.Count - _preRollSamples);
 
+        var pendingFrames = SpeechResumePending ? _consecutiveSpeechFrames : 0;
         if (isSpeech)
         {
             _consecutiveSpeechFrames++;
+            if (!_speechRunConfirmed)
+            {
+                int edgeSamples = _frameSamples / 3; // 10 мс
+                double thresholdSquared = rmsThreshold * rmsThreshold;
+                // Импульс в 30 мс может поднять RMS двух соседних кадров. Подтверждаем
+                // пару только при энергии по обоим внешним краям; иначе ждём третий кадр.
+                if (_consecutiveSpeechFrames == 1)
+                    _speechRunHasLeadingEnergy = HasEdgeEnergy(frame.AsSpan(0, edgeSamples), thresholdSquared);
+                else
+                    _speechRunConfirmed = _consecutiveSpeechFrames > MinSpeechFrames ||
+                        (_speechRunHasLeadingEnergy && HasEdgeEnergy(frame.AsSpan(^edgeSamples), thresholdSquared));
+            }
+            if (SpeechResumePending)
+            {
+                // Помеха не продлевает фразу. Храним кадры до подтверждения даже
+                // с нулевым post-roll, чтобы не потерять начало возобновления.
+                _silenceFrameCounter++;
+                _silenceTail.AddRange(frame);
+                return;
+            }
             if (!_isSpeaking)
             {
-                if (_consecutiveSpeechFrames < MinSpeechFrames)
+                if (!_speechRunConfirmed)
                     return;
                 _isSpeaking = true;
                 _onsetSample = _consumedSamples;
@@ -410,6 +441,7 @@ public class AudioBuffer
         else
         {
             _consecutiveSpeechFrames = 0;
+            _speechRunConfirmed = false;
             if (_isSpeaking)
             {
                 _silenceFrameCounter++;
@@ -420,10 +452,27 @@ public class AudioBuffer
             }
         }
 
-        // Латч-брейкер: кадры звука «без заметной паузы» открытой фразы.
-        if (_isSpeaking && isSpeech) { _aboveThrRun++; _latchSilentRun = 0; }
-        else if (!isSpeech && ++_latchSilentRun >= LatchResetSilentFrames) _aboveThrRun = 0;
+        if (_isSpeaking && isSpeech)
+        {
+            _aboveThrRun += pendingFrames + 1;
+            _latchSilentRun = 0;
+        }
+        else if (!isSpeech)
+        {
+            _latchSilentRun += pendingFrames + 1;
+            if (_latchSilentRun >= LatchResetSilentFrames) _aboveThrRun = 0;
+        }
     }
+
+    private static bool HasEdgeEnergy(ReadOnlySpan<float> samples, double thresholdSquared)
+    {
+        double sum = 0;
+        foreach (var sample in samples) sum += sample * sample;
+        return sum >= thresholdSquared * samples.Length;
+    }
+
+    // На границе паузы даём кандидату до двух кадров на подтверждение.
+    private bool PauseComplete => _silenceFrameCounter >= _silenceFrameThreshold && !SpeechResumePending;
 
     public bool HasCompleteUtterance()
     {
@@ -431,8 +480,7 @@ public class AudioBuffer
         {
             if (!_isSpeaking)
                 return _activeBuffer.Count >= _maxChunkSamples;
-            return _silenceFrameCounter >= _silenceFrameThreshold
-                || _activeBuffer.Count >= _maxChunkSamples
+            return PauseComplete || _activeBuffer.Count >= _maxChunkSamples
                 || _aboveThrRun >= LatchFrames;
         }
     }
@@ -462,10 +510,9 @@ public class AudioBuffer
             }
 
             var byMax = _activeBuffer.Count >= _maxChunkSamples;
-            var bySilence = _silenceFrameCounter >= _silenceFrameThreshold;
-            // Латч-брейкер: ≥10с сплошного звука без единого тихого кадра → катящийся эмит.
-            // Без него непрерывное аудио (видео без пауз / порог ниже уровня фона) не резалось
-            // до ChunkMax=60с — «красная стена, а текста нет» (баг 2.5.5).
+            var bySilence = PauseComplete;
+            // Латч-брейкер: ~10 с подтверждённых речевых кадров без паузы ≥240 мс.
+            // При более длинных паузах крайний предел остаётся ChunkMax.
             var byLatch = _aboveThrRun >= LatchFrames;
             if (bySilence || byMax || byLatch)
             {
@@ -572,6 +619,7 @@ public class AudioBuffer
         _isSpeaking = false;
         _silenceFrameCounter = 0;
         _consecutiveSpeechFrames = 0;
+        _speechRunConfirmed = false;
         _aboveThrRun = 0;
         _latchSilentRun = 0;
         _speechStartTime = DateTime.MinValue;

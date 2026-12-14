@@ -2,8 +2,11 @@ using BrainstormBuddy.Ai;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using BrainstormBuddy.Core.Speaker;
 using BrainstormBuddy.Services;
+using BrainstormBuddy.Tools.Impl;
+using BrainstormBuddy.WebSearch;
 
 namespace BrainstormBuddy.Config;
 
@@ -11,7 +14,11 @@ public class ConfigLoader
 {
     // Текущая версия схемы конфига. Повышать при смене дефолтов/структуры — тогда
     // старые конфиги пройдут миграцию (чистка dev-остатков, дедуп пресетов и т.п.).
-    public const int CurrentSchemaVersion = 16;
+    // Схема 17 (BB-2.62): чистые установки получают дефолтный файловый корень
+    // Documents\BrainstormBuddy\Workspace; FileRoots существующих конфигов миграция
+    // сознательно НЕ меняет (пустой список = явный запрет файловых инструментов).
+    // Схема 18 (BB-089): настройки XMLStock без реквизитов, по умолчанию платный поиск выключен.
+    public const int CurrentSchemaVersion = 18;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -19,6 +26,7 @@ public class ConfigLoader
         PropertyNameCaseInsensitive = true
     };
 
+    private static readonly object SaveGate = new();
     private readonly string _configPath;
     private readonly LoggingService _logger;
 
@@ -37,6 +45,24 @@ public class ConfigLoader
             {
                 _logger.Info($"Config not found → creating defaults", "Config");
                 var defaults = CreateDefaults();
+                var profileDir = Path.GetDirectoryName(Path.GetFullPath(_configPath))!;
+                defaults.Ui.FirstChatWelcomePending = !File.Exists(_configPath + ".bak")
+                    && !File.Exists(Path.Combine(profileDir, "memory.db"))
+                    && !Directory.Exists(Path.Combine(profileDir, "meetings"));
+                // BB-2.62: единственный дефолтный корень — только у нового профиля.
+                // BUDDY_DATA_DIR и каталог данных приложения сюда не подмешиваются.
+                var workspace = DefaultWorkspaceFileRoot();
+                if (workspace != null)
+                {
+                    try
+                    {
+                        Directory.CreateDirectory(workspace);
+                        if (FileRootsGuard.NormalizeRoot(workspace) == workspace)
+                            defaults.BuddyTools.FileRoots = new List<string> { workspace };
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    { _logger.Warn($"Workspace root unavailable ({ex.GetType().Name})", "Config"); }
+                }
                 Validate(defaults);
                 Save(defaults);
                 return defaults;
@@ -88,7 +114,159 @@ public class ConfigLoader
         }
     }
 
+    /// <summary>Persist the displayed folder before making it available to tool workers.</summary>
+    public void SaveFileRootGrant(AppConfig config, string folder)
+    {
+        lock (SaveGate)
+        {
+            if (FileAccessConsent.SuggestRoot(folder, directoryOperand: true) != folder)
+                throw new IOException("The displayed folder is no longer safe to grant.");
+            var roots = config.BuddyTools.FileRoots;
+            if (roots.Contains(folder, StringComparer.Ordinal)) return;
+            WriteFileRoots(config, [.. roots, folder]);
+        }
+    }
+
+    /// <summary>Save the settings editor's snapshot, retaining folder grants made while it was open.
+    /// Publish any draft owner consent only after the write succeeds.</summary>
+    public void SaveFileRootEdits(AppConfig config, IReadOnlyList<string> original, IReadOnlyList<string> edited,
+        bool? allowAllMainChatTools = null, XmlStockSettings? xmlStock = null)
+    {
+        lock (SaveGate)
+        {
+            var comparer = StringComparer.Ordinal;
+            var before = original.ToHashSet(comparer);
+            var current = config.BuddyTools.FileRoots.ToHashSet(comparer);
+            var merged = edited.Where(root => !before.Contains(root) || current.Contains(root))
+                .Union(config.BuddyTools.FileRoots.Where(root => !before.Contains(root)), comparer).ToList();
+            WriteFileRoots(config, merged, allowAllMainChatTools, xmlStock);
+        }
+    }
+
+    private void WriteFileRoots(AppConfig config, List<string> roots, bool? allowAllMainChatTools = null,
+        XmlStockSettings? xmlStock = null)
+    {
+        var snapshot = JsonSerializer.SerializeToNode(config, JsonOptions)!;
+        var buddyTools = snapshot[nameof(AppConfig.BuddyTools)]!;
+        buddyTools[nameof(BuddyToolsConfig.FileRoots)] = JsonSerializer.SerializeToNode(roots);
+        // Keep the owner's draft out of the live policy until the snapshot has been written.
+        if (allowAllMainChatTools is bool consent)
+            buddyTools[nameof(BuddyToolsConfig.AllowAllMainChatTools)] = consent;
+        xmlStock = xmlStock?.Normalize();
+        if (xmlStock != null)
+            snapshot[nameof(AppConfig.XmlStock)] = JsonSerializer.SerializeToNode(xmlStock, JsonOptions);
+        WriteConfig(snapshot.ToJsonString(JsonOptions));
+        config.BuddyTools.FileRoots = roots;
+        if (allowAllMainChatTools is bool savedConsent)
+            config.BuddyTools.AllowAllMainChatTools = savedConsent;
+        if (xmlStock != null) config.XmlStock = xmlStock;
+    }
+
+    /// <summary>Persist only the web-search preferences; do not apply other open settings drafts.</summary>
+    public void SaveXmlStockSettings(AppConfig config, XmlStockSettings settings)
+    {
+        lock (SaveGate)
+        {
+            var document = JsonNode.Parse(File.ReadAllText(_configPath),
+                new JsonNodeOptions { PropertyNameCaseInsensitive = true }) as JsonObject
+                ?? throw new JsonException("Invalid configuration object");
+            var validated = settings.Normalize();
+            document[nameof(AppConfig.XmlStock)] = JsonSerializer.SerializeToNode(validated, JsonOptions);
+            WriteConfig(document.ToJsonString(JsonOptions));
+            config.XmlStock = validated;
+        }
+    }
+
+    /// <summary>
+    /// Persist a narrow «always allow» grant from an approval card:
+    /// ToolOverrides[actor:stableId] = "AllowAll". Grant is per displayed actor
+    /// and tool — no group/global widening; revocable in the permission editor
+    /// (Settings → Permissions → tool overrides). Non-actor-prefixed or
+    /// malformed keys are rejected so no silent authority expansion is written.
+    /// </summary>
+    public void SaveToolPolicyGrant(AppConfig config, string overrideKey)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        lock (SaveGate)
+        {
+            var key = (overrideKey ?? "").Trim();
+            var colon = key.IndexOf(':');
+            if (colon <= 0 || colon == key.Length - 1)
+                throw new ArgumentException("Grant key must be \"Actor:stableId\".", nameof(overrideKey));
+            var actor = key[..colon];
+            if (!string.Equals(actor, "Voice", StringComparison.Ordinal)
+                && !string.Equals(actor, "MainLlm", StringComparison.Ordinal))
+                throw new ArgumentException("Grant actor must be Voice or MainLlm.", nameof(overrideKey));
+            var suffix = key[(colon + 1)..];
+            foreach (var ch in suffix)
+                if (!(char.IsLetterOrDigit(ch) || ch is '.' or '_' or '-'))
+                    throw new ArgumentException("Grant key contains unsafe characters.", nameof(overrideKey));
+            config.BuddyTools ??= new BuddyToolsConfig();
+            var merged = new Dictionary<string, string>(
+                config.BuddyTools.ToolOverrides ?? new Dictionary<string, string>());
+            merged[key] = "AllowAll";
+            WriteToolOverrides(config, merged);
+        }
+    }
+
+    private void WriteToolOverrides(AppConfig config, Dictionary<string, string> overrides)
+    {
+        var snapshot = JsonSerializer.SerializeToNode(config, JsonOptions)!;
+        snapshot[nameof(config.BuddyTools)]![nameof(config.BuddyTools.ToolOverrides)] =
+            JsonSerializer.SerializeToNode(overrides);
+        WriteConfig(snapshot.ToJsonString(JsonOptions));
+        config.BuddyTools.ToolOverrides = overrides;
+    }
+
+    /// <summary>Save the immediate window preference without committing other settings edits.</summary>
+    public void SaveAlwaysOnTop(AppConfig config, bool enabled)
+    {
+        lock (SaveGate)
+        {
+            var persisted = File.Exists(_configPath)
+                ? JsonNode.Parse(File.ReadAllText(_configPath), new JsonNodeOptions { PropertyNameCaseInsensitive = true }) as JsonObject
+                    ?? throw new JsonException("Invalid configuration object")
+                : JsonSerializer.SerializeToNode(config, JsonOptions)!.AsObject();
+            if (persisted[nameof(AppConfig.Ui)] is not JsonObject ui)
+                persisted[nameof(AppConfig.Ui)] = ui = new JsonObject();
+            ui[nameof(UiConfig.AlwaysOnTop)] = enabled;
+            WriteConfig(persisted.ToJsonString(JsonOptions));
+            config.Ui.AlwaysOnTop = enabled;
+        }
+    }
+
+    /// <summary>Commit only the assistant's validated fields. Do not save unrelated settings drafts or replace the live config.</summary>
+    public void SaveAssistantSettings(AppConfig config, IReadOnlyDictionary<string, string> updates)
+    {
+        lock (SaveGate)
+        {
+            if (!config.BuddyTools.AllowAssistantSettingsChanges)
+                throw new UnauthorizedAccessException("Assistant settings changes are disabled.");
+            var changes = new List<(SafeConfigField Field, object? Value)>(updates.Count);
+            foreach (var (key, raw) in updates)
+            {
+                var spec = SelfConfigSafeSettings.SpecFor(key);
+                if (spec == null || !SelfConfigSecurityPolicy.IsAllowedSettingKey(key))
+                    throw new ArgumentException("Not an editable setting: " + key);
+                if (!SelfConfigSafeSettings.TryNormalizeValue(key, raw, out var value, out var error))
+                    throw new ArgumentException(error);
+                changes.Add((spec.Field, spec.StorageValue(value)));
+            }
+            if (changes.Count == 0) return;
+            var document = JsonNode.Parse(File.ReadAllText(_configPath), new JsonNodeOptions { PropertyNameCaseInsensitive = true })
+                as JsonObject ?? throw new JsonException("Invalid configuration object");
+            foreach (var (field, value) in changes) field.Set(document, value);
+            WriteConfig(document.ToJsonString(JsonOptions));
+            foreach (var (field, value) in changes) field.Set(config, value);
+        }
+    }
+
     public void Save(AppConfig config)
+    {
+        lock (SaveGate) WriteConfig(JsonSerializer.Serialize(config, JsonOptions));
+    }
+
+    private void WriteConfig(string json)
     {
         _logger.Debug($"ConfigLoader.Save: path={_configPath}", "Config");
         try
@@ -100,15 +278,14 @@ public class ConfigLoader
                 _logger.Debug($"Created directory: {dir}", "Config");
             }
 
-            var backupPath = _configPath + ".bak";
-            if (File.Exists(_configPath))
+            var temporary = _configPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
             {
-                File.Copy(_configPath, backupPath, overwrite: true);
-                _logger.Debug($"Backup created: {backupPath}", "Config");
+                File.WriteAllText(temporary, json);
+                if (File.Exists(_configPath)) File.Replace(temporary, _configPath, _configPath + ".bak");
+                else File.Move(temporary, _configPath);
             }
-
-            var json = JsonSerializer.Serialize(config, JsonOptions);
-            File.WriteAllText(_configPath, json);
+            finally { File.Delete(temporary); }
             _logger.Info($"Config saved: {json.Length} chars", "Config");
         }
         catch (Exception ex)
@@ -119,6 +296,27 @@ public class ConfigLoader
     }
 
     private static AppConfig CreateDefaults() => new() { SchemaVersion = CurrentSchemaVersion };
+
+    /// <summary>
+    /// Каноническая папка пользовательских файлов: Documents\BrainstormBuddy\Workspace.
+    /// Зависит ТОЛЬКО от папки «Мои документы» (KnownFolder, OneDrive-aware),
+    /// BUDDY_DATA_DIR и профиль приложения на неё не влияют — каталог данных
+    /// изолирован от корней file.* (и без того закрыт IsProtectedPath).
+    /// null — документы недоступны, корень не сидируем.
+    /// </summary>
+    internal static string? DefaultWorkspaceFileRoot()
+    {
+        var docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        if (string.IsNullOrWhiteSpace(docs)) return null;
+        try
+        {
+            return FileRootsGuard.NormalizeRoot(Path.Combine(docs, "BrainstormBuddy", "Workspace"));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+    }
 
     // Миграция конфига старой версии к текущей схеме. НЕ трогает резюме, ключи и тексты пресетов —
     // только чистит устаревшие dev-значения и приводит структуру к актуальной.
@@ -436,6 +634,7 @@ public class ConfigLoader
         config.Attachments ??= new AttachmentsConfig();
         config.Voice ??= new VoiceConfig();
         config.BuddyTools ??= new BuddyToolsConfig();
+        config.XmlStock = (config.XmlStock ?? new XmlStockSettings()).Normalize();
         // Вложенные коллекции/объекты: тоже приходят null из явного JSON-null
         // (поля с инициализаторами null НЕ заменяют — десериализатор затирает их).
         config.Api.CustomProviders ??= new List<LlmProviderProfile>();
@@ -581,8 +780,8 @@ public class ConfigLoader
         }
         if (config.Audio.RmsThreshold <= 0)
         {
-            _logger.Warn("Invalid RmsThreshold, using 0.004", "Config");
-            config.Audio.RmsThreshold = 0.004;
+            _logger.Warn($"Invalid RmsThreshold, using {AudioConfig.DefaultRmsThreshold}", "Config");
+            config.Audio.RmsThreshold = AudioConfig.DefaultRmsThreshold;
         }
         if (config.Api.RequestTimeoutSeconds <= 0)
         {
@@ -613,9 +812,20 @@ public class ConfigLoader
             config.Api.ProviderId = LlmProviderRegistry.InferProviderId(config.Api.BaseUrl);
         if (config.Ui.WindowOpacity <= 0 || config.Ui.WindowOpacity > 1)
         {
-            _logger.Warn("Invalid WindowOpacity, using 0.9", "Config");
-            config.Ui.WindowOpacity = 0.9;
+            _logger.Warn("Invalid WindowOpacity, using 0.98", "Config");
+            config.Ui.WindowOpacity = 0.98;
         }
+        // 2.77.0: область поиска по встречам — active|all|global; пустое или
+        // неизвестное значение (старый конфиг без поля, ручная правка) → "active".
+        config.Memory.MeetingSearchScope = NormalizeMeetingSearchScope(config.Memory.MeetingSearchScope);
+        // Пустые строки override'ов промптов приводим к null — «нетронутый»
+        // встроенный текст остаётся дефолтом и обновляется с версией.
+        if (config.Advanced.CoreSystemPromptOverride != null
+            && string.IsNullOrWhiteSpace(config.Advanced.CoreSystemPromptOverride))
+            config.Advanced.CoreSystemPromptOverride = null;
+        if (config.Advanced.ToolsPromptAddendum != null
+            && string.IsNullOrWhiteSpace(config.Advanced.ToolsPromptAddendum))
+            config.Advanced.ToolsPromptAddendum = null;
         if (config.Advanced.HistorySize <= 0)
         {
             _logger.Warn("Invalid HistorySize, using 6", "Config");
@@ -714,6 +924,15 @@ public class ConfigLoader
         if (dupes > 0)
             _logger.Warn($"BuddyTools.VoiceCommands: дедуп по Id убрал {dupes} повторов (осталась первая)", "Config");
     }
+
+    // 2.77.0: нормализация области поиска по встречам к канону active|all|global.
+    private static string NormalizeMeetingSearchScope(string? scope) =>
+        scope?.Trim().ToLowerInvariant() switch
+        {
+            "all" => "all",
+            "global" => "global",
+            _ => "active",
+        };
 
     // Нормализация режима BuddyTools-политики к канону: AllowAll | AskEach | Deny,
     // плюс "inherit" там, где оно допустимо. Неизвестное/пустое → "AskEach".

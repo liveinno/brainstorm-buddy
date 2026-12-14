@@ -31,10 +31,11 @@ public sealed class TelegramConfig
 
     /// <summary>
     /// Движок встроенной транскрибации голосовых/аудио из Telegram:
-    /// "gigaam" (встроенный GigaAM v3/v2, дефолт) | "whisper" | "cloud".
+    /// "meeting" (текущий движок звонка — дефолт, без железных оверрайдов файлового
+    /// окна) | "gigaam" | "whisper" | "cloud". Явно заданный движок сохраняется.
     /// </summary>
     [JsonPropertyName("VoiceSttEngine")]
-    public string VoiceSttEngine { get; set; } = "gigaam";
+    public string VoiceSttEngine { get; set; } = "meeting";
 
     /// <summary>Автоматически предлагать помощь/анализ по пересланным чужим голосовым (не только транскрипт).</summary>
     [JsonPropertyName("AssistForwardedVoice")]

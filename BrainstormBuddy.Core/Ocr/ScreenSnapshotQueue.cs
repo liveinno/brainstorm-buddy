@@ -62,6 +62,21 @@ public sealed class ScreenSnapshotQueue
     /// <summary>Число заданий, ещё ждущих обработки (очередь + отложенные), без текущего.</summary>
     public int PendingCount { get { lock (_queue) return _queue.Count + _held.Count; } }
 
+    /// <summary>Pixel payload retained by pending, active and held requests. Does not copy pixels.</summary>
+    public long RetainedPixelBytes
+    {
+        get
+        {
+            lock (_queue)
+            {
+                long bytes = _current?.Pixels.RawArray.LongLength ?? 0;
+                foreach (var item in _queue) if (!ReferenceEquals(item, _current)) bytes += item.Pixels.RawArray.LongLength;
+                foreach (var item in _held) if (!ReferenceEquals(item, _current)) bytes += item.Pixels.RawArray.LongLength;
+                return bytes;
+            }
+        }
+    }
+
     /// <summary>Снимок «текущий + ожидающие» для перерисовки UI.</summary>
     public List<ScreenSnapItem> Snapshot()
     {

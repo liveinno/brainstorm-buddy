@@ -1,6 +1,9 @@
-﻿using System.Text.Json.Serialization;
+﻿using System.ComponentModel;
+using System.Runtime.CompilerServices;
+using System.Text.Json.Serialization;
 using BrainstormBuddy.Ai;
 using BrainstormBuddy.Core.Speaker;
+using BrainstormBuddy.WebSearch;
 
 namespace BrainstormBuddy.Config;
 
@@ -63,6 +66,9 @@ public class AppConfig
 
     [JsonPropertyName("Telegram")]
     public TelegramConfig Telegram { get; set; } = new();
+
+    [JsonPropertyName("XmlStock")]
+    public XmlStockSettings XmlStock { get; set; } = new();
 }
 
 /// <summary>Пределы и кэш для «изображений в чате» (ТЗ .work/feature-chat-images §§5-8).</summary>
@@ -103,10 +109,42 @@ public class MultiAgentConfig
 {
     // По умолчанию мульти-агент (ТехЛид/HR) ВЫКЛЮЧЕН — работает одиночный ассистент
     // по активному пресету (напр. «Собеседование: шпаргалка»). Включается в настройках.
-    public bool Enabled { get; set; } = false;
+    private bool _enabled;
+    public bool Enabled
+    {
+        get => _enabled;
+        set
+        {
+            if (_enabled == value) return;
+            _enabled = value;
+            ParticipationChanged?.Invoke();
+        }
+    }
+    public bool InterviewFastMode { get; set; } = false;
+    // Резюме в ГЛАВНОМ запросе: false (дефолт) — только в сценарии «interview»;
+    // true — подставлять в системный промпт при любом активном сценарии.
+    // Галочка на вкладке «Профиль». Мульти-агент и chat-tools на подстановку
+    // не влияют — отдельная ось (требование: резюме видно в собесе независимо
+    // от выключателя инструментов главного чата).
+    public bool UserProfileAllScenarios { get; set; } = false;
+
     // Дефолт новых профилей (BB-081) — «ai_assistant»; явный выбор пользователя
     // приезжает из JSON и перезатирает инициализатор при десериализации.
-    public string ActiveScenarioId { get; set; } = "ai_assistant";
+    private string _activeScenarioId = "ai_assistant";
+    public string ActiveScenarioId
+    {
+        get => _activeScenarioId;
+        set
+        {
+            if (_activeScenarioId == value) return;
+            _activeScenarioId = value;
+            ActiveScenarioChanged?.Invoke();
+            ParticipationChanged?.Invoke();
+        }
+    }
+
+    internal event Action? ActiveScenarioChanged;
+    public event Action? ParticipationChanged;
     // Встроенные сценарии сидированы в инициализаторе (AGENTS.md: дефолты в
     // property-initializers) — new AppConfig() даёт те же 7 сценариев, что и
     // загруженный конфиг. Явный "Scenarios" в JSON ЗАМЕНЯЕТ список целиком.
@@ -130,6 +168,22 @@ public class MultiAgentConfig
     };
 
     public static MultiAgentConfig CreateDefaults() => new();
+
+    /// <summary>Блок резюме для системного промпта ГЛАВНОГО запроса (не ролей —
+    /// у них свой {{USER_PROFILE}} через AgentOrchestrator). null — не подставлять:
+    /// пустое резюме (пользователь стёр текст = выключил подстановку) или сценарий
+    /// вне охвата (не interview и opt-in «все сценарии» снят). Проверка по
+    /// встроенному Id, не по имени — копия сценария «Собеседование» резюме
+    /// не включает (та же семантика, что у IsInterviewScenario).</summary>
+    public string? MainChatProfileBlock()
+    {
+        var profile = UserProfile;
+        if (profile == null || string.IsNullOrWhiteSpace(profile.Summary)) return null;
+        if (!UserProfileAllScenarios &&
+            !string.Equals(ActiveScenarioId, ScenarioConfig.InterviewId, StringComparison.OrdinalIgnoreCase))
+            return null;
+        return profile.FormatForPrompt();
+    }
 }
 
 public class ApiConfig
@@ -138,6 +192,11 @@ public class ApiConfig
     // "custom" = ручной BaseUrl без профиля. Детали профиля (заголовки, пути) — в реестре.
     public string ProviderId { get; set; } = "";
     public List<LlmProviderProfile> CustomProviders { get; set; } = new();
+    /// <summary>Сохранённые состояния провайдеров (ключ/модель/effort на каждый ProviderId).</summary>
+    public List<BrainstormBuddy.Ai.ChatProviderState> ProviderStates { get; set; } = new();
+    /// <summary>MRU пар «провайдер/модель» для ChatModelPicker: до 5 уникальных,
+    /// свежие первыми; пишется <see cref="BrainstormBuddy.Ai.ChatProviderSwitcher.RecordRecentModel"/>.</summary>
+    public List<BrainstormBuddy.Ai.RecentModelEntry> RecentModels { get; set; } = new();
     /// <summary>Глобальный override reasoning effort для ВСЕХ провайдеров.
     /// null (дефолт) = брать Profile.ReasoningEffort; "" = не слать поле reasoning
     /// вообще; "low"/"medium"/"high" = слать это значение.</summary>
@@ -192,16 +251,9 @@ public class AudioConfig
     // Дефолт паузы для нарезки. Был 4.0с — слишком много (при адаптиве перекрывается,
     // но база важна на старте). 1.8с = разумный разговорный дефолт (совпадает с кнопкой сброса).
     public double SilenceSeconds { get; set; } = 1.8;
-    // Порог речи. Дефолт 0.004 (требование владельца): выше шумового пола обычного
-    // микрофона (хлопки/щелчки ~0.000-0.001 не дают ложных срабатываний из коробки),
-    // при этом нормальная/тихая речь ~0.009+ ловится уверенно.
-    public double RmsThreshold { get; set; } = 0.004;
-    // Авто-калибровка порога распознавания под реальный уровень звука (шумовой пол × запас).
-    // ВКЛ по умолчанию — работает и с тихим (видео/loopback), и с громким звуком без ручной настройки.
-    // ВЫКЛ → используется фиксированный RmsThreshold (ползунок в настройках).
-    // Дефолт ВЫКЛ (решение владельца по живым замерам): ручной порог 0.004 стоит выше
-    // шумового пола обычного микрофона и ловит речь без сюрпризов авто-адаптации.
-    // Авто — опция для реально шумного окружения.
+    public const double DefaultRmsThreshold = 0.011;
+    public double RmsThreshold { get; set; } = DefaultRmsThreshold;
+    // Автокалибровка опциональна. Новый профиль использует ручной порог.
     public bool AutoCalibrateThreshold { get; set; } = false;
     public int VadMode { get; set; } = 0;
     /// <summary>
@@ -277,34 +329,43 @@ public class AudioConfig
 
 public class UiConfig
 {
-    public double WindowOpacity { get; set; } = 0.90;
+    // 2.77.0: дефолт поднят 0.90 → 0.98 (субъективно «почти непрозрачный» оверлей
+    // читается над любым фоном; прозрачность по-прежнему настраивается слайдером/хоткеем).
+    public double WindowOpacity { get; set; } = 0.98;
+    public bool ChatToolsEnabled { get; set; } = true;
+    public bool AlwaysOnTop { get; set; } = true;
     public string WindowPosition { get; set; } = "TopRight";
     public double WindowPositionX { get; set; } = -1;
     public double WindowPositionY { get; set; } = -1;
-    // Пользовательская геометрия: включено по умолчанию. Пресеты позиции
-    // (TopRight и т.п.) продолжают работать как раньше; сохранённые Left/Top
-    // применяются только для WindowPosition="Custom" (перетаскивание окна).
-    // Width/Height восстанавливаются во всех режимах. Старые конфиги без
-    // этого поля стартуют с прежним layout: null-поля = «не сохранялось».
-    public bool RememberWindowGeometry { get; set; } = true;
+    // Геометрия восстанавливается только когда пользователь включает запоминание.
+    // Сохранённые Left/Top применяются в режиме Custom; размер — во всех режимах.
+    public bool RememberWindowGeometry { get; set; } = false;
     public WindowGeometryConfig WindowGeometry { get; set; } = new();
     public bool ShowCompatibilityBorder { get; set; } = false;
     public int FontSize { get; set; } = 12;   // компактный дефолт (2.18.0; было 17)
-    // Лимит длины ответа в оверлее (символов). 0 = без обрезки. При превышении
-    // текст обрезается «…» + подсказка со ссылкой на настройки (2.18.0).
-    public int MaxAnswerChars { get; set; } = 1500;
+    // Построчный спойлер длинного ответа (2.73.0): финальный ответ длиннее
+    // AnswerCollapseLines текстовых строк сворачивается до первых N строк
+    // + плашка «развернуть» под ответом (клик показывает FullAnswer целиком).
+    // 0 = не сворачивать — выводить целиком.
+    public int AnswerCollapseLines { get; set; } = 100;
     // Внутренние отступы текста в пузырях вопроса/ответа (px, симметрично). 2.18.0.
     public double BubblePadding { get; set; } = 12;
+    // Вертикальный интервал между сообщениями, отдельно от внутренних полей.
+    public double MessageGap { get; set; } = 5;
     public bool ClickThrough { get; set; } = false;
-    public bool ShowMeetingSources { get; set; } = true; // show meeting-memory source block under overlay answers
+    public bool ShowMeetingSources { get; set; } = false; // источники встреч под ответом
     public string SavePath { get; set; } = string.Empty;
     public string Theme { get; set; } = "HackerTheme";
     public bool TimelineCollapsed { get; set; } = true; // эквалайзер по умолчанию свёрнут
     public bool ShowTimingLine { get; set; } = false;         // тех-строка rec/STT/LLM у ответа
     public bool ShowQuestionTimingLine { get; set; } = false; // тех-метки STT/OCR/аудио у вопроса (точка-статус + mono-строка)
-    public bool ShowVoiceStageTimings { get; set; } = true; // строка таймингов стадий (STT/LLM/TTS, сек) в главном окне
-    public bool ShowSessionStats { get; set; } = true; // строка «Токены за встречу / Контекст / часы» в футере оверлея
+    public bool ShowVoiceStageTimings { get; set; } = false; // строка таймингов стадий (STT/LLM/TTS, сек) в главном окне
+    public bool ShowSessionStats { get; set; } = false; // строка «Токены за встречу / Контекст / часы» в футере оверлея
+    // 2.77.0: живая скорость генерации (ток/с) в пузыре ответа — во время стрима,
+    // шагов tool-loop и остаётся видимой на готовом ответе (OverlayWindow.ShowLiveTokenRate).
+    public bool ShowLiveTokenRate { get; set; } = true;
     public bool OnboardingDone { get; set; } = false;   // визард первого старта показан
+    public bool FirstChatWelcomePending { get; set; } // Только ConfigLoader при создании нового профиля выставляет true.
     public string Language { get; set; } = "ru";
     // Инженерный режим: показывает тонкие настройки на главном оверлее (слайдеры паузы/чанка,
     // пресеты скорости речи, эквалайзер). По умолчанию выключен — главный экран чистый.
@@ -326,6 +387,12 @@ public class UiConfig
     // фоновым запросом; в чате/журнале виден только этот маркер + число реплик
     // («(3)» добавляется кодом), а полный текст — в LLM. Пусто = дефолт «⏸ За период паузы».
     public string PauseResumeMarker { get; set; } = string.Empty;
+    // Подмешивание финальных реплик микрофона и «secret»-поля в работающий turn
+    // чата/цели (steering): реплика уходит в тот же запрос перед следующим
+    // обращением к модели, а не ждёт отдельного ответа. Динамик не подмешивается —
+    // речь собеседника не источник прав/команд. Дефолт ВКЛ для новых профилей;
+    // тумблер выкл сохраняет прежнее поведение (отдельный ответ на каждую реплику).
+    public bool SteeringEnabled { get; set; } = true;
 }
 
 public class KaraokeConfig
@@ -333,8 +400,8 @@ public class KaraokeConfig
     public bool Enabled { get; set; } = false;                 // показывать окно
     public string Position { get; set; } = "Bottom";           // Bottom|Top|Left|Right
     public string ContentAnchor { get; set; } = "Bottom";      // Bottom|Top — куда прижимать контент внутри полосы (осмысленно при HeightPct>0: Top → текст у верхней кромки, пустота снизу)
-    public int WidthPct { get; set; } = 60;                    // 20-100, % ширины экрана (для Left/Right — ширина верт. полосы)
-    public int HeightPct { get; set; } = 25;                   // 0 = резиновая высота по контенту; 1-100 = ЖЁСТКАЯ высота полосы в % рабочей области
+    public int WidthPct { get; set; } = 55;                    // 20-100, % ширины экрана (для Left/Right — ширина верт. полосы)
+    public int HeightPct { get; set; } = 35;                   // 0 = резиновая высота по контенту; 1-100 = ЖЁСТКАЯ высота полосы в % рабочей области
     public double FontSize { get; set; } = 14;                 // 12-64
     public string TextColor { get; set; } = "#FFFFFFFF";       // #AARRGGBB; единый цвет строк при AgeColorFade=false (в фейде не участвует)
     public string AccentColor { get; set; } = "#FF4ADE80";     // маркер свежей строки
@@ -346,11 +413,11 @@ public class KaraokeConfig
     public bool ShowBackground { get; set; } = true;           // false = скрыть прямоугольник-фон, оставить только текст
     public bool TextShadow { get; set; } = true;               // тень текста при ShowBackground=false (читаемость на любом фоне)
     public double Opacity { get; set; } = 0.9;                 // 0.25-1 прозрачность всего окна
-    public int MaxLines { get; set; } = 4;                     // 1-30 видимых строк (при HeightPct=100 — до 30 на весь экран)
+    public int MaxLines { get; set; } = 8;                     // 1-30 видимых строк (при HeightPct=100 — до 30 на весь экран)
     public int SlideDurationMs { get; set; } = 700;            // 100-2000 скорость въезда
     public int FadeDurationMs { get; set; } = 600;             // 100-2000 затухание/смена возраста
-    public int InnerPadding { get; set; } = 24;                // 0-80 px заполнение (padding полосы)
-    public int MarginPx { get; set; } = 30;                    // 0-200 отступ от края экрана
+    public int InnerPadding { get; set; } = 12;                // 0-80 DIP, заполнение полосы
+    public int MarginPx { get; set; } = 20;                    // 0-200 DIP, отступ от края рабочей области
     public string TextAlignment { get; set; } = "Left";        // Left|Center
     public bool ShowAnswers { get; set; } = true;              // ответы LLM
     public bool ShowQuestions { get; set; } = false;           // реплики собеседника [Динамик]
@@ -448,6 +515,13 @@ public class AdvancedConfig
         "Ответь развёрнуто (100-200 слов), сохранив роль и стиль активного пресета.";
     public List<NamedPrompt> SystemPromptPresets { get; set; } = new();
     public string ActiveSystemPromptName { get; set; } = string.Empty;
+    // 2.77.0: пользовательский вариант ОСНОВНОГО системного промпта (блок, который
+    // сборка добавляет к каждому запросу независимо от пресета/режима).
+    // null/пусто = встроенный BuiltinPrompts.CoreSystemPromptDefault.
+    public string? CoreSystemPromptOverride { get; set; }
+    // 2.77.0: необязательное ДОПОЛНЕНИЕ к системному блоку «Доступные инструменты»
+    // (идёт следом за автогенерируемым списком). null/пусто = без дополнения.
+    public string? ToolsPromptAddendum { get; set; }
 }
 
 public class LocalSttConfig
@@ -459,10 +533,35 @@ public class LocalSttConfig
     public bool AutoStart { get; set; } = false;
 }
 
-public class NamedPrompt
+public class NamedPrompt : INotifyPropertyChanged
 {
-    public string Name { get; set; } = string.Empty;
-    public string Content { get; set; } = string.Empty;
+    private string _name = string.Empty;
+    private string _content = string.Empty;
+
+    public string Name
+    {
+        get => _name;
+        set => SetField(ref _name, value);
+    }
+
+    public string Content
+    {
+        get => _content;
+        set => SetField(ref _content, value);
+    }
+
+    // Stable across renames so the scenario's enabled agents remain unchanged.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AgentScenarioId { get; set; }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    private void SetField(ref string field, string value, [CallerMemberName] string? property = null)
+    {
+        if (field == value) return;
+        field = value;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(property));
+    }
 
     // ComboBox/ListBox без DisplayMemberPath показывают ToString —
     // без override в UI выводится имя типа (BrainstormBuddy.Config.NamedPrompt)
@@ -501,6 +600,10 @@ public class MemoryConfig
     // не успевала и источники пропадали; 1500 по умолчанию, допустимо 500-10000.
     // По истечении таймаута точные лексические совпадения сохраняются.
     public int MeetingSearchTimeoutMs { get; set; } = 1500;
+    // 2.77.0: область поиска по журналам встреч — "active" (только текущая
+    // сфера/проект и общие), "all" (все сферы и проекты, кроме изолированных),
+    // "global" (только Общий чат). Нормализуется в ConfigLoader.Validate.
+    public string MeetingSearchScope { get; set; } = "active";
     public int RecallMaxTokens { get; set; } = 2000;            // лимит токенов блока контекста памяти (ручные вызовы: QA/центр памяти)
     // 2.39.0: верхний предел фактов автоподбора — 50 (было 8). «Все» (0) остаётся
     // явным выбором и всё равно урезается общим бюджетом токенов.
@@ -650,23 +753,23 @@ public class McpConfig
     public List<McpOutgoingServer> OutgoingServers { get; set; } = new();
 
     // BB-090/bb059: ранее жёстко зашитый бюджет чатового tool-loop
-    // (McpTaskBudget.Chat) вынесен в настройки. 2.61.0: новые дефолты профиля —
-    // 2M токенов / 300 активных секунд / 24 шага; сохранённые в конфиге значения
-    // пользователя не перезаписываются (дефолты применяются только к новым профилям).
+    // (McpTaskBudget.Chat) вынесен в настройки. Для новых профилей:
+    // 10 млн токенов / 1200 активных секунд / 99 шагов. Значения из файла
+    // конфигурации сохраняются; бюджеты других режимов независимы.
     // Семантика хоста (App.xaml.cs): значение >0 — лимит, иначе (0) — БЕЗ лимита.
     /// <summary>Лимит суммарных токенов tool-loop за один ответ чата (usage.prompt
     /// учитывается на каждом шаге — контекст пересылается заново).
-    /// 0 = без лимита. Дефолт 2 000 000.</summary>
-    public int ChatMaxTokens { get; set; } = 2_000_000;
+    /// 0 = без лимита. По умолчанию 10 000 000.</summary>
+    public int ChatMaxTokens { get; set; } = 10_000_000;
 
     /// <summary>Лимит активных секунд tool-loop (паузы/ожидание карточки не считаются).
-    /// 0 = без лимита. Дефолт 300 (5 минут).</summary>
-    public int ChatMaxActiveSeconds { get; set; } = 300;
+    /// 0 = без лимита. По умолчанию 1200 (20 минут).</summary>
+    public int ChatMaxActiveSeconds { get; set; } = 1200;
 
     /// <summary>Лимит шагов (вызовов инструментов) за один ответ чата. По достижении
     /// оркестратор финализирует ответ по найденному (McpLoopStopReason.MaxSteps).
-    /// 0 = без лимита. Дефолт 24.</summary>
-    public int ChatMaxSteps { get; set; } = 24;
+    /// 0 = без лимита. По умолчанию 99.</summary>
+    public int ChatMaxSteps { get; set; } = 99;
 }
 
 /// <summary>Подключение внешнего агента к Buddy (входящее). Секрет — в DPAPI-сторе, не здесь.</summary>
@@ -840,8 +943,9 @@ public sealed class VoiceConfig
     /// значение ЦБ РФ на 2026-11-26 ≈92₽; пользователь правит под текущий).</summary>
     public double CostRubPerUsd { get; set; } = 92.0;
 
-    /// <summary>Цветовая тема 3D-головы Omni: "auto" (под фон за окном) | "light" (неоновая для тёмного фона) | "dark" (контрастная тёмная для светлого фона).</summary>
-    public string FaceTheme { get; set; } = "auto";
+    /// <summary>Палитра головы; сохранённый выбор пользователя не меняется.</summary>
+    public string FaceTheme { get; set; } = "gray";
+    public string ParticleMode { get; set; } = "classic";
 }
 
 /// <summary>Конфигурация Этапа 2: локальный голосовой каскад (GigaAM v3 + Local LLM + Local C# TTS).</summary>
@@ -857,14 +961,14 @@ public sealed class VoiceLocalConfig
     /// <summary>Опциональное переопределение пути к ONNX-файлу GigaAM v3 (пусто = общий поиск с Audio.Stt).</summary>
     public string LocalSttModelPath { get; set; } = "";
 
-    /// <summary>Движок локального TTS: "auto" | "qwen3-tts" | "silero-v4".
+    /// <summary>Движок локального TTS: "auto" | "qwen3-tts" | "silero-v56".
     /// 2.61.0: Qwen3-TTS выключен в рантайме (LocalTtsManager._qwenEnabled,
     /// BUDDY_QWEN_TTS=1 для разработческих прогонов) — любой qwen-токен и "auto"
-    /// нормализуются в Silero v4; значение в конфиге сохраняется как есть.</summary>
+    /// нормализуются в Silero 5.6; значение в конфиге сохраняется как есть.</summary>
     public string TtsEngine { get; set; } = "auto";
 
     /// <summary>Провайдер ускорения ONNX TTS: "auto" (CUDA -> DirectML -> CPU) | "cuda" | "dml" | "cpu".
-    /// Применимо только к Qwen3-TTS (сейчас выключен); Silero v4 всегда CPU — поле хранится для ре-энейбла.</summary>
+    /// Применимо только к Qwen3-TTS (сейчас выключен); Silero 5.6 всегда CPU — поле хранится для ре-энейбла.</summary>
     public string TtsAcceleration { get; set; } = "auto";
 
     /// <summary>Каталог локальных моделей TTS (пусто = автообнаружение %APPDATA%\BrainstormBuddy\models\tts -> {app}\models\tts -> artifacts\tts).</summary>
@@ -875,7 +979,7 @@ public sealed class VoiceLocalConfig
     public string ReferenceWavPath { get; set; } = "";
     public string ReferenceTranscript { get; set; } = "";
 
-    /// <summary>Голос Silero v4 RU: "xenia" | "kseniya" | "baya" | "aidar" | "eugene".</summary>
+    /// <summary>Голос Silero 5.6 RU: "xenia" | "kseniya" | "baya" | "aidar" | "eugene".</summary>
     public string SileroSpeaker { get; set; } = "xenia";
     public int SileroSampleRate { get; set; } = 48000;
 
@@ -947,6 +1051,16 @@ public sealed class BuddyToolsConfig
 
     /// <summary>Разрешённые корни для file.* инструментов (чтение/запись).</summary>
     public List<string> FileRoots { get; set; } = new();
+
+    /// <summary>Разрешает изменение поддерживаемых настроек. Справка и чтение их значений
+    /// не требуют этого флага. Ключи доступа и разрешения не входят в список.</summary>
+    public bool AllowAssistantSettingsChanges { get; set; } = false;
+
+    /// <summary>Owner opt-in for private Telegram text delivery and view-only navigation after external input.</summary>
+    public bool AllowExternalDataShortcuts { get; set; }
+
+    /// <summary>Owner opt-in for tool calls from the interactive main chat only.</summary>
+    public bool AllowAllMainChatTools { get; set; }
 
     /// <summary>Наблюдение за рабочим столом (окна/accessibility/OCR) — по умолчанию выключено.</summary>
     public bool DesktopObservationEnabled { get; set; } = false;

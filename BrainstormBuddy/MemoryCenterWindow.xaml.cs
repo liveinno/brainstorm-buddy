@@ -1370,6 +1370,17 @@ public partial class MemoryCenterWindow : Window
 
     // ------------------------------------------------ Проекты -----------------
 
+    internal void RevealSpacePolicy(long projectId)
+    {
+        MainTabs.SelectedItem = ProjectsTab;
+        var row = _projects.FirstOrDefault(p => p.Project.Id == projectId);
+        if (row == null) return; // Удалённое пространство не заменяем текущим.
+        ProjectsList.SelectedItem = row;
+        UpdateLayout();
+        ToolAllowlistBox.BringIntoView();
+        SettingsWindow.FlashElement(ToolAllowlistBox);
+    }
+
     private void RefreshProjects()
     {
         if (_store == null) return;
@@ -1562,11 +1573,17 @@ public partial class MemoryCenterWindow : Window
             _editingProject.PlaybookMarkdown = PlaybookBox.Text ?? "";
             _editingProject.LastActivityUtc = DateTime.UtcNow;
             _store.UpsertProject(_editingProject);
+            RefreshOverlaySpaces();
             _creatingProject = false;           // запись появилась только здесь — по команде сохранения
             RefreshProjects();
             UpdateProjectPanelState();
         }
         catch (Exception ex) { Error("UpsertProject failed", ex); }
+    }
+
+    private static void RefreshOverlaySpaces()
+    {
+        if (Application.Current is App app) _ = app.RefreshOverlaySpaceStateAsync();
     }
 
     private void OnOpenImportWizard(object sender, RoutedEventArgs e)
@@ -1821,6 +1838,7 @@ public partial class MemoryCenterWindow : Window
         {
             row.Project.Archived = !row.Project.Archived;
             _store.UpsertProject(row.Project);
+            RefreshOverlaySpaces();
             RefreshProjects();
             UpdateProjectPanelState();
         }
@@ -1845,6 +1863,7 @@ public partial class MemoryCenterWindow : Window
                     app.SaveConfigSafe();
                 }
             }
+            RefreshOverlaySpaces();
             ResetProjectEditor();           // после удаления — пустое состояние, не режим «создание»
             _creatingProject = false;
             RefreshProjects();

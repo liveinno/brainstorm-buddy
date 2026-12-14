@@ -13,6 +13,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using BrainstormBuddy.Ai;
+using BrainstormBuddy.Core.Mcp.Outgoing;
 using BrainstormBuddy.Memory;
 using BrainstormBuddy.Memory.Spaces;
 using BrainstormBuddy.Telegram;
@@ -62,6 +63,19 @@ public partial class App
 
     /// <summary>Закреплённая цель активного треда (PinnedGoalMarkdown).</summary>
     private string? ActiveThreadGoalMarkdown { get; set; }
+    /// <summary>Тред, которому цель фактически записана. Привязка делается в момент
+    /// сохранения — при GOAL_DONE снимаем цель с НЕЁ, а не с перечитанного
+    /// _currentMemoryMeetingId (поздняя привязка id).</summary>
+    private long? _activeGoalMeetingId;
+    /// <summary>Эхо-защита: цель, только что завершённая GOAL_DONE на треде.
+    /// Поздний thread_set_goal из чужого хода (журнал: вызов ПОСЛЕ завершения)
+    /// не реанимирует её; другой текст — законная новая цель, сохраняется.</summary>
+    private (long MeetingId, string Goal)? _completedGoalEcho;
+    /// <summary>Короткая критическая секция для пары (ActiveThreadGoalMarkdown +
+    /// _activeGoalMeetingId + запись в store): сериализует сохранение цели и
+    /// очистку GOAL_DONE. Await внутри не берём — гейт жизненного цикла цели
+    /// отдельно (_goalChange), тут только поля и один синхронный апдейт БД.</summary>
+    private readonly object _goalStateLock = new();
 
     /// <summary>WorkspacePath активного пространства (null — не настроен/нет пространства).</summary>
     private string? ActiveSpaceWorkspacePath => ActiveSpaceProject()?.WorkspacePath;
@@ -76,6 +90,15 @@ public partial class App
     // Гонка A/B/A: старая загрузка не перетирает журнал/тред/лента после победителя.
     private readonly SemaphoreSlim _threadLoadGate = new(1, 1);
     private int _threadLoadGeneration;
+    // Compact Handoff: один прогон за раз (двойной клик/повторный запрос
+    // игнорируется) + отмена из UI; этапы — в оверлей через ApplyThreadCompaction.
+    private int _compactInFlight;
+    private CancellationTokenSource? _compactCts;
+    // Титулы тредов меню: sidecar-кеш по имени журнала — сбрасывается по
+    // TitleWritten (переименование/автотитул). Полных сканов jsonl нет:
+    // читается только .meta.json (+ короткий fallback первой строки).
+    private readonly Dictionary<string, MeetingInfo?> _threadTitleCache = new(StringComparer.OrdinalIgnoreCase);
+    private bool _journalTitleHooked;
     /// <summary>Атомарная пара (MeetingJournal.CurrentPath, _currentMemoryMeetingId):
     /// Append под этим локом не может разъехаться на границе смены треда.
     /// App.xaml.cs: AppendJournalWithMemory читает пару под тем же локом.</summary>
@@ -112,6 +135,13 @@ public partial class App
             ProjectInference = new ProjectInferenceService(store, Logger);
             ProjectSuggestion = new ProjectSuggestionService(store, Logger);
             _spacesBridge ??= new AppSpacesBridge(this);
+            // Обновление списка тредов после переименования/автотитула:
+            // sidecar SetTitle → кеш титулов сбрасывается, меню перечитывается.
+            if (!_journalTitleHooked && MeetingJournal != null)
+            {
+                _journalTitleHooked = true;
+                try { MeetingJournal.TitleWritten += OnJournalTitleWritten; } catch { }
+            }
 
             // Мост в живой бот (бот мог стартовать до памяти — в StartOrReload тоже подключаем).
             try { if (_telegramBot != null) _telegramBot.Spaces = _spacesBridge; } catch { /* бот гонки — не критично */ }
@@ -139,13 +169,14 @@ public partial class App
     /// <summary>Останов подсистемы пространств (выключение памяти/выход). Idempotent.</summary>
     internal void DisposeSpacesSubsystem()
     {
+        StopThreadGoal(); CancelScenarioAgentTurns();
         SpaceRouter = null;
         MemoryAutoRouter = null;
         ProjectInference = null;
         ProjectSuggestion = null;
         // IsSpacePinned НЕ сбрасываем (2.61.0): поле теперь = Config.Memory.SpacePinned,
         // сброс тут при выключении памяти затирал бы осознанный pin на рестарте.
-        ActiveThreadGoalMarkdown = null;
+        lock (_goalStateLock) { ActiveThreadGoalMarkdown = null; _activeGoalMeetingId = null; _completedGoalEcho = null; }
         _dismissedProjectSuggestions.Clear();
         try { if (_telegramBot != null) _telegramBot.Spaces = null; } catch { }
         try
@@ -164,12 +195,14 @@ public partial class App
     {
         if (overlay == null) return;
         overlay.SpaceSelectionRequested += OnSpaceSelectionRequested;
+        overlay.SpaceMenuRefreshRequested += () => _ = Task.Run(RefreshOverlaySpaceStateAsync);
         overlay.SpacePinModeChanged += OnSpacePinModeChanged;
         overlay.NewThreadRequested += OnNewThreadRequested;
         overlay.OpenThreadRequested += OnOpenThreadRequested;
         overlay.OpenThreadHistoryRequested += OnOpenThreadHistoryRequested;
         overlay.OpenSpacesManagerRequested += OnOpenSpacesManagerRequested;
         overlay.CompactThreadRequested += OnCompactThreadRequested;
+        overlay.ThreadCompactionCancelRequested += OnThreadCompactionCancelRequested;
         overlay.ThreadGoalSaved += OnThreadGoalSaved;
         // Первичное состояние чипа/меню — сразу после появления оверлея.
         _ = RefreshOverlaySpaceStateAsync();
@@ -188,9 +221,11 @@ public partial class App
 
 
     /// <summary>«+ Новый»: чистый тред в текущем пространстве (переиспользуем сброс чата).</summary>
-    private void OnNewThreadRequested()
+    private async void OnNewThreadRequested()
     {
+        await WaitForChatPreparationAsync();
         BeginNewThread();
+        _telegramBot?.NotifyThreadEpochChanged();
         _ = RefreshOverlaySpaceStateAsync();
     }
 
@@ -208,7 +243,8 @@ public partial class App
     private void OnCompactThreadRequested() => _ = CompactActiveThreadAsync();
 
     /// <summary>Сохранение «Цели треда» из панели оверлея (пустая = снята).</summary>
-    private void OnThreadGoalSaved(string goal) => _ = SaveThreadGoalAsync(goal);
+    private Task<bool> OnThreadGoalSaved(string goal, IReadOnlyList<string> imageIds)
+        => AcceptGoalEditorAsync(goal, imageIds);
 
     // ════════════════════ Переключение пространства/режима ═══════════════════
 
@@ -236,6 +272,7 @@ public partial class App
         }
 
 
+        RequireViewedTurn();
         ActiveSpaceProjectId = projectId;
         IsSpacePinned = pin;
         SaveConfigSafe();
@@ -318,9 +355,13 @@ public partial class App
     }
 
     /// <summary>Проект активного пространства (null — «Общий чат»/стор недоступен).</summary>
-    private MemoryProject? ActiveSpaceProject()
+    private MemoryProject? ActiveSpaceProject() => SpaceProjectById(ActiveSpaceProjectId);
+
+    /// <summary>Проект по id (null id → null = «Общий чат»). Не зависит от
+    /// активного пространства — нужен привязанным/фоновым ходам, чей BoundProjectId
+    /// может отличаться от текущего.</summary>
+    private MemoryProject? SpaceProjectById(long? pid)
     {
-        var pid = ActiveSpaceProjectId;
         var store = _memoryStore;
         if (pid == null || store == null) return null;
         try
@@ -350,7 +391,8 @@ public partial class App
             }
             catch { }
         }
-        ActiveThreadGoalMarkdown = null;
+        CancelScenarioAgentTurns();
+        lock (_goalStateLock) { ActiveThreadGoalMarkdown = null; _activeGoalMeetingId = null; _completedGoalEcho = null; }
         _overlay?.ApplyThreadGoal(null);
     }
 
@@ -367,6 +409,7 @@ public partial class App
         // увидит смену generation и выйдет без side-effects; вызов в полёте
         // оборвётся на проверках до того, как перетрёт журнал/тред/ленту.
         var gen = Interlocked.Increment(ref _threadLoadGeneration);
+        await WaitForChatPreparationAsync().ConfigureAwait(false);
         try { await _threadLoadGate.WaitAsync().ConfigureAwait(false); }
         catch (Exception ex) { Logger?.Warn($"LoadThread gate failed: {ex.Message}", "Memory"); return false; }
         try
@@ -392,6 +435,8 @@ public partial class App
                 return false;
             }
 
+            SaveMeetingContextState();
+            CancelScenarioAgentTurns();
             // Текущий тред финализируем (extract-джоба) ДО смены активного.
             // invalidateThreadLoad:false — финализация внутри загрузчика не
             // сбрасывает generation (2.61.0): иначе перечитанный gen прячет
@@ -419,8 +464,13 @@ public partial class App
                     catch (Exception ex)
                     { Logger?.Warn($"LoadThread resume journal failed: {ex.Message}", "Memory"); }
                 }
-                ActiveThreadGoalMarkdown = string.IsNullOrWhiteSpace(meeting.PinnedGoalMarkdown)
-                    ? null : meeting.PinnedGoalMarkdown;
+                lock (_goalStateLock)
+                {
+                    ActiveThreadGoalMarkdown = string.IsNullOrWhiteSpace(meeting.PinnedGoalMarkdown)
+                        ? null : meeting.PinnedGoalMarkdown;
+                    _activeGoalMeetingId = ActiveThreadGoalMarkdown == null ? null : meeting.Id;
+                    _completedGoalEcho = null; // другой тред — эхо-защита не переносится
+                }
                 // Режим роутера — пользовательский pin (Config.Memory.SpacePinned);
                 // метаданные загружаемого треда (meeting.SpaceRoutingMode) профиль
                 // НЕ закрепляют: auto значит auto (2.61.0).
@@ -440,27 +490,35 @@ public partial class App
                     catch (Exception ex)
                     { Logger?.Warn($"LoadThread resume journal failed: {ex.Message}", "Memory"); }
                 }
-                ActiveThreadGoalMarkdown = null;
+                lock (_goalStateLock) { ActiveThreadGoalMarkdown = null; _activeGoalMeetingId = null; _completedGoalEcho = null; }
                 _overlay?.SetMeetingAgendaChip(null);
             }
             if (gen != Volatile.Read(ref _threadLoadGeneration)) return false;
+            // BB-2.75: переоткрытый тред получает скелет своей папки
+            // (images/, files/, AGENTS.md) — репарс-безопасно, идемпотентно.
+            PrepareThreadWorkspace(meeting?.ProjectId, SpaceProjectById(meeting?.ProjectId),
+                Path.GetFileNameWithoutExtension(journal));
 
             // Лента оверлея: QA-пузыри из jsonl (одиночный answer — карточка-выжимка).
             var messages = entries.Select(e =>
-                (e.Role, e.Text, ParseJournalTs(e.Ts) as DateTime?,
-                 (IReadOnlyList<string>?)e.ImageIds)).ToList();
+                (e.Role, e.Text, ParseJournalTs(e.Ts), (IReadOnlyList<string>?)e.ImageIds,
+                 (IReadOnlyList<string>?)e.SourceDetails,
+                 (IReadOnlyList<BrainstormBuddy.Telegram.TelegramSpoilerBlock>?)e.Spoilers,
+                 e.ImageLayout, (IReadOnlyList<string>?)e.ImageCaptions)).ToList();
+            _telegramBot?.NotifyThreadEpochChanged();
             var notice = meeting != null
                 ? UiText.Tr("Продолжаем тред «{0}»", "Continuing thread \"{0}\"")
                     .Replace("{0}", meeting.Title)
                 : null;
             try { _overlay?.LoadThreadMessages(messages, notice); }
             catch (Exception ex) { Logger?.Warn($"LoadThread overlay failed: {ex.Message}", "Memory"); }
+            ThreadWork.Viewed(Path.GetFileNameWithoutExtension(journal));
 
             // Контекстная история LLM: те же реплики в _conversationHistory.
             lock (_historyLock)
             {
                 var restored = new List<ChatMessage>(messages.Count);
-                foreach (var (role, text, _, _) in messages)
+                foreach (var (role, text, _, _, _, _, _, _) in messages)
                 {
                     if (string.IsNullOrWhiteSpace(text)) continue;
                     restored.Add(IsQuestionRoleText(role)
@@ -469,33 +527,37 @@ public partial class App
                 }
                 _conversationHistory = restored;
                 TrimHistory(_conversationHistory, Config.Advanced.HistorySize);
-                _tokenLedger?.Reset();
+                _tokenLedger.Reset(MeetingSpendKey);
             }
+            UpdateTokenDisplay();
 
-            // Контекст встречи (_meetingContext) — чистый, как при ResetConversation,
-            // затем реплей завершённых пар вопрос→ответ из журнала треда.
-            _meetingContext?.Reset();
+            if (_meetingContext != null)
             {
+                var pairs = new List<(string Question, string Answer)>();
                 string? pendingQ = null;
-                foreach (var (role, text, _, _) in messages)
+                foreach (var (role, text, _, _, _, _, _, _) in messages)
                 {
                     if (string.IsNullOrWhiteSpace(text)) continue;
                     if (IsQuestionRoleText(role))
                     {
-                        if (pendingQ != null) _meetingContext?.AddPair(pendingQ, "");
+                        if (pendingQ != null) pairs.Add((pendingQ, ""));
                         pendingQ = text;
                     }
                     else if (pendingQ != null)
                     {
-                        _meetingContext?.AddPair(pendingQ, text);
+                        pairs.Add((pendingQ, text));
                         pendingQ = null;
                     }
                     else
                     {
-                        _meetingContext?.AddPair("", text);
+                        pairs.Add(("", text));
                     }
                 }
-                if (pendingQ != null) _meetingContext?.AddPair(pendingQ, "");
+                if (pendingQ != null) pairs.Add((pendingQ, ""));
+                var journalId = Path.GetFileNameWithoutExtension(journal);
+                var context = new BrainstormBuddy.Context.MeetingContextManager(journalId);
+                context.Restore(LoadMeetingContextState(journalId), pairs, MeetingJournal?.BatchSourceDirectory(journalId));
+                _meetingContext = context;
             }
 
             _overlay?.ApplyThreadGoal(ActiveThreadGoalMarkdown);
@@ -542,37 +604,72 @@ public partial class App
         => string.Equals(role, "question", StringComparison.OrdinalIgnoreCase)
            || string.Equals(role, "user", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Сохранение «Цели треда»: на активный MemoryMeeting (создаётся при нехватке).</summary>
-    private async Task SaveThreadGoalAsync(string? goal)
+    /// <summary>Сохранение «Цели треда»: на активный MemoryMeeting (создаётся при нехватке).
+    /// suppressCompletedEcho — путь инструмента thread_set_goal: тот же текст только
+    /// что выполненной цели на том же треде не реанимирует её (гонка «сохранение vs
+    /// выполнение»: вызов мог уйти до GOAL_DONE, а записать после).</summary>
+    private async Task SaveThreadGoalAsync(string? goal, bool suppressCompletedEcho = false, CancellationToken ct = default)
     {
-        var trimmed = goal?.Trim() ?? "";
-        ActiveThreadGoalMarkdown = trimmed.Length > 0 ? trimmed : null;
-        _overlay?.ApplyThreadGoal(ActiveThreadGoalMarkdown);
-
+        var trimmed = ThreadGoalRun.NormalizeGoalText(goal);
         var store = _memoryStore;
-        if (store == null) return;
-        try
+        if (_turnOwner.Value is { Viewed: false } owner)
         {
-            if (_currentMemoryMeetingId == null)
-            {
-                // Треда ещё нет (память включена вне «новой встречи») — создаём.
-                await Dispatcher.InvokeAsync(() => BeginMemoryMeeting(showPreCallBrief: false));
-            }
-            var mid = _currentMemoryMeetingId;
-            if (mid == null) return;
-            await store.UpdateMeetingThreadMetaAsync(mid.Value, null, null,
-                ActiveThreadGoalMarkdown ?? "", null, null).ConfigureAwait(false);
-            Logger?.Info($"Thread goal saved on meeting {mid} ({trimmed.Length} chars)", "Memory");
+            if (store == null || owner.Meeting is not long id) throw new InvalidOperationException("The originating thread has no saved meeting.");
+            await store.UpdateMeetingThreadMetaAsync(id, null, null, trimmed, null, null, ct).ConfigureAwait(false);
+            return;
         }
-        catch (Exception ex) { Logger?.Warn($"Thread goal save failed: {ex.Message}", "Memory"); }
+        // Встреча нужна только для персистентности. Создание — до критической
+        // секции (await внутри lock нельзя); id биндим ПОЗДНО — внутри замка
+        // перечитываем _currentMemoryMeetingId, иначе при смене треда между
+        // await и записью цель уехала бы в чужой тред.
+        if (store != null && trimmed.Length > 0 && _currentMemoryMeetingId == null)
+        {
+            try { await Dispatcher.InvokeAsync(() => BeginMemoryMeeting(showPreCallBrief: false), System.Windows.Threading.DispatcherPriority.Normal, ct); }
+            catch (Exception ex) { Logger?.Warn($"Goal meeting create failed: {ex.Message}", "Memory"); }
+        }
+        string? applied;
+        lock (_goalStateLock)
+        {
+            var mid = _currentMemoryMeetingId;
+            if (trimmed.Length > 0)
+            {
+                if (suppressCompletedEcho
+                    && _completedGoalEcho is { } echo
+                    && echo.MeetingId == mid && echo.Goal == trimmed)
+                {
+                    Logger?.Info("Goal: stale thread_set_goal echo after GOAL_DONE — ignored", "Goal");
+                    return;
+                }
+                _completedGoalEcho = null; // другой текст — эхо-защита прежней цели не нужна
+            }
+            ActiveThreadGoalMarkdown = trimmed.Length > 0 ? trimmed : null;
+            _activeGoalMeetingId = ActiveThreadGoalMarkdown == null ? null : mid;
+            applied = ActiveThreadGoalMarkdown;
+            if (store != null && mid != null)
+            {
+                try
+                {
+                    // Пишем trimmed (фиксированная длина), а не перечитываемое поле —
+                    // параллельный save не подменяет значение между set и persist.
+                    store.UpdateMeetingThreadMetaAsync(mid.Value, null, null,
+                        trimmed, null, null, ct).GetAwaiter().GetResult();
+                    Logger?.Info($"Thread goal saved on meeting {mid} ({trimmed.Length} chars)", "Memory");
+                }
+                catch (Exception ex) { Logger?.Warn($"Thread goal save failed: {ex.Message}", "Memory"); }
+            }
+        }
+        _overlay?.ApplyThreadGoal(applied);
     }
 
     // ════════════════════════ Compact Handoff (сжать тред) ═══════════════════
 
-    /// <summary>
     /// «Сжать в чистый тред»: LLM-выжимка активного треда → старый в архив →
     /// новый чистый тред с seed-выжимкой в том же пространстве → лента оверлея
     /// и контекст LLM заменяются, баннер компактификации скрывается.
+    /// Один прогон за раз: повторный запрос (двойной клик) отклоняется тостом;
+    /// ход виден в оверлее через ApplyThreadCompaction, отменяется
+    /// <see cref="CancelThreadCompaction"/>, при ошибке/отмене индикатор
+    /// и частичное состояние убираются.
     /// </summary>
     private async Task CompactActiveThreadAsync()
     {
@@ -584,6 +681,18 @@ public partial class App
                           "Memory is off — thread compaction unavailable."));
             return;
         }
+        // Двойной клик/повторный вызов — не второй прогон.
+        if (Interlocked.Exchange(ref _compactInFlight, 1) != 0)
+        {
+            _overlay?.FlashStatus(UiText.Tr(
+                "Сжатие треда уже выполняется — отмена кнопкой прогресса.",
+                "Thread compaction already running — cancel via the progress button."));
+            return;
+        }
+        var cts = new CancellationTokenSource();
+        _compactCts = cts;
+        var ct = cts.Token;
+        ReportCompaction(OverlayThreadCompactionStage.Reading, null);
         try
         {
             var mid = _currentMemoryMeetingId;
@@ -596,6 +705,7 @@ public partial class App
                 if (string.IsNullOrEmpty(jp))
                 {
                     Logger?.Info("Compact: no active thread — nothing to compact", "Memory");
+                    ReportCompaction(OverlayThreadCompactionStage.Idle, null);
                     return;
                 }
                 source = new MemoryMeeting
@@ -617,9 +727,12 @@ public partial class App
             var transcript = !string.IsNullOrEmpty(source.JournalPath) && File.Exists(source.JournalPath)
                 ? MeetingJournal?.ReadEntries(source.JournalPath) ?? new List<MeetingJournalLine>()
                 : new List<MeetingJournalLine>();
-
+            ReportCompaction(OverlayThreadCompactionStage.Summarizing, null);
             var result = await ThreadHandoffService.CompactToCleanThreadAsync(
-                store, SummarizeForHandoffAsync, source, transcript).ConfigureAwait(false);
+                store, SummarizeForHandoffAsync, source, transcript, ct,
+                stage => ReportCompaction(stage == ThreadHandoffStage.CreatingThread
+                    ? OverlayThreadCompactionStage.CreatingThread
+                    : OverlayThreadCompactionStage.Summarizing, null)).ConfigureAwait(false);
 
             // Старый тред — в архив (конец треда, без удаления).
             try
@@ -643,15 +756,22 @@ public partial class App
                 catch { }
                 _currentMemoryMeetingId = result.NewMeeting.Id;
             }
-            ActiveThreadGoalMarkdown = string.IsNullOrWhiteSpace(result.NewMeeting.PinnedGoalMarkdown)
-                ? null : result.NewMeeting.PinnedGoalMarkdown;
+            lock (_goalStateLock)
+            {
+                ActiveThreadGoalMarkdown = string.IsNullOrWhiteSpace(result.NewMeeting.PinnedGoalMarkdown)
+                    ? null : result.NewMeeting.PinnedGoalMarkdown;
+                _activeGoalMeetingId = ActiveThreadGoalMarkdown == null ? null : result.NewMeeting.Id;
+                _completedGoalEcho = null;
+            }
 
             // Лента и контекст LLM — только seed-выжимка (чистый старт).
             try
             {
                 _overlay?.LoadThreadMessages(
                     new[] { ("answer", result.SeedAssistantMessage,
-                             (DateTime?)DateTime.Now, (IReadOnlyList<string>?)null) },
+                             (DateTime?)DateTime.Now, (IReadOnlyList<string>?)null, (IReadOnlyList<string>?)null,
+                             (IReadOnlyList<BrainstormBuddy.Telegram.TelegramSpoilerBlock>?)null,
+                             (string?)null, (IReadOnlyList<string>?)null) },
                     UiText.Tr("Тред сжат — контекст перенесён выжимкой",
                               "Thread compacted — context carried over as a summary"));
             }
@@ -660,18 +780,66 @@ public partial class App
             {
                 _conversationHistory = new List<ChatMessage>
                 { ChatMessage.Assistant(result.SeedAssistantMessage) };
-                _tokenLedger?.Reset();
+                _tokenLedger.Reset(MeetingSpendKey);
             }
+            UpdateTokenDisplay();
 
             _overlay?.ApplyThreadGoal(ActiveThreadGoalMarkdown);
             _overlay?.ApplyCompactionHint(0.0, showBanner: false);
+            ReportCompaction(OverlayThreadCompactionStage.Done, null);
             _ = RefreshOverlaySpaceStateAsync();
             Logger?.Info($"Compact handoff: {source.Id} → {result.NewMeeting.Id}", "Memory");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Отмена пользователем: тред не менялся (сервис пишет child только
+            // ПОСЛЕ успешной выжимки) — чистим индикатор и состояние.
+            ReportCompaction(OverlayThreadCompactionStage.Cancelled, null);
+            _overlay?.FlashStatus(UiText.Tr("Сжатие треда отменено.", "Thread compaction cancelled."));
+            Logger?.Info("Compact handoff cancelled by user", "Memory");
         }
         catch (Exception ex)
         {
             Logger?.Error($"Compact handoff failed: {ex.Message}", ex, "Memory");
+            ReportCompaction(OverlayThreadCompactionStage.Failed, ex.Message);
+            _overlay?.FlashStatus(UiText.Tr("Сжатие треда не удалось — тред не изменён.",
+                                            "Thread compaction failed — thread unchanged."));
         }
+        finally
+        {
+            Interlocked.Exchange(ref _compactInFlight, 0);
+            _compactCts = null;
+            cts.Dispose();
+            // Индикатор снимается короткой отсрочкой: стадия Done/Failed/
+            // Cancelled успевает отрисоваться, затем UI возвращается в Idle.
+            _ = ClearCompactionIndicatorSoonAsync();
+        }
+    }
+
+    /// <summary>Отмена текущего сжатия (кнопка отмены прогресс-UI оверлея).</summary>
+    internal void CancelThreadCompaction()
+    {
+        try { _compactCts?.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    private void ReportCompaction(OverlayThreadCompactionStage stage, string? detail)
+    {
+        try { _overlay?.ApplyThreadCompaction(stage, detail); }
+        catch { /* индикатор — best-effort */ }
+    }
+
+    /// <summary>Снять индикатор после финальной стадии: короткая пауза даёт
+    /// пользователю увидеть исход, затем оверлей возвращается в Idle.</summary>
+    private async Task ClearCompactionIndicatorSoonAsync()
+    {
+        try
+        {
+            await Task.Delay(2500).ConfigureAwait(false);
+            if (Volatile.Read(ref _compactInFlight) == 0)
+                ReportCompaction(OverlayThreadCompactionStage.Idle, null);
+        }
+        catch { }
     }
 
     /// <summary>LLM-выжимка для Compact Handoff: общий ApiClient, короткий запрос.</summary>
@@ -751,7 +919,7 @@ public partial class App
             }
             catch { }
 
-            return BuildActiveSpacePromptContext();
+            return BuildActiveSpacePromptContext(includeThread: ThreadFactReadEnabled);
         }
         catch (OperationCanceledException) { return ""; }
         catch (Exception ex)
@@ -761,10 +929,11 @@ public partial class App
         }
     }
 
-    private string BuildActiveSpacePromptContext()
+    private string BuildActiveSpacePromptContext(bool includeThread = true, bool bound = false)
     {
-        var space = ActiveSpaceProject();
-        var activeMeeting = _currentMemoryMeetingId is { } mid
+        var space = bound ? SpaceProjectById(BoundProjectId) : ActiveSpaceProject();
+        var meetingId = bound ? BoundMemoryMeetingId : _currentMemoryMeetingId;
+        var activeMeeting = includeThread && meetingId is { } mid
             ? _memoryStore?.GetMeeting(mid) : null;
         var sb = new StringBuilder(1024);
         sb.Append("<active_memory_scope>\nСфера текущего треда: ")
@@ -834,6 +1003,8 @@ public partial class App
 
     // ══════════════════ Состояние оверлея (чип/меню/треды) ═══════════════════
 
+    private int _spaceUiRefreshVersion;
+
     /// <summary>Собирает OverlaySpaceUiState и применяет к оверлею (UI-safe).</summary>
     internal async Task RefreshOverlaySpaceStateAsync()
     {
@@ -841,6 +1012,7 @@ public partial class App
         {
             var overlay = _overlay;
             if (overlay == null) return;
+            var refreshVersion = Interlocked.Increment(ref _spaceUiRefreshVersion);
             var store = _memoryStore;
             var spaces = new List<OverlaySpaceItem>();
             var threads = new List<OverlayThreadItem>();
@@ -868,6 +1040,13 @@ public partial class App
                 }
                 catch { }
             }
+
+            // Титулы тредов — ТОЛЬКО по видимой выборке (≤10): мелкий sidecar-рид
+            // через PeekInfoForTitle + кеш; полного парсинга всех журналов на
+            // каждый refresh нет. Кеш сбрасывает TitleWritten (переименование).
+            var titleInfos = new MeetingInfo?[spaceThreads.Count];
+            for (var i = 0; i < spaceThreads.Count; i++)
+                titleInfos[i] = ThreadJournalInfo(spaceThreads[i]);
 
             // threadCounts: только реальные project_id — «Общий чат» отдельно
             // (Dictionary<K,V> не держит null-ключ).
@@ -901,22 +1080,29 @@ public partial class App
             // уже отобраны ListVisibleSpaceThreadsAsync (журнальная проверка
             // до лимита — ghost'ы не вытесняют валидные).
             var currentMid = _currentMemoryMeetingId;
+            var ti = 0;
             foreach (var m in spaceThreads)
             {
                 threads.Add(new OverlayThreadItem(
                     m.Id,
                     Path.GetFileNameWithoutExtension(m.JournalPath),
-                    m.Title,
+                    MeetingTranscriptStore.ResolveThreadDisplayTitle(m, titleInfos[ti++]),
                     ThreadSubtitle(m),
                     m.ProjectId,
                     IsActive: m.Id == currentMid,
-                    IsArchived: m.EndedAtUtc != null));
+                    IsArchived: m.EndedAtUtc != null,
+                    WorkStatus: ThreadWork.Status(Path.GetFileNameWithoutExtension(m.JournalPath))));
             }
-
             var state = new OverlaySpaceUiState(
                 ActiveSpaceProjectId, activeName, IsSpacePinned, activeIsolated,
                 spaces, threads);
-            overlay.ApplySpaceState(state);
+            void ApplyLatest()
+            {
+                if (refreshVersion == Volatile.Read(ref _spaceUiRefreshVersion) && ReferenceEquals(overlay, _overlay))
+                    overlay.ApplySpaceState(state);
+            }
+            if (Dispatcher.CheckAccess()) ApplyLatest();
+            else await Dispatcher.InvokeAsync(ApplyLatest);
         }
         catch (Exception ex)
         {
@@ -935,7 +1121,33 @@ public partial class App
         if (m.EndedAtUtc != null) when += " · " + UiText.Tr("архив", "archived");
         return when;
     }
+    /// <summary>Sidecar-инфо треда для титула меню — кеш по имени журнала;
+    /// читает только .meta.json (+ короткий fallback первой строки внутри
+    /// PeekInfoForTitle). Полного парсинга журналов на refresh нет.</summary>
+    private MeetingInfo? ThreadJournalInfo(MemoryMeeting m)
+    {
+        var key = Path.GetFileName(m.JournalPath ?? "");
+        if (key.Length == 0) return null;
+        if (_threadTitleCache.TryGetValue(key, out var cached)) return cached;
+        MeetingInfo? info = null;
+        try { info = MeetingJournal?.PeekInfoForTitle(m); } catch { }
+        if (_threadTitleCache.Count > 512) _threadTitleCache.Clear();
+        _threadTitleCache[key] = info;
+        return info;
+    }
 
+    /// <summary>Sidecar-переименование/автотитул: сброс кеша титулов и пересборка
+    /// состояния — меню тредов показывает свежее имя без рестарта/переоткрытия.</summary>
+    private void OnJournalTitleWritten(string meetingId)
+    {
+        _threadTitleCache.Clear();
+        _ = RefreshOverlaySpaceStateAsync();
+    }
+
+    /// <summary>Кнопка отмены прогресса сжатия в оверлее.</summary>
+    private void OnThreadCompactionCancelRequested() => CancelThreadCompaction();
+
+    /// <summary>Карточка «Похоже на отдельный проект» — мягко, раз в сессии на тему.</summary>
     /// <summary>Карточка «Похоже на отдельный проект» — мягко, раз в сессии на тему.</summary>
     private async Task MaybeShowProjectSuggestionAsync()
     {
@@ -1015,14 +1227,18 @@ public partial class App
                 spaces.Add(new TelegramSpaceChoice(null, UiText.Tr("Общий чат", "General chat"), "general",
                     IsIsolated: false,
                     ThreadCount: generalThreadCount,
-                    IsActive: active == null));
+                    IsActive: active == null,
+                    WorkspacePath: SpaceWorkspaceResolver.GlobalWorkspacePath(_app.AppDataDir)));
                 foreach (var p in projects
                              .OrderByDescending(p => p.IsLifeArea).ThenBy(p => p.Name))
                 {
-                    spaces.Add(new TelegramSpaceChoice(p.Id, p.Name,
+                    spaces.Add(new TelegramSpaceChoice(p.Id,
+                        SystemLifeAreas.DisplayName(p.Name, p.IsSystemArea),
                         p.IsLifeArea ? "life_area" : "project", p.IsIsolated,
                         counts.TryGetValue(p.Id, out var c) ? c : 0,
-                        active == p.Id));
+                        active == p.Id,
+                        WorkspacePath: SpaceWorkspaceResolver.EffectiveWorkspacePath(
+                            _app.AppDataDir, p, projects)));
                 }
             }
             catch (Exception ex)
@@ -1045,17 +1261,33 @@ public partial class App
                 try
                 {
                     if (pid.HasValue)
-                        name = store.ListProjects(includeArchived: true)
-                                   .FirstOrDefault(p => p.Id == pid.Value)?.Name ?? name;
+                    {
+                        var activeProject = store.ListProjects(includeArchived: true)
+                                   .FirstOrDefault(p => p.Id == pid.Value);
+                        if (activeProject != null)
+                            name = SystemLifeAreas.DisplayName(activeProject.Name, activeProject.IsSystemArea);
+                    }
                     var mid = _app._currentMemoryMeetingId;
                     if (mid.HasValue)
-                        threadTitle = store.GetMeeting(mid.Value)?.Title;
+                    {
+                        var m = store.GetMeeting(mid.Value);
+                        if (m != null)
+                            threadTitle = MeetingTranscriptStore.ResolveThreadDisplayTitle(
+                                m, _app.ThreadJournalInfo(m));
+                    }
                 }
                 catch { /* статус — best-effort */ }
             }
+            var statusProject = _app.SpaceProjectById(pid);
+            var statusWorkspace = statusProject == null
+                ? SpaceWorkspaceResolver.GlobalWorkspacePath(_app.AppDataDir)
+                : SpaceWorkspaceResolver.EffectiveWorkspacePath(
+                    _app.AppDataDir, statusProject, store?.ListProjects());
             return Task.FromResult(new TelegramActiveSpaceStatus(
                 pid, name, _app.IsSpacePinned ? "pinned" : "auto",
-                threadTitle, _app.ActiveThreadGoalMarkdown));
+                threadTitle, _app.ActiveThreadGoalMarkdown,
+                WorkspacePath: statusWorkspace,
+                ThreadWorkspacePath: _app.WorkspaceForThread(statusProject, _app.BoundJournalId)));
         }
 
         /// <inheritdoc/>
@@ -1141,20 +1373,17 @@ public partial class App
         private TelegramThreadSummary ToSummary(MemoryMeeting m)
         {
             var spaceName = UiText.Tr("Общий чат", "General chat");
-            var store = _app._memoryStore;
-            if (m.ProjectId.HasValue && store != null)
-            {
-                try
-                {
-                    spaceName = store.ListProjects(includeArchived: true)
-                        .FirstOrDefault(p => p.Id == m.ProjectId.Value)?.Name ?? spaceName;
-                }
-                catch { }
-            }
+            var project = _app.SpaceProjectById(m.ProjectId);
+            if (project != null)
+                spaceName = SystemLifeAreas.DisplayName(project.Name, project.IsSystemArea);
             var preview = m.Summary?.Trim() ?? "";
             if (preview.Length > 200) preview = preview[..200] + "…";
-            return new TelegramThreadSummary(m.Id, m.Title, m.ProjectId,
-                spaceName, m.StartedAtUtc, preview);
+            var journalId = Path.GetFileNameWithoutExtension(m.JournalPath ?? "");
+            return new TelegramThreadSummary(m.Id,
+                MeetingTranscriptStore.ResolveThreadDisplayTitle(m, _app.ThreadJournalInfo(m)),
+                m.ProjectId, spaceName, m.StartedAtUtc, preview,
+                WorkspacePath: _app.WorkspaceForThread(project,
+                    journalId.Length > 0 ? journalId : null));
         }
     }
 

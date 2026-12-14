@@ -18,6 +18,9 @@ public sealed class ConfigBuddyToolPolicyProvider : IBuddyToolPolicyProvider, IB
         _getConfig = getConfig ?? throw new ArgumentNullException(nameof(getConfig));
     }
 
+    public bool AllowExternalDataShortcuts => _getConfig()?.AllowExternalDataShortcuts == true;
+    public bool AllowAllMainChatTools => _getConfig()?.AllowAllMainChatTools == true;
+
     /// <summary>Стабильная строка-«версия» текущего снимка политик (для ResumeToken).</summary>
     public string PolicyVersion
     {
@@ -27,7 +30,7 @@ public sealed class ConfigBuddyToolPolicyProvider : IBuddyToolPolicyProvider, IB
             if (cfg == null) return "none";
             var g = string.Join(",", cfg.GroupOverrides.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}={kv.Value}"));
             var t = string.Join(",", cfg.ToolOverrides.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}={kv.Value}"));
-            return $"{cfg.VoicePolicy}|{cfg.MainLlmPolicy}|{cfg.MemoryToolsPolicy}|g:{g}|t:{t}";
+            return $"{cfg.VoicePolicy}|{cfg.MainLlmPolicy}|{cfg.MemoryToolsPolicy}|g:{g}|t:{t}|external:{cfg.AllowExternalDataShortcuts}|chat:{cfg.AllowAllMainChatTools}";
         }
     }
 
@@ -52,7 +55,11 @@ public sealed class ConfigBuddyToolPolicyProvider : IBuddyToolPolicyProvider, IB
             return winner with { SourceKey = $"delegation:{winner.SourceKey ?? winner.Source.ToString()}" };
         }
 
-        return ExplainForActor(cfg, origin.Actor, tool);
+        var rule = ExplainForActor(cfg, origin.Actor, tool);
+        return cfg.AllowAllMainChatTools && origin is { Actor: BuddyToolActor.MainLlm, IsInteractiveMainChat: true } &&
+            rule.Decision == BuddyPolicyDecision.Ask
+            ? new(BuddyPolicyDecision.Allow, BuddyPolicyMode.AllowAll, BuddyPolicySource.MainChatConsent)
+            : rule;
     }
 
     private static BuddyPolicyExplanation ExplainForActor(

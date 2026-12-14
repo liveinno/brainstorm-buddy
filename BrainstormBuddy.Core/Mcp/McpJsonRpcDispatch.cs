@@ -69,7 +69,7 @@ public sealed class McpJsonRpcDispatch
         string line, McpResolvedConnection? preResolved, CancellationToken ct)
     {
         JsonDocument doc;
-        try { doc = JsonDocument.Parse(line); }
+        try { doc = ParseRequest(line); }
         catch (JsonException)
         {
             return SerializeError(default, McpRpcError.ParseError, "parse error");
@@ -343,11 +343,21 @@ public sealed class McpJsonRpcDispatch
     internal static JsonElement GetId(JsonElement root)
         => root.TryGetProperty("id", out var el) ? el.Clone() : default;
 
+    private static JsonDocument ParseRequest(string line)
+    {
+        using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Mcp, (long)line.Length * sizeof(char));
+        return JsonDocument.Parse(line);
+    }
+
     internal static JsonElement ToJson<T>(T value)
-        => JsonSerializer.SerializeToElement(value, JsonOpts);
+    {
+        using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Mcp);
+        return JsonSerializer.SerializeToElement(value, JsonOpts);
+    }
 
     internal static string SerializeResult(JsonElement id, JsonElement result)
     {
+        using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Mcp);
         using var w = new JsonStringWriter();
         w.Writer.WriteStartObject();
         w.Writer.WriteString("jsonrpc", "2.0");
@@ -362,6 +372,7 @@ public sealed class McpJsonRpcDispatch
 
     internal static string SerializeError(JsonElement id, int code, string message, string? requestId = null)
     {
+        using var work = BuddyModuleMeter.Measure(BuddyWorkModule.Mcp);
         using var w = new JsonStringWriter();
         w.Writer.WriteStartObject();
         w.Writer.WriteString("jsonrpc", "2.0");

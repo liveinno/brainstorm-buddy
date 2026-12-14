@@ -380,7 +380,8 @@ public sealed class MeetingSearchIndex : IDisposable
     // ---------------- поиск ----------------
 
     /// <summary>FTS5-кандидаты по MATCH-выражению; сортировка bm25, лимит сверху.</summary>
-    public List<Doc> SearchFts(string matchQuery, int limit, string? excludeMeetingId)
+    public List<Doc> SearchFts(string matchQuery, int limit, string? excludeMeetingId,
+        IReadOnlySet<string>? allowed = null)
     {
         var list = new List<Doc>();
         lock (_gate)
@@ -394,11 +395,13 @@ public sealed class MeetingSearchIndex : IDisposable
                 JOIN mtg_state s ON s.meeting_id = d.meeting_id
                 WHERE mtg_fts MATCH $q
                 {(excludeMeetingId != null ? "AND d.meeting_id <> $ex" : "")}
+                {(allowed != null ? "AND d.meeting_id IN (SELECT value FROM json_each($allowed))" : "")}
                 ORDER BY bm25(mtg_fts) LIMIT $lim;
                 """;
             cmd.Parameters.AddWithValue("$q", matchQuery);
             cmd.Parameters.AddWithValue("$lim", limit);
             if (excludeMeetingId != null) cmd.Parameters.AddWithValue("$ex", excludeMeetingId);
+            if (allowed != null) cmd.Parameters.AddWithValue("$allowed", System.Text.Json.JsonSerializer.Serialize(allowed));
             using var r = cmd.ExecuteReader();
             while (r.Read()) list.Add(ReadDoc(r));
         }

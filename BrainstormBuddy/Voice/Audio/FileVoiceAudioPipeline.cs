@@ -11,8 +11,8 @@ namespace BrainstormBuddy.Voice.Audio;
 /// Тестовый <see cref="IVoiceAudioPipeline"/>: вместо микрофона читает WAV-файл,
 /// приводит его к PCM16 mono 24000 Гц и выдаёт кадры по 20 мс в реальном темпе
 /// через <see cref="InputFrameReady"/> (источник <see cref="VoiceAudioSource.Microphone"/>).
-/// Железо захвата/воспроизведения не трогается — после конца файла идёт тишина,
-/// как у молчащего микрофона. Включается только env <see cref="WavPathEnvVar"/>;
+/// Железо не используется: после конца файла вход отдаёт тишину, а выход
+/// воспроизводит только длительность полученного PCM по монотонным часам. Включается только env <see cref="WavPathEnvVar"/>;
 /// в проде без переменной фабрика собирает обычный
 /// <see cref="WasapiVoiceAudioPipeline"/>. Путь проверяется на старте:
 /// отсутствующий/битый файл — явное исключение, а не тихая сессия.
@@ -41,6 +41,12 @@ public sealed class FileVoiceAudioPipeline : IVoiceAudioPipeline
     private volatile bool _micMuted;
     private volatile VoiceInputListenMode _listenMode = VoiceInputListenMode.MicOnly;
     private volatile float _inputLevel;
+    private int _outputEpoch;
+    private long _outputTimestamp;
+    private double _outputQueuedMs;
+    private double _outputPlayedMs;
+    private double _outputBurstStartMs;
+    private float _outputLevel;
 
     public FileVoiceAudioPipeline(VoiceConfig voiceConfig, LoggingService logger, string wavPath)
     {
@@ -84,12 +90,39 @@ public sealed class FileVoiceAudioPipeline : IVoiceAudioPipeline
     /// <summary>Уровень последнего отданного кадра (0..1); в хвосте тишины — 0.</summary>
     public float CurrentInputLevel => _inputLevel;
 
-    /// <summary>Выходного тракта нет — ответ Omni в динамики не уходит (тестовый контур).</summary>
-    public float CurrentOutputLevel => 0f;
+    public float CurrentOutputLevel
+    {
+        get { lock (_sync) { AdvanceOutput(Stopwatch.GetTimestamp()); return _outputLevel; } }
+    }
 
-    public bool IsOutputPlaying => false;
+    public bool IsOutputPlaying
+    {
+        get { lock (_sync) { AdvanceOutput(Stopwatch.GetTimestamp()); return _outputPlayedMs < _outputQueuedMs; } }
+    }
 
-    public int CurrentResponsePlayedMs => 0;
+    public int CurrentResponsePlayedMs
+    {
+        get
+        {
+            lock (_sync)
+            {
+                AdvanceOutput(Stopwatch.GetTimestamp());
+                return (int)Math.Min(int.MaxValue, _outputPlayedMs - _outputBurstStartMs);
+            }
+        }
+    }
+
+    public VoicePlaybackClock OutputPlaybackClock
+    {
+        get
+        {
+            lock (_sync)
+            {
+                AdvanceOutput(Stopwatch.GetTimestamp());
+                return new(_outputEpoch, _outputPlayedMs, _outputQueuedMs, IsAvailable: _started);
+            }
+        }
+    }
 
     public event Action<ReadOnlyMemory<byte>, int, VoiceAudioSource>? InputFrameReady;
 
@@ -128,8 +161,9 @@ public sealed class FileVoiceAudioPipeline : IVoiceAudioPipeline
 
             var cts = new CancellationTokenSource();
             _feedCts = cts;
-            _feedTask = Task.Run(() => FeedLoopAsync(_pcm16, cts.Token));
+            ResetOutput(Stopwatch.GetTimestamp());
             _started = true;
+            _feedTask = Task.Run(() => FeedLoopAsync(_pcm16, cts.Token));
             _logger.Info(
                 $"[FileVoicePipeline] started: '{_wavPath}' {_pcm16.Length / 2.0 / OutputSampleRateHz:F1}s → {FrameMs}ms frames @{OutputSampleRateHz}Hz",
                 "Voice");
@@ -147,6 +181,7 @@ public sealed class FileVoiceAudioPipeline : IVoiceAudioPipeline
             _feedCts = null;
             _feedTask = null;
             _started = false;
+            ResetOutput(Stopwatch.GetTimestamp());
         }
 
         if (cts == null && feed == null) return;
@@ -170,13 +205,49 @@ public sealed class FileVoiceAudioPipeline : IVoiceAudioPipeline
         _inputLevel = 0f;
     }
 
-    /// <summary>Динамиков нет: аудио-ответ сервера принимаем и отбрасываем.</summary>
+    /// <summary>Queues playback duration without storing PCM or opening an audio device.</summary>
     public void EnqueueOutputPcm16(ReadOnlySpan<byte> pcm16Mono, int sampleRateHz)
     {
+        if (sampleRateHz <= 0) return;
+        var samples = VoicePcmResampler.GetOutputSampleCount(pcm16Mono.Length / 2, sampleRateHz, OutputSampleRateHz);
+        if (samples <= 0) return;
+        lock (_sync)
+        {
+            if (!_started || _disposed) return;
+            var now = Stopwatch.GetTimestamp();
+            AdvanceOutput(now);
+            var durationMs = samples * 1000.0 / OutputSampleRateHz;
+            if (_outputQueuedMs - _outputPlayedMs + durationMs > 120_000)
+                ResetOutput(now);
+            if (_outputPlayedMs >= _outputQueuedMs)
+                _outputBurstStartMs = _outputQueuedMs;
+            _outputQueuedMs += durationMs;
+            _outputLevel = VoicePcmResampler.RmsPcm16(pcm16Mono);
+        }
     }
 
-    /// <summary>Выходной буфер пуст — чистить нечего, задержка 0.</summary>
-    public double ClearOutputImmediate() => 0.0;
+    public double ClearOutputImmediate()
+    {
+        var started = Stopwatch.GetTimestamp();
+        lock (_sync) ResetOutput(Stopwatch.GetTimestamp());
+        return Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+    }
+
+    private void AdvanceOutput(long now)
+    {
+        if (_outputPlayedMs < _outputQueuedMs)
+            _outputPlayedMs = Math.Min(_outputQueuedMs, _outputPlayedMs + Stopwatch.GetElapsedTime(_outputTimestamp, now).TotalMilliseconds);
+        _outputTimestamp = now;
+        if (_outputPlayedMs >= _outputQueuedMs) _outputLevel = 0;
+    }
+
+    private void ResetOutput(long now)
+    {
+        _outputEpoch++;
+        _outputTimestamp = now;
+        _outputQueuedMs = _outputPlayedMs = _outputBurstStartMs = 0;
+        _outputLevel = 0;
+    }
 
     public void Dispose()
     {

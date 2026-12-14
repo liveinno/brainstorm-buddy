@@ -460,12 +460,15 @@ internal sealed class OpenAiRealtimeProtocol : IVoiceSessionProtocol
     public IReadOnlyList<string> BuildInterruptMessages(string reason, int playedAudioMs)
     {
         var list = new List<string>(2);
+        var captionResponseId = _activeResponseId ?? _activeOutputItemResponseId;
         if (_activeResponseId != null)
         {
             list.Add(new JsonObject { ["type"] = "response.cancel" }.ToJsonString());
             _deadResponseIds.TryAdd(_activeResponseId, 0);
         }
         var itemId = _activeOutputItemId;
+        if (captionResponseId != null || itemId != null)
+            _ctx.EmitCaptionBoundary?.Invoke(new(captionResponseId, ItemId: captionResponseId == null ? itemId : null, Cancelled: true));
         if (!string.IsNullOrEmpty(itemId))
         {
             // audio_end_ms — «что реально доиграло у пользователя», но сервер
@@ -661,6 +664,8 @@ internal sealed class OpenAiRealtimeProtocol : IVoiceSessionProtocol
                 _queuedFollowUpHint = null;
                 _lastSentFollowUpHint = null;
                 _createOutstanding = false;
+                _ctx.EmitCaptionBoundary?.Invoke(new(_activeResponseId ?? _activeOutputItemResponseId,
+                    ItemId: _activeResponseId == null ? _activeOutputItemId : null, Cancelled: true));
                 _ctx.EmitRemoteInterrupted();
                 _ctx.SetState(VoiceTransportState.Listening);
                 break;
@@ -770,6 +775,7 @@ internal sealed class OpenAiRealtimeProtocol : IVoiceSessionProtocol
                     var endMs = TryInt(root, "audio_end_ms");
                     var limitBytes = (long)Math.Max(0, endMs) * (long)(TargetInputSampleRateHz * 2.0 / 1000.0);
                     _itemAudioBytes[truncatedItemId] = limitBytes;
+                    _ctx.EmitCaptionBoundary?.Invoke(new(null, ItemId: truncatedItemId, Cancelled: true));
                 }
                 _ctx.EmitDiagnostic(new VoiceDiagnosticEvent(VoiceDiagnosticSeverity.Debug, "session",
                     $"Server truncated audio item {truncatedItemId ?? "?"} at {TryInt(root, "audio_end_ms")} ms"));
@@ -855,7 +861,7 @@ internal sealed class OpenAiRealtimeProtocol : IVoiceSessionProtocol
     {
         // Поздние субтитры уже отменённого/завершённого response дропаем вместе
         // с его аудио — «зомби-текст» остановленной фразы в подписи не нужен.
-        var transcriptResponseId = TryString(root, "response_id");
+        var transcriptResponseId = TryString(root, "response_id") ?? _activeResponseId;
         if (transcriptResponseId != null && _deadResponseIds.ContainsKey(transcriptResponseId)) return;
         var text = (isDelta
                 ? TryString(root, "delta") ?? TryString(root, "transcript")
@@ -863,7 +869,13 @@ internal sealed class OpenAiRealtimeProtocol : IVoiceSessionProtocol
             ?? "";
         if (text.Length == 0) return;
         var itemId = TryString(root, "item_id");
-        var evt = new VoiceTranscriptEvent(VoiceTurnRole.Assistant, text, !isDelta, TurnId: itemId);
+        var captionItemId = itemId ?? _activeOutputItemId;
+        var evt = new VoiceTranscriptEvent(VoiceTurnRole.Assistant, text, !isDelta, TurnId: itemId)
+        {
+            // Keep the existing subtitle/journal TurnId; the PCM metadata can also match a fallback item ID.
+            AudioTranscript = new(transcriptResponseId ?? _activeOutputItemResponseId, TryString(root, "event_id"),
+                IsSnapshot: !isDelta || !root.TryGetProperty("delta", out _), ItemId: captionItemId),
+        };
         if (isDelta) _ctx.EmitTranscriptDelta(evt);
         else _ctx.EmitTranscriptCompleted(evt);
     }
@@ -921,7 +933,11 @@ internal sealed class OpenAiRealtimeProtocol : IVoiceSessionProtocol
             24000,
             VoicePcm16.ComputeRms(pcm),
             responseId ?? _activeResponseId,
-            TryString(root, "item_id"));
+            deltaItemId)
+        {
+            CaptionResponseId = responseId ?? _activeOutputItemResponseId ?? _activeResponseId,
+            CaptionItemId = audioItemId,
+        };
         _ctx.EmitAudio(chunk);
     }
 
@@ -998,6 +1014,12 @@ internal sealed class OpenAiRealtimeProtocol : IVoiceSessionProtocol
         // эмитим: репорт был бы привязан ко времени НОВОГО ответа и пугал бы
         // учёт. Реплей/дубликат done по тому же response тоже пропускаем —
         // иначе usage задваивается.
+        var cancelled = TryString(root, "type") == "response.cancelled"
+            || (response.ValueKind == JsonValueKind.Object && TryString(response, "status") is ("cancelled" or "failed"));
+        if (doneId != null || _activeResponseId != null || _activeOutputItemId != null || cancelled)
+            _ctx.EmitCaptionBoundary?.Invoke(new(doneId ?? _activeResponseId ?? _activeOutputItemResponseId,
+                ItemId: doneId == null && _activeResponseId == null ? _activeOutputItemId : null, Cancelled: cancelled));
+
         var doneTargetsActive = doneId == null
             || _activeResponseId == null
             || _activeResponseId == doneId
@@ -1008,7 +1030,6 @@ internal sealed class OpenAiRealtimeProtocol : IVoiceSessionProtocol
 
         if (hasUsage)
             EmitUsage(usage);
-
         // НЕ переустанавливаем _activeResponseId из done.id: терминальное
         // событие всегда несёт id и воскрешало бы «активный» response после
         // нашего же cancel — а cancel по нему вернёт response_cancel_not_active.

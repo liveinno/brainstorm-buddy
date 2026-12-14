@@ -47,6 +47,7 @@ public sealed class BuddyToolCatalog : IBuddyToolCatalog
         ArgumentNullException.ThrowIfNull(scope);
         lock (_gate)
             return _tools.Where(t => scope.Allows(t.Descriptor.Group)
+                && (t is not IBuddyActorTool specific || specific.Actor == actor)
                 // Выключенные переключаемые инструменты не объявляются модели
                 // и не попадают в capability-промпт (BB-082 desktop-control).
                 && (t is not IBuddySwitchableTool sw || sw.IsEnabledNow)).ToArray();

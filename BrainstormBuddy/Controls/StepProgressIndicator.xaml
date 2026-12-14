@@ -4,56 +4,38 @@
              IsHitTestVisible="False"
              SnapsToDevicePixels="True">
     <UserControl.Resources>
-        <!-- Анимации живут только пока контрол виден (управление — IsVisibleChanged
-             в коде). Allocations на тик нет: патементные значения анимируются
-             WPF'ом, сегменты перекрашиваются один раз при смене шага. -->
+        <!-- Точки анимируются только пока контрол виден. -->
         <Storyboard x:Key="PulseStoryboard">
-            <!-- Орб: дыхание размером + прозрачностью. -->
-            <DoubleAnimation Storyboard.TargetName="OrbScale" Storyboard.TargetProperty="ScaleX"
-                             From="1" To="1.45" Duration="0:0:0.55" AutoReverse="True" RepeatBehavior="Forever"/>
-            <DoubleAnimation Storyboard.TargetName="OrbScale" Storyboard.TargetProperty="ScaleY"
-                             From="1" To="1.45" Duration="0:0:0.55" AutoReverse="True" RepeatBehavior="Forever"/>
-            <DoubleAnimation Storyboard.TargetName="Orb" Storyboard.TargetProperty="Opacity"
-                             From="0.55" To="1" Duration="0:0:0.55" AutoReverse="True" RepeatBehavior="Forever"/>
-            <!-- Пульсация метки вместо OpacityMask-shimmer: маска на вечной
-                 анимации заставляла WPF пересчитывать композицию каждый кадр —
-                 на прозрачном окне оверлея это давало софт-рендер и фризы (BB-083). -->
-            <DoubleAnimation Storyboard.TargetName="StageLabel" Storyboard.TargetProperty="Opacity"
-                             From="0.55" To="1" Duration="0:0:0.9" AutoReverse="True" RepeatBehavior="Forever"/>
-            <!-- Три «дышащие» точки со стaggered-фазой. -->
-            <DoubleAnimation Storyboard.TargetName="Dot1" Storyboard.TargetProperty="Opacity"
-                             From="0.25" To="1" Duration="0:0:1.2" AutoReverse="True" RepeatBehavior="Forever"/>
-            <DoubleAnimation Storyboard.TargetName="Dot2" Storyboard.TargetProperty="Opacity"
-                             From="0.25" To="1" Duration="0:0:1.2" BeginTime="0:0:0.2"
-                             AutoReverse="True" RepeatBehavior="Forever"/>
-            <DoubleAnimation Storyboard.TargetName="Dot3" Storyboard.TargetProperty="Opacity"
-                             From="0.25" To="1" Duration="0:0:1.2" BeginTime="0:0:0.4"
-                             AutoReverse="True" RepeatBehavior="Forever"/>
+            <DoubleAnimation Storyboard.TargetName="Wave1" Storyboard.TargetProperty="Y" From="1.5" To="-2.5" Duration="0:0:0.6" AutoReverse="True" RepeatBehavior="Forever" AccelerationRatio="0.48" DecelerationRatio="0.48"/>
+            <DoubleAnimation Storyboard.TargetName="Wave2" Storyboard.TargetProperty="Y" From="1.5" To="-2.5" BeginTime="0:0:0.14" Duration="0:0:0.6" AutoReverse="True" RepeatBehavior="Forever" AccelerationRatio="0.48" DecelerationRatio="0.48"/>
+            <DoubleAnimation Storyboard.TargetName="Wave3" Storyboard.TargetProperty="Y" From="1.5" To="-2.5" BeginTime="0:0:0.28" Duration="0:0:0.6" AutoReverse="True" RepeatBehavior="Forever" AccelerationRatio="0.48" DecelerationRatio="0.48"/>
         </Storyboard>
     </UserControl.Resources>
     <StackPanel VerticalAlignment="Center">
-        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-            <Ellipse x:Name="Orb" Width="7" Height="7" VerticalAlignment="Center"
-                     Fill="{DynamicResource AccentBrush}" RenderTransformOrigin="0.5,0.5">
-                <Ellipse.RenderTransform>
-                    <ScaleTransform x:Name="OrbScale" ScaleX="1" ScaleY="1"/>
-                </Ellipse.RenderTransform>
-            </Ellipse>
-            <TextBlock x:Name="StageLabel" Margin="7,0,0,0" VerticalAlignment="Center"
-                       Foreground="{DynamicResource TextBrightBrush}" FontWeight="Medium"
-                       TextTrimming="CharacterEllipsis" MaxWidth="280">
-            </TextBlock>
-            <StackPanel x:Name="DotsPanel" Orientation="Horizontal" Margin="6,0,0,0" VerticalAlignment="Center">
-                <Ellipse x:Name="Dot1" Width="3" Height="3" Margin="0,0,3,0" Fill="{DynamicResource AccentSoftBrush}"/>
-                <Ellipse x:Name="Dot2" Width="3" Height="3" Margin="0,0,3,0" Fill="{DynamicResource AccentSoftBrush}"/>
-                <Ellipse x:Name="Dot3" Width="3" Height="3" Margin="0,0,3,0" Fill="{DynamicResource AccentSoftBrush}"/>
-            </StackPanel>
-            <TextBlock x:Name="StepCounter" Margin="9,0,0,0" VerticalAlignment="Center"
+        <!-- Счётчик и точки измеряются первыми; длинная фаза обрезается по остатку ширины. -->
+        <DockPanel Height="20" HorizontalAlignment="Center">
+            <Ellipse DockPanel.Dock="Left" Width="6" Height="6" VerticalAlignment="Center"
+                     Fill="{DynamicResource AccentBrush}"/>
+            <TextBlock x:Name="RateLabel" DockPanel.Dock="Right" Visibility="Collapsed"
+                       Margin="10,0,0,0" VerticalAlignment="Center"
+                       Foreground="{DynamicResource TextMutedBrush}"
+                       FontFamily="{DynamicResource MonoFont}" FontSize="11"/>
+            <TextBlock x:Name="StepCounter" DockPanel.Dock="Right" Visibility="Collapsed"
+                       Margin="9,0,0,0" VerticalAlignment="Center"
                        Foreground="{DynamicResource AccentSoftBrush}"
                        FontFamily="{DynamicResource MonoFont}" FontWeight="Medium"/>
-        </StackPanel>
-        <!-- Сегментный прогресс N/Total: строится кодом по Total, заполнение
-             плавное (opacity-анимация нового деления при смене шага). -->
-        <StackPanel x:Name="SegmentsPanel" Orientation="Horizontal" Margin="0,6,0,0"/>
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="6,0,0,0" VerticalAlignment="Center">
+                <Ellipse Width="3.5" Height="3.5" Margin="0,0,3,0" Fill="{DynamicResource AccentBrush}"><Ellipse.RenderTransform><TranslateTransform x:Name="Wave1"/></Ellipse.RenderTransform></Ellipse>
+                <Ellipse Width="3.5" Height="3.5" Margin="0,0,3,0" Fill="{DynamicResource AccentBrush}"><Ellipse.RenderTransform><TranslateTransform x:Name="Wave2"/></Ellipse.RenderTransform></Ellipse>
+                <Ellipse Width="3.5" Height="3.5" Margin="0,0,3,0" Fill="{DynamicResource AccentBrush}"><Ellipse.RenderTransform><TranslateTransform x:Name="Wave3"/></Ellipse.RenderTransform></Ellipse>
+            </StackPanel>
+            <TextBlock x:Name="StageLabel" Margin="7,0,0,0" VerticalAlignment="Center"
+                       Foreground="{DynamicResource TextBrightBrush}" FontWeight="Medium"
+                       TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
+        </DockPanel>
+        <Viewbox x:Name="SegmentsBar" Visibility="Collapsed" HorizontalAlignment="Center"
+                 StretchDirection="DownOnly" Margin="0,4,0,0">
+            <StackPanel x:Name="SegmentsPanel" Orientation="Horizontal"/>
+        </Viewbox>
     </StackPanel>
 </UserControl>
