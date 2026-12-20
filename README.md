@@ -42,6 +42,9 @@ BrainstormBuddy работает в реальном времени и оста�
 [![Watch Demo](https://img.shields.io/badge/▶_Watch_Demo-Browser_Control-blue?style=for-the-badge)](https://github.com/liveinno/brainstorm-buddy/releases/download/v2.77.7/buddy-browser-control.mp4)
 
 [Watch full video](https://github.com/liveinno/brainstorm-buddy/releases/download/v2.77.7/buddy-browser-control.mp4)
+### 🎬 Демонстрация BrainstormBuddy
+
+[▶ Смотреть демонстрацию Browser Control](https://github.com/liveinno/brainstorm-buddy/releases/download/v2.77.7/buddy-browser-control.mp4)
 
 - 📺 **Караоке-телесуфлёр.** Отдельная полоса-оверлей с лентой подсказок: новые ответы въезжают снизу и стареют. Тот же стелс и click-through — видите только вы. `Ctrl+Shift+K`.
 - 🕶️ **Стелс-режим процесса.** Приложение может работать под нейтральным именем процесса (`notion`, `helper`…) — в Диспетчере задач не светится «BrainstormBuddy».
