@@ -66,10 +66,9 @@ https://github.com/user-attachments/assets/09a8c474-70fa-41ad-b426-f2170f330bc6
 
 
 ## Как это работает
+<img width="600"  alt="Звук собеседника (loopback) →  нарезка речи  →  распознавание  →  ассистент" src="https://github.com/user-attachments/assets/94a73cfb-b1d7-4138-b256-2dd6470eae09" />
 
-<p align="center">
-  <img width="600" src="[https://github.com/user-attachments/assets/59a2b274-8b4d-4853-ac4f-9c29c71509f7](https://github.com/user-attachments/assets/d33fad7b-daa9-43cb-890b-cf32ebc7f685)" />
-</p>
+
 ```
 🎧 Звук собеседника (loopback)  ┐
 🎤 Ваш микрофон                 ┘→  нарезка речи  →  распознавание  →  ассистент  →  🫥 оверлей (только для вас)
