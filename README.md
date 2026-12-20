@@ -37,7 +37,11 @@ BrainstormBuddy работает в реальном времени и оста�
 - 👀 **Экранный OCR: читает вопросы прямо с экрана.** Открыл PDF или тест на собеседовании — ассистент сам распознаёт текст с экрана и отвечает на вопросы в кадре, даже когда вы просто листаете документ. `Ctrl+Shift+N` — распознать прямо сейчас, `Ctrl+Shift+X` — вкл/выкл слежение. Без звука.
 - 🧠 **Buddy Memory: ваша база фактов с локальными эмбеддингами.** Ассистент помнит факты о вас, проектах и людях, подставляет их в ответы и сам записывает новое по команде «записать в память». Семантический поиск — на локальных e5-эмбеддингах, без облака. Центр памяти, история встреч, пред-встречный брифинг. `Ctrl+Shift+M` — спросить память.
 
-<video src="buddy-karaoke-overlay.mp4" alt="Режим караоке" controls width="100%"></video>
+## 🎬 Demo
+
+[![Watch Demo](https://img.shields.io/badge/▶_Watch_Demo-Browser_Control-blue?style=for-the-badge)](https://github.com/liveinno/brainstorm-buddy/releases/download/v2.77.7/buddy-browser-control.mp4)
+
+[Watch full video](https://github.com/liveinno/brainstorm-buddy/releases/download/v2.77.7/buddy-browser-control.mp4)
 
 - 📺 **Караоке-телесуфлёр.** Отдельная полоса-оверлей с лентой подсказок: новые ответы въезжают снизу и стареют. Тот же стелс и click-through — видите только вы. `Ctrl+Shift+K`.
 - 🕶️ **Стелс-режим процесса.** Приложение может работать под нейтральным именем процесса (`notion`, `helper`…) — в Диспетчере задач не светится «BrainstormBuddy».
